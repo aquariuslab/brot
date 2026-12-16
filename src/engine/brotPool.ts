@@ -163,9 +163,9 @@ export function supportsSharedBrotSlab(): boolean {
   );
 }
 
-function planBands(height: number, maxRows = 32): { rows: number; bands: Array<[number, number]> } {
+function planBands(height: number, maxRows = 96): { rows: number; bands: Array<[number, number]> } {
   const h = Math.max(1, Math.floor(height));
-  const rows = Math.max(8, Math.min(maxRows, Math.ceil(h / 48)));
+  const rows = Math.max(16, Math.min(maxRows, Math.ceil(h / 12)));
   const bands: Array<[number, number]> = [];
   for (let y = 0; y < h; y += rows) bands.push([y, Math.min(h, y + rows)]);
   const mid = h * 0.5;

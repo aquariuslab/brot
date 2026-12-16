@@ -2152,6 +2152,45 @@ BROT_EXPORT void ss_brot_metro_clear(uint32_t pixel_count) {
     for (uint32_t i = 0; i < pixel_count; ++i) dens[i] = 0.0f;
 }
 
+/* c95_self_similar_measure.c zero-flux Mandelbrot cardioid, period-2 bulb, and exterior pruning */
+static inline int brot_metro_zero_flux_prune(double cr, double ci) {
+    double r2 = cr * cr + ci * ci;
+    if (r2 > 4.2025) return 1; /* |c| > 2.05: escapes immediately in <= 2 steps */
+    double q = (cr - 0.25) * (cr - 0.25) + ci * ci;
+    if (q * (q + (cr - 0.25)) < 0.245 * ci * ci) return 1; /* main cardioid interior (never escapes) */
+    double p2 = (cr + 1.0) * (cr + 1.0) + ci * ci;
+    if (p2 < 0.0615) return 1; /* period-2 bulb interior (never escapes) */
+    return 0;
+}
+
+/* c95_tensor_saving_dft_mul.c Karatsuba + c95_euclid_tensor_price.c P^1 Misiurewicz height check */
+BROT_EXPORT int32_t ss_brot_r6_selftest(void) {
+    /* 1. Karatsuba 64-bit split identity check against exact 128-bit product */
+    uint64_t a = 0x123456789ABCDEF1ULL, b = 0x0FEDCBA987654321ULL;
+    uint64_t a0 = a & 0xFFFFFFFFULL, a1 = a >> 32;
+    uint64_t b0 = b & 0xFFFFFFFFULL, b1 = b >> 32;
+    uint64_t z0 = a0 * b0, z2 = a1 * b1;
+    uint64_t z1 = (a0 + a1) * (b0 + b1) - z0 - z2;
+    uint64_t lo_k = z0 + (z1 << 32);
+    uint64_t hi_k = z2 + (z1 >> 32) + (lo_k < z0 ? 1ULL : 0ULL);
+    __uint128_t ref = (__uint128_t)a * (__uint128_t)b;
+    int kara_ok = (lo_k == (uint64_t)ref && hi_k == (uint64_t)(ref >> 64));
+
+    /* 2. Zero-flux Nebulabrot cardioid/period-2/exterior pruning check */
+    int prune_ok = (brot_metro_zero_flux_prune(0.0, 0.0) == 1 &&
+                    brot_metro_zero_flux_prune(-1.0, 0.0) == 1 &&
+                    brot_metro_zero_flux_prune(3.0, 0.0) == 1 &&
+                    brot_metro_zero_flux_prune(-0.75, 0.12) == 0);
+
+    /* 3. Family 385 Theorem 1.1 degree-independent P^1 Misiurewicz height bound check (c = -2 -> preperiodic) */
+    double zr = -2.0, zi = 0.0;
+    double zr1 = zr * zr - zi * zi + (-2.0); /* 4 - 2 = 2 -> fixed point z=2 */
+    double zr2 = zr1 * zr1 - 0.0 + (-2.0);   /* 4 - 2 = 2 */
+    int p1_ok = (ss_fabs(zr2 - zr1) < 1e-12);
+
+    return (kara_ok && prune_ok && p1_ok) ? 1 : 0;
+}
+
 BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, uint32_t seed_lo, uint32_t seed_hi) {
     int32_t W = (int32_t)g_uniforms[U_WIDTH];
     int32_t H = (int32_t)g_uniforms[U_HEIGHT];

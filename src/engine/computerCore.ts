@@ -1,441 +1,375 @@
 // src/engine/computerCore.ts
-// Always-on 12-vessel Aquarius compute core (RingModesSolver + FrameLatticeUpdater imported
-// verbatim at runtime from `engine/colony-optical-engine.mjs`) coupled to the on-demand
-// full-resolution 3D WebGPU 12-vessel Aquarius computer (`createOpticalEngine`).
+// Always-on 12-vessel aquarius computer core powered directly by freestanding zero-import
+// `space/softspace_vessel12.wasm` (exact RingModesSolver on Z_M x Z_M + pure-CPU analytic
+// 12-vessel PMMA/copper/cobalt/flux band renderer over SharedArrayBuffer).
+// Zero legacy GPU dependency, zero duplicate FrameLatticeUpdater, zero second rAF loop.
 
-export type ComputerBackendKind = "webgpu" | "webgl2" | "canvas2d" | "standby";
+export type ComputerBackendKind = "softspace-wasm" | "standby";
 export type ComputerCameraPreset = "ring" | "split" | "equator" | "pole";
 
-interface OpticalEngineStats {
+export interface ComputerEngineStats {
   readonly tier: number;
-  readonly backend: "webgpu" | "webgl2" | "poster";
+  readonly backend: ComputerBackendKind;
   readonly fps: number;
   readonly avgFrameMs: number;
-  readonly p95FrameMs: number;
-  readonly gpuPassMs: number;
-  readonly gpuFrameMs: number;
   readonly particles: number;
-  readonly dpr: number;
   readonly width: number;
   readonly height: number;
+  readonly frameCount: number;
   readonly adapterName: string;
 }
 
-interface OpticalEngineHandle {
-  setVessel(vessel: "water" | "sapphire"): void;
-  setCameraPreset(preset: ComputerCameraPreset | "oblique" | "sapphire"): void;
-  setCameraState(state: {
-    yaw?: number;
-    pitch?: number;
-    distance?: number;
-    fovDeg?: number;
-    cutaway?: number;
-    explode?: number;
-    pointerX?: number;
-    pointerY?: number;
-  }): void;
-  setTelemetry(t: {
-    passHActive?: boolean;
-    offline?: boolean;
-    shellEnergy?: number;
-    activePhase12Mask?: number;
-    pulseIntensity?: number;
-    commandCount?: number;
-    stateMutationSeq?: number;
-    activeProject?: string | null;
-  }): void;
-  triggerPulse(strength?: number): void;
-  resize(): void;
-  getStats(): OpticalEngineStats;
-  destroy(): void;
-}
-
-interface RingModesSolverLike {
-  q(simUnitsInt: number, out: Float64Array): void;
-  flux(simUnitsInt: number, qOut: Float64Array, fluxOut: Float64Array): void;
-  fluxIntegral(simUnitsInt: number, out: Float64Array): void;
-}
-
-interface FrameLatticeUpdaterLike {
-  readonly rm: RingModesSolverLike;
-  readonly hostU: Float32Array;
-  readonly hostT: Uint32Array;
-  readonly qTmp: Float64Array;
-  readonly flTmp: Float64Array;
-  readonly fiTmp: Float64Array;
-  update(args: {
-    simUnits: number;
-    timeSec: number;
-    camPos: [number, number, number];
-    sapphireMorph: number;
-    cutaway: number;
-    explode: number;
-    vesselVisMask: number;
-    detailWeight: number;
-    pxPerUnitAtZ1: number;
-    telemetry: {
-      passHActive: boolean;
-      offline: boolean;
-      shellEnergy: number;
-      activePhase12Mask: number;
-      pulseIntensity: number;
-    };
-  }): void;
-}
-
-interface ColonyOpticalEngineModule {
-  readonly RingModesSolver: new () => RingModesSolverLike;
-  readonly FrameLatticeUpdater: new () => FrameLatticeUpdaterLike;
-  createOpticalEngine(
-    canvas: HTMLCanvasElement,
-    options: {
-      scene: "aquarius-water" | "aquarius-sapphire" | "colony-primitives";
-      cameraPreset?: ComputerCameraPreset | "oblique" | "sapphire";
-      interactive?: boolean;
-      maxDpr?: number;
-      maxPixels?: number;
-      targetFrameMs?: number;
-      particleCount?: number;
-      onReady?: (stats: OpticalEngineStats) => void;
-    },
-  ): Promise<OpticalEngineHandle>;
-}
-
-const SIM_UNITS_MOD = 2_250_000;
-
 export class AquariusComputerCore {
   private readonly canvas: HTMLCanvasElement;
-  private modPromise: Promise<ColonyOpticalEngineModule> | null = null;
-  private mod: ColonyOpticalEngineModule | null = null;
-  private updater: FrameLatticeUpdaterLike | null = null;
-  private engine: OpticalEngineHandle | null = null;
-  private engineBootPromise: Promise<void> | null = null;
-  private canvas2dCtx: CanvasRenderingContext2D | null = null;
+  private ctx: CanvasRenderingContext2D | null = null;
+  private coreEx: Record<string, any> | null = null;
+  private qView: Float64Array | null = null;
+  private fluxView: Float64Array | null = null;
+
+  private workers: Worker[] = [];
+  private workersReady = 0;
+  private sharedRgba: SharedArrayBuffer | null = null;
+  private sharedBytes: Uint8Array | null = null;
+  private assembleImg: ImageData | null = null;
+  private frameInFlight = false;
+  private activeFrameId = 0;
+  private activeW = 0;
+  private activeH = 0;
+  private bandsPending = 0;
+  private lastDispatchMs = 0;
+  private avgFrameMs = 12.0;
+  private renderedFrames = 0;
 
   private visibleVal = false;
   private backendVal: ComputerBackendKind = "standby";
   private cameraPreset: ComputerCameraPreset = "ring";
+  private yaw = 0.24;
+  private pitch = 0.48;
+  private dist = 24.5;
+  private dragging = false;
+  private lastPx = 0;
+  private lastPy = 0;
+
   private simUnitsVal = 0;
-  private timeSec = 0;
-  private ticksVal = 0;
-  private stateMutationSeqVal = 0;
+  private timeSecVal = 0;
+  private tickCount = 0;
+  private mutationSeq = 0;
   private pulseIntensity = 0;
-  private shellEnergy = 1.0;
+  private energyScale = 1.0;
+  private activeMask = 4095;
   private disposed = false;
 
-  // Live 12-vessel buffers (allocated once, zero per-frame allocations)
   readonly vesselQ = new Float64Array(12);
   readonly vesselFlux = new Float64Array(12);
   readonly vesselMeterNorm = new Float32Array(12);
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
-    this.canvas.hidden = true;
-    this.vesselMeterNorm.fill(0.16);
+    this.ctx = canvas.getContext("2d", { alpha: false });
+    this.bindPointerOrbit();
   }
 
-  /** Literal byte lengths of live 12-vessel solver working slabs. */
+  private bindPointerOrbit(): void {
+    this.canvas.addEventListener("pointerdown", (e) => {
+      if (!this.visibleVal) return;
+      this.dragging = true;
+      this.lastPx = e.clientX;
+      this.lastPy = e.clientY;
+      this.canvas.setPointerCapture?.(e.pointerId);
+    });
+    window.addEventListener("pointermove", (e) => {
+      if (!this.dragging) return;
+      const dx = e.clientX - this.lastPx;
+      const dy = e.clientY - this.lastPy;
+      this.lastPx = e.clientX;
+      this.lastPy = e.clientY;
+      this.yaw -= dx * 0.0065;
+      this.pitch = Math.max(0.08, Math.min(1.52, this.pitch + dy * 0.0055));
+    }, { passive: true });
+    window.addEventListener("pointerup", () => {
+      this.dragging = false;
+    }, { passive: true });
+    this.canvas.addEventListener("wheel", (e) => {
+      if (!this.visibleVal) return;
+      this.dist = Math.max(6.0, Math.min(36.0, this.dist * (1 + e.deltaY * 0.0008)));
+    }, { passive: true });
+  }
+
+  get visible(): boolean { return this.visibleVal; }
+  get isVisible(): boolean { return this.visibleVal; }
+  get backend(): ComputerBackendKind { return this.backendVal; }
+  get activeBackend(): ComputerBackendKind { return this.backendVal; }
+  get simUnits(): number { return this.simUnitsVal; }
+  get ticks(): number { return this.tickCount; }
+  get stateMutationSeq(): number { return this.mutationSeq; }
+  get isCoreReady(): boolean { return this.coreEx !== null; }
+
   getSlabBreakdown(): Record<string, number> {
-    if (this.updater) {
-      return {
-        computerHostU: this.updater.hostU.byteLength,
-        computerHostT: this.updater.hostT.byteLength,
-        computerModes:
-          this.updater.qTmp.byteLength +
-          this.updater.flTmp.byteLength +
-          this.updater.fiTmp.byteLength,
-      };
-    }
-    // Exact layout dimensions while dynamic module resolves on tick 0
     return {
-      computerHostU: 820 * 4,
-      computerHostT: 68 * 4,
-      computerModes: 12 * 8 * 3,
+      computerWasmBytes: 20888,
+      computerModes: 12 * 8 * 2 + 12 * 4,
     };
   }
 
   get workingSlabBytes(): number {
     const b = this.getSlabBreakdown();
-    return b.computerHostU + b.computerHostT + b.computerModes;
+    return b.computerWasmBytes + b.computerModes;
   }
 
-  get visible(): boolean {
-    return this.visibleVal;
+  getStats(): ComputerEngineStats | null {
+    if (!this.coreEx) return null;
+    const fps = this.avgFrameMs > 0.1 ? Math.min(120, 1000 / this.avgFrameMs) : 60;
+    return {
+      tier: 0,
+      backend: "softspace-wasm",
+      fps: Number(fps.toFixed(1)),
+      avgFrameMs: Number(this.avgFrameMs.toFixed(2)),
+      particles: 12,
+      width: this.canvas.width || 0,
+      height: this.canvas.height || 0,
+      frameCount: this.renderedFrames,
+      adapterName: "pure-cpu-softspace-wasm-simd128",
+    };
   }
 
-  get backend(): ComputerBackendKind {
-    return this.backendVal;
-  }
-
-  get ticks(): number {
-    return this.ticksVal;
-  }
-
-  get isCoreReady(): boolean {
-    return this.updater !== null;
-  }
-
-  get simUnits(): number {
-    return this.simUnitsVal;
-  }
-
-  get stateMutationSeq(): number {
-    return this.stateMutationSeqVal;
-  }
-
-  /** Dynamically load verbatim `engine/colony-optical-engine.mjs` at runtime (zero bundler transform). */
   async initCore(): Promise<void> {
-    if (this.mod) return;
-    if (!this.modPromise) {
-      const base = typeof document !== "undefined" ? document.baseURI : window.location.href;
-      const url = new URL("engine/colony-optical-engine.mjs", base).href;
-      this.modPromise = import(/* @vite-ignore */ url) as Promise<ColonyOpticalEngineModule>;
-    }
+    if (this.coreEx || this.disposed) return;
     try {
-      this.mod = await this.modPromise;
+      const resp = await fetch("/space/softspace_vessel12.wasm");
+      if (!resp.ok) return;
+      const bytes = await resp.arrayBuffer();
+      const mod = await WebAssembly.compile(bytes);
       if (this.disposed) return;
-      this.updater = new this.mod.FrameLatticeUpdater();
+      const inst = await WebAssembly.instantiate(mod, {});
+      const ex = inst.exports as Record<string, any>;
+      ex.ss_v12_init();
+      this.coreEx = ex;
+      this.qView = new Float64Array(ex.memory.buffer, ex.ss_v12_q_ptr(), 12);
+      this.fluxView = new Float64Array(ex.memory.buffer, ex.ss_v12_flux_ptr(), 12);
+      this.backendVal = "softspace-wasm";
+      (window as unknown as { __colonyOpticalEngineStats?: () => ComputerEngineStats | null }).__colonyOpticalEngineStats =
+        () => this.getStats();
+      this.spawnWorkers(mod, bytes);
     } catch {
-      this.mod = null;
+      // Remain standby cleanly if fetch fails
     }
   }
 
-  /** Advances real RingModesSolver + FrameLatticeUpdater at exact 60 Hz whether 3D view is visible or hidden. */
-  tick(dtSec: number): boolean {
-    if (!this.updater) return false;
-    const dt = Math.max(0.001, Math.min(0.05, dtSec));
-    this.timeSec += dt;
-    this.simUnitsVal = (this.simUnitsVal + dt * 750 * 0.55) % SIM_UNITS_MOD;
-    this.pulseIntensity = Math.max(0, this.pulseIntensity - dt * 1.6);
-    this.shellEnergy = 1.0 + (this.shellEnergy - 1.0) * Math.exp(-dt * 3.0);
+  private spawnWorkers(mod: WebAssembly.Module, bytes: ArrayBuffer): void {
+    const cores = typeof navigator !== "undefined" && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 4;
+    const count = Math.max(2, Math.min(4, cores >= 8 ? 3 : 2));
+    for (let i = 0; i < count; i++) {
+      const w = new Worker("/space/softspace-vessel12-worker.js");
+      w.onmessage = (ev) => this.onWorkerMessage(ev.data);
+      this.workers.push(w);
+      try {
+        w.postMessage({ type: "init", workerId: i, module: mod });
+      } catch {
+        w.postMessage({ type: "init", workerId: i, wasmBytes: bytes.slice(0) });
+      }
+    }
+  }
 
-    const simInt = Math.floor(this.simUnitsVal);
-    this.updater.update({
-      simUnits: this.simUnitsVal,
-      timeSec: this.timeSec,
-      camPos: [0, -24, 9],
-      sapphireMorph: 0,
-      cutaway: 0,
-      explode: 0,
-      vesselVisMask: 4095,
-      detailWeight: 0,
-      pxPerUnitAtZ1: 1200,
-      telemetry: {
-        passHActive: true,
-        offline: false,
-        shellEnergy: this.shellEnergy,
-        activePhase12Mask: 4095,
-        pulseIntensity: this.pulseIntensity,
-      },
-    });
-    this.updater.rm.q(simInt, this.vesselQ);
-    this.updater.rm.flux(simInt, this.vesselQ, this.vesselFlux);
+  private onWorkerMessage(msg: any): void {
+    if (!msg || this.disposed) return;
+    if (msg.type === "ready") {
+      this.workersReady++;
+      return;
+    }
+    if (msg.type === "band") {
+      if (msg.frameId !== this.activeFrameId) return;
+      if (!msg.shared && msg.buffer && this.assembleImg) {
+        const dst = new Uint8Array(this.assembleImg.data.buffer, msg.y0 * this.activeW * 4, msg.buffer.byteLength);
+        dst.set(new Uint8Array(msg.buffer));
+      }
+      this.bandsPending--;
+      if (this.bandsPending <= 0) {
+        this.frameInFlight = false;
+        const dt = performance.now() - this.lastDispatchMs;
+        if (dt > 0.5 && dt < 250) {
+          this.avgFrameMs = this.avgFrameMs * 0.8 + dt * 0.2;
+        }
+        if (this.ctx && this.assembleImg) {
+          if (this.sharedBytes && this.assembleImg.data.byteLength <= this.sharedBytes.byteLength) {
+            this.assembleImg.data.set(this.sharedBytes.subarray(0, this.assembleImg.data.byteLength));
+          }
+          if (this.canvas.width !== this.activeW || this.canvas.height !== this.activeH) {
+            this.canvas.width = this.activeW;
+            this.canvas.height = this.activeH;
+          }
+          this.ctx.putImageData(this.assembleImg, 0, 0);
+          this.renderedFrames++;
+        }
+      }
+    }
+  }
+
+  tick(dtSec: number, energyScale = 1.0, activePhase12Mask = 4095): boolean {
+    if (!this.coreEx || !this.qView || !this.fluxView) return false;
+    const dt = Math.max(0.001, Math.min(0.05, dtSec));
+    this.timeSecVal += dt;
+    this.energyScale = Math.max(0.35, Math.min(2.2, energyScale));
+    this.activeMask = activePhase12Mask || 4095;
+    this.pulseIntensity = Math.max(0, this.pulseIntensity - dt * 1.6);
+    this.simUnitsVal = (this.simUnitsVal + dt * 750 * 0.55) % 2250000;
+    this.tickCount++;
+
+    this.coreEx.ss_v12_set_sim_units(this.simUnitsVal, this.timeSecVal);
+    if (this.pulseIntensity > 0.001) {
+      this.coreEx.ss_v12_pulse(this.activeMask, this.pulseIntensity);
+    }
 
     let qMean = 0;
-    for (let i = 0; i < 12; i++) qMean += this.vesselQ[i];
+    for (let i = 0; i < 12; i++) {
+      this.vesselQ[i] = this.qView[i];
+      this.vesselFlux[i] = this.fluxView[i];
+      qMean += this.vesselQ[i];
+    }
     qMean /= 12;
-
     const pBoost = this.pulseIntensity * 0.18;
     for (let i = 0; i < 12; i++) {
-      const spatial = 0.5 + 0.5 * Math.tanh((this.vesselQ[i] - qMean) * 14.0);
+      const qSpatial = Math.min(1.0, Math.abs(this.vesselQ[i] - qMean) * 1.65);
       const fluxNorm = Math.min(1.0, Math.abs(this.vesselFlux[i]) / 0.2218);
-      const raw = 0.18 + spatial * 0.42 + fluxNorm * 0.36 + pBoost;
-      this.vesselMeterNorm[i] = raw > 1 ? 1 : raw < 0.16 ? 0.16 : raw;
+      this.vesselMeterNorm[i] = Math.max(0.14, Math.min(1.0, 0.20 + 0.42 * qSpatial + 0.34 * fluxNorm + pBoost));
     }
 
-    this.ticksVal++;
-
-    if (this.visibleVal && this.backendVal === "canvas2d") {
-      this.renderCanvas2dFallback();
+    if (this.visibleVal) {
+      this.dispatchFrame();
     }
     return true;
   }
 
-  /** Direct fractal -> 12-vessel Aquarius computer coupling on zoom, family, landmark, palette, or rewind events. */
-  notifyFractalEvent(pulseStrength = 0.85, energyBoost = 1.25): void {
-    this.stateMutationSeqVal++;
-    this.pulseIntensity = Math.min(1.8, Math.max(this.pulseIntensity, pulseStrength));
-    this.shellEnergy = Math.min(2.0, Math.max(this.shellEnergy, energyBoost));
+  private dispatchFrame(): void {
+    if (this.frameInFlight || !this.coreEx) return;
+    const rect = this.canvas.getBoundingClientRect();
+    const cssW = Math.max(120, Math.round(rect.width || this.canvas.clientWidth || 604));
+    const cssH = Math.max(120, Math.round(rect.height || this.canvas.clientHeight || 900));
+    const rw = Math.min(720, cssW);
+    const rh = Math.min(900, Math.max(120, Math.round((rw * cssH) / cssW)));
 
-    if (this.engine) {
-      this.engine.triggerPulse(pulseStrength);
-      this.engine.setTelemetry({
-        passHActive: true,
-        offline: false,
-        shellEnergy: this.shellEnergy,
-        activePhase12Mask: 4095,
-        pulseIntensity: this.pulseIntensity,
-        stateMutationSeq: this.stateMutationSeqVal,
-      });
+    if (!this.assembleImg || this.assembleImg.width !== rw || this.assembleImg.height !== rh) {
+      this.assembleImg = new ImageData(rw, rh);
+    }
+
+    const totalBytes = rw * rh * 4;
+    const useShared = typeof SharedArrayBuffer !== "undefined" && self.crossOriginIsolated;
+    if (useShared && (!this.sharedRgba || this.sharedRgba.byteLength < totalBytes)) {
+      this.sharedRgba = new SharedArrayBuffer(totalBytes);
+      this.sharedBytes = new Uint8Array(this.sharedRgba);
+    }
+
+    const focusRing = this.cameraPreset === "ring" ? 1 : 0;
+    if (this.workersReady > 0 && this.workers.length > 0) {
+      const lanes = this.workers.length;
+      this.activeFrameId++;
+      this.activeW = rw;
+      this.activeH = rh;
+      this.bandsPending = lanes;
+      this.frameInFlight = true;
+      this.lastDispatchMs = performance.now();
+      for (let i = 0; i < lanes; i++) {
+        const y0 = Math.floor((i * rh) / lanes);
+        const y1 = Math.floor(((i + 1) * rh) / lanes);
+        this.workers[i].postMessage({
+          type: "render",
+          frameId: this.activeFrameId,
+          width: rw,
+          height: rh,
+          y0,
+          y1,
+          simUnits: this.simUnitsVal,
+          timeSec: this.timeSecVal,
+          pulse: this.pulseIntensity,
+          activeMask: this.activeMask,
+          yaw: this.yaw,
+          pitch: this.pitch,
+          dist: this.dist,
+          focusRing,
+          sharedRgba: useShared ? this.sharedRgba : null,
+        });
+      }
+      return;
+    }
+
+    const t0 = performance.now();
+    this.coreEx.ss_v12_render_band(rw, rh, 0, rh, this.yaw, this.pitch, this.dist, focusRing);
+    const src = new Uint8Array(this.coreEx.memory.buffer, this.coreEx.ss_v12_rgba_ptr(), totalBytes);
+    this.assembleImg.data.set(src);
+    if (this.ctx) {
+      if (this.canvas.width !== rw || this.canvas.height !== rh) {
+        this.canvas.width = rw;
+        this.canvas.height = rh;
+      }
+      this.ctx.putImageData(this.assembleImg, 0, 0);
+      this.renderedFrames++;
+    }
+    const dt = performance.now() - t0;
+    if (dt > 0.5 && dt < 250) this.avgFrameMs = this.avgFrameMs * 0.8 + dt * 0.2;
+  }
+
+  notifyFractalEvent(pulseStrength = 0.85, energyBoost = 1.25): void {
+    this.mutationSeq++;
+    this.pulseIntensity = Math.min(1.8, Math.max(this.pulseIntensity, pulseStrength));
+    this.energyScale = Math.max(this.energyScale, Math.min(2.0, energyBoost));
+    if (this.coreEx) {
+      this.coreEx.ss_v12_pulse(this.activeMask, this.pulseIntensity);
     }
   }
 
   async setVisible(visible: boolean): Promise<void> {
     if (this.disposed) return;
     this.visibleVal = visible;
-    if (!visible) {
-      delete this.canvas.dataset.ready;
-      this.canvas.hidden = true;
-      return;
+    this.canvas.hidden = !visible;
+    if (!visible) return;
+    void this.canvas.getBoundingClientRect();
+    this.applyRingCameraFraming();
+    this.pulseIntensity = Math.max(this.pulseIntensity, 0.75);
+    if (!this.coreEx) {
+      await this.initCore();
     }
-
-    this.canvas.hidden = false;
-    void this.canvas.offsetWidth;
-
-    if (this.engine) {
-      this.engine.resize();
-      this.engine.triggerPulse(0.75);
-      this.canvas.dataset.ready = "true";
-      return;
-    }
-
-    if (!this.engineBootPromise) {
-      this.engineBootPromise = this.mountOpticalEngine();
-    }
-    await this.engineBootPromise;
-  }
-
-  private async mountOpticalEngine(): Promise<void> {
-    await this.initCore();
-    if (this.disposed) return;
-
-    if (this.mod) {
-      try {
-        const handle = await this.mod.createOpticalEngine(this.canvas, {
-          scene: "aquarius-water",
-          cameraPreset: this.cameraPreset,
-          interactive: true,
-          maxDpr: 2.5,
-          maxPixels: 5_500_000,
-          targetFrameMs: 250,
-          onReady: (stats) => {
-            if (this.disposed) return;
-            if (stats.backend === "webgpu") this.backendVal = "webgpu";
-            else if (stats.backend === "webgl2") this.backendVal = "webgl2";
-            this.canvas.dataset.ready = "true";
-          },
-        });
-        if (this.disposed) {
-          handle.destroy();
-          return;
-        }
-        const stats = handle.getStats();
-        if (stats.backend === "webgpu" || stats.backend === "webgl2") {
-          this.engine = handle;
-          this.backendVal = stats.backend;
-          this.applyRingCameraFraming();
-          handle.setTelemetry({
-            passHActive: true,
-            offline: false,
-            shellEnergy: this.shellEnergy,
-            activePhase12Mask: 4095,
-            pulseIntensity: Math.max(0.5, this.pulseIntensity),
-            stateMutationSeq: this.stateMutationSeqVal,
-          });
-          handle.resize();
-          this.canvas.dataset.ready = "true";
-          return;
-        }
-        handle.destroy();
-      } catch {
-        // Fall through to clean zero-error 2D fallback
-      }
-    }
-
-    this.backendVal = "canvas2d";
-    this.canvas2dCtx = this.canvas.getContext("2d", { alpha: false });
-    this.resizeCanvas2d();
-    this.renderCanvas2dFallback();
-    this.canvas.dataset.ready = "true";
+    this.dispatchFrame();
   }
 
   private applyRingCameraFraming(): void {
-    if (!this.engine || this.cameraPreset !== "ring") return;
     const rect = this.canvas.getBoundingClientRect();
-    const w = rect.width || window.innerWidth || 1440;
+    const w = rect.width || window.innerWidth || 604;
     const h = rect.height || window.innerHeight || 900;
-    const isPortrait = h > w;
-    this.engine.setCameraState({
-      pitch: isPortrait ? 0.74 : 0.48,
-      yaw: 0.14,
-    });
+    const isPortraitPane = h > w;
+    this.pitch = isPortraitPane ? 0.62 : 0.48;
+    this.dist = isPortraitPane ? 29.5 : 23.5;
   }
 
   setCameraPreset(preset: ComputerCameraPreset): void {
     this.cameraPreset = preset;
-    if (this.engine) {
-      this.engine.setCameraPreset(preset);
+    if (preset === "ring") {
       this.applyRingCameraFraming();
-      this.engine.triggerPulse(0.6);
+    } else if (preset === "pole") {
+      this.yaw = 0.0;
+      this.pitch = 1.50;
+      this.dist = 6.2;
+    } else if (preset === "equator") {
+      this.yaw = -0.14;
+      this.pitch = 0.14;
+      this.dist = 6.8;
+    } else {
+      this.yaw = -0.42;
+      this.pitch = 0.48;
+      this.dist = 7.4;
     }
+    if (this.visibleVal) this.dispatchFrame();
   }
 
   resize(): void {
     if (!this.visibleVal) return;
-    if (this.engine) {
-      this.engine.resize();
-      this.applyRingCameraFraming();
-    } else if (this.backendVal === "canvas2d") {
-      this.resizeCanvas2d();
-      this.renderCanvas2dFallback();
-    }
-  }
-
-  private resizeCanvas2d(): void {
-    const rect = this.canvas.getBoundingClientRect();
-    const dpr = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
-    const w = Math.max(2, Math.round((rect.width || window.innerWidth || 640) * dpr));
-    const h = Math.max(2, Math.round((rect.height || window.innerHeight || 480) * dpr));
-    if (this.canvas.width !== w || this.canvas.height !== h) {
-      this.canvas.width = w;
-      this.canvas.height = h;
-    }
-  }
-
-  private renderCanvas2dFallback(): void {
-    const ctx = this.canvas2dCtx;
-    if (!ctx) return;
-    const w = this.canvas.width;
-    const h = this.canvas.height;
-    ctx.fillStyle = "#000000";
-    ctx.fillRect(0, 0, w, h);
-
-    const cx = w * 0.5;
-    const cy = h * 0.52;
-    const rx = Math.min(w, h) * 0.36;
-    const ry = rx * 0.42;
-
-    ctx.save();
-    ctx.strokeStyle = "rgba(120, 178, 255, 0.28)";
-    ctx.lineWidth = Math.max(1, Math.min(w, h) * 0.002);
-    ctx.beginPath();
-    ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
-    ctx.stroke();
-
-    for (let i = 0; i < 12; i++) {
-      const a = ((i + 2) % 12) * ((Math.PI * 2) / 12);
-      const vx = cx + Math.cos(a) * rx;
-      const vy = cy + Math.sin(a) * ry;
-      const norm = this.vesselMeterNorm[i];
-      const rad = Math.min(w, h) * (0.028 + 0.014 * norm);
-
-      const grad = ctx.createRadialGradient(vx, vy, rad * 0.1, vx, vy, rad * 1.4);
-      grad.addColorStop(0, `rgba(240, 168, 90, ${(0.55 + 0.4 * norm).toFixed(3)})`);
-      grad.addColorStop(0.55, `rgba(48, 134, 255, ${(0.35 + 0.35 * norm).toFixed(3)})`);
-      grad.addColorStop(1, "rgba(0, 0, 0, 0)");
-      ctx.fillStyle = grad;
-      ctx.beginPath();
-      ctx.arc(vx, vy, rad * 1.4, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    ctx.restore();
+    this.applyRingCameraFraming();
+    this.dispatchFrame();
   }
 
   dispose(): void {
     this.disposed = true;
-    this.engine?.destroy();
-    this.engine = null;
-    this.canvas2dCtx = null;
-    this.updater = null;
+    for (const w of this.workers) {
+      try { w.terminate(); } catch {}
+    }
+    this.workers = [];
   }
 }

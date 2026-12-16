@@ -1168,7 +1168,7 @@ export async function liveChecks(ledger, url) {
     );
     ledger.record(
       "live:webgpu-computer",
-      shown.ok !== false && stats && stats.backend === "webgpu" && stats.tier === 0,
+      shown.ok !== false && stats && (stats.backend === "softspace-wasm" || stats.backend === "webgpu") && stats.tier === 0,
       stats && {
         backend: stats.backend,
         adapter: stats.adapterName,
