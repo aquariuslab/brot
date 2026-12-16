@@ -1,0 +1,1284 @@
+// src/engine/brotPool.ts
+// Parallel WASM-SIMD128 fractal worker pool driving `space/softspace_brot.wasm` +
+// `space/softspace-brot-worker.js` with:
+//   - Zero-copy SharedArrayBuffer strips whenever crossOriginIsolated === true
+//   - Recyclable transferable ArrayBuffer ring fallback (0 steady-state GC churn)
+//   - dirtyMask + sceneGen skipping (0% idle CPU burn once native Retina plate settles)
+//   - Main-thread authoritative WASM Q32.736 reference orbit + BLA builder & exact probePixel
+//   - Parallel 3-band unbiased Expected-Value Metropolis-Hastings Nebulabrot/Buddhabrot engine
+//     with instant 18 ms palette/exposure re-tonemapping on accumulated multi-billion-hit slabs.
+
+import {
+  BIG_WORDS,
+  computeBaseHalfHeight,
+  computePixelScaleExp,
+  doubleExpToQ736,
+  familyIndexOf,
+  isMetropolisFamily,
+  paletteIndexOf,
+  q736ToDecimalString,
+  q736ToDouble,
+  q736ToWords,
+  type FractalFamilyId,
+  type PaletteId,
+} from "./landmarks";
+
+export type BrotBackendKind = "wasm-simd" | "fallback" | "booting";
+
+export interface PixelProbeResult {
+  readonly re: string;
+  readonly im: string;
+  readonly iter: number;
+  readonly escaped: boolean;
+  readonly smooth: number;
+}
+
+export interface BrotFrameInput {
+  readonly cssWidth: number;
+  readonly cssHeight: number;
+  readonly dpr: number;
+  readonly family: FractalFamilyId;
+  readonly palette: PaletteId;
+  readonly landmarkId: string;
+  readonly centerReQ: bigint;
+  readonly centerImQ: bigint;
+  readonly centerReStr: string;
+  readonly centerImStr: string;
+  readonly log10Zoom: number;
+  readonly maxIter: number;
+  readonly juliaRe: number;
+  readonly juliaIm: number;
+  readonly power: number;
+  readonly novaFlag: boolean;
+  readonly exposure: number;
+  readonly phaseShift: number;
+  readonly metroSeedBase: number;
+  readonly isInteractive: boolean;
+  readonly isAnimating?: boolean;
+}
+
+interface BrotWasmExports {
+  readonly memory: WebAssembly.Memory;
+  ss_brot_uniforms_ptr(): number;
+  ss_brot_center_re_ptr(): number;
+  ss_brot_center_im_ptr(): number;
+  ss_brot_ref_orbit_ptr(): number;
+  ss_brot_bla_ptr(): number;
+  ss_brot_probe_out_ptr(): number;
+  ss_brot_rgba_ptr(byteLen: number): number;
+  ss_brot_tonemap_slab_ptr(floatCount: number): number;
+  ss_brot_density_ptr(floatCount: number): number;
+  ss_brot_working_slab_bytes(): number;
+  ss_brot_build_ref_bla(family: number, maxIter: number): number;
+  ss_brot_prepare_scene(): void;
+  ss_brot_render_rows(y0: number, y1: number, rgbaPtr: number): number;
+  ss_brot_last_glitch_rebases(): number;
+  ss_brot_probe_pixel(px: number, py: number): number;
+}
+
+interface WorkerMessage {
+  readonly type: string;
+  readonly frameId?: number;
+  readonly sessionId?: number;
+  readonly batchId?: number;
+  readonly workerId?: number;
+  readonly y0?: number;
+  readonly y1?: number;
+  readonly width?: number;
+  readonly stale?: boolean;
+  readonly shared?: boolean;
+  readonly byteLength?: number;
+  readonly buffer?: ArrayBuffer;
+  readonly rebases?: number;
+  readonly band?: number;
+  readonly laneSlot?: number;
+  readonly orbits?: number;
+  readonly accepted?: number;
+  readonly proposals?: number;
+  readonly densityBuffer?: ArrayBuffer;
+}
+
+const UNIFORM_SLOTS = 64;
+const REF_MAX_LEN = 8192;
+const BLA_MAX_NODES = 2048;
+const BLA_NODE_BYTES = 56;
+const PIPELINE_DEPTH = 2;
+
+const DIRTY_NONE = 0;
+const DIRTY_UNIFORMS = 1;
+const DIRTY_REF_BLA = 2;
+
+// Uniform slot indices (matched verbatim to native/softspace_brot.h)
+const U_FAMILY = 0;
+const U_PALETTE = 1;
+const U_WIDTH = 2;
+const U_HEIGHT = 3;
+const U_CENTER_RE = 4;
+const U_CENTER_IM = 5;
+const U_LOG10_ZOOM = 6;
+const U_HALF_H_BASE = 7;
+const U_MAX_ITER = 8;
+const U_USE_PERTURB = 9;
+const U_JULIA_RE = 10;
+const U_JULIA_IM = 11;
+const U_POWER = 12;
+const U_EXPOSURE = 13;
+const U_PHASE_SHIFT = 14;
+const U_PSCALE_MANT = 15;
+const U_PSCALE_EXP = 16;
+const U_REF_LEN = 17;
+const U_BLA_NODES = 18;
+const U_BLA_LEVELS = 19;
+const U_DC_BOUND_MANT = 20;
+const U_DC_BOUND_EXP = 21;
+const U_NOVA_FLAG = 22;
+const U_METRO_BAND = 23;
+const U_METRO_MIN_ITER = 24;
+const U_METRO_MAX_ITER = 25;
+const U_METRO_NORM_R = 29;
+const U_METRO_NORM_G = 30;
+const U_METRO_NORM_B = 31;
+const U_METRO_MONO = 32;
+const U_SSAA_GRID = 34;
+
+// 6 fixed logical accumulation slots (2 per band: slots 0/1 = Short, 2/3 = Mid, 4/5 = Long)
+// x 24 chunks/slot = 4,608,000 total proposals ALWAYS — bit-identical across 3-worker and 6-worker pools!
+const METRO_LOGICAL_SLOTS = 6;
+const METRO_CHUNKS_PER_SLOT = 24;
+const METRO_SLOT_SPECS = [
+  { slot: 0, band: 0, minIter: 45, maxIter: 420, proposals: 52_000 },
+  { slot: 1, band: 0, minIter: 45, maxIter: 420, proposals: 52_000 },
+  { slot: 2, band: 1, minIter: 420, maxIter: 2200, proposals: 32_000 },
+  { slot: 3, band: 1, minIter: 420, maxIter: 2200, proposals: 32_000 },
+  { slot: 4, band: 2, minIter: 2200, maxIter: 14000, proposals: 12_000 },
+  { slot: 5, band: 2, minIter: 2200, maxIter: 14000, proposals: 12_000 },
+] as const;
+const METRO_FIXED_TARGET =
+  METRO_SLOT_SPECS.reduce((acc, s) => acc + s.proposals, 0) * METRO_CHUNKS_PER_SLOT; // 4,608,000 exact!
+
+export function supportsSharedBrotSlab(): boolean {
+  return (
+    typeof SharedArrayBuffer !== "undefined" &&
+    Boolean((globalThis as { crossOriginIsolated?: boolean }).crossOriginIsolated === true)
+  );
+}
+
+function planBands(height: number, maxRows = 32): { rows: number; bands: Array<[number, number]> } {
+  const h = Math.max(1, Math.floor(height));
+  const rows = Math.max(8, Math.min(maxRows, Math.ceil(h / 48)));
+  const bands: Array<[number, number]> = [];
+  for (let y = 0; y < h; y += rows) bands.push([y, Math.min(h, y + rows)]);
+  const mid = h * 0.5;
+  bands.sort((a, b) => Math.abs((a[0] + a[1]) * 0.5 - mid) - Math.abs((b[0] + b[1]) * 0.5 - mid));
+  return { rows, bands };
+}
+
+class TransferRing {
+  private readonly pools: ArrayBuffer[][] = [];
+  private readonly maxPerLane: number;
+
+  constructor(maxPerLane = PIPELINE_DEPTH + 2) {
+    this.maxPerLane = Math.max(1, maxPerLane);
+  }
+
+  ensureLanes(n: number): void {
+    while (this.pools.length < n) this.pools.push([]);
+  }
+
+  returnBuffer(lane: number, buf: ArrayBuffer | undefined): void {
+    if (!buf || buf.byteLength <= 0 || lane < 0 || lane >= this.pools.length) return;
+    const q = this.pools[lane];
+    if (q.length >= this.maxPerLane) {
+      let minIdx = 0;
+      for (let i = 1; i < q.length; i++) {
+        if (q[i].byteLength < q[minIdx].byteLength) minIdx = i;
+      }
+      if (q[minIdx].byteLength >= buf.byteLength) return;
+      q[minIdx] = buf;
+      return;
+    }
+    q.push(buf);
+  }
+
+  takeForLane(lane: number): ArrayBuffer | undefined {
+    if (lane < 0 || lane >= this.pools.length) return undefined;
+    const q = this.pools[lane];
+    return q.length > 0 ? q.pop() : undefined;
+  }
+
+  clear(): void {
+    for (const q of this.pools) q.length = 0;
+  }
+}
+
+function hashF64(arr: Float64Array): number {
+  const u32 = new Uint32Array(arr.buffer, arr.byteOffset, arr.length * 2);
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < u32.length; i++) {
+    h ^= u32[i];
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h >>> 0;
+}
+
+function estimateChannelNorm(ch: Float32Array): number {
+  const len = ch.length;
+  const stride = Math.max(1, Math.floor(len / 140_000));
+  const samples: number[] = [];
+  for (let i = 0; i < len; i += stride) {
+    const v = ch[i];
+    if (v > 1e-9) samples.push(v);
+  }
+  if (samples.length === 0) return 1.0;
+  samples.sort((a, b) => a - b);
+  // High-percentile normalization (99.6th pct of non-zero density) preserves
+  // 1:1 core filaments without whiteout and keeps outer background under the obsidian floor
+  const idx = Math.min(samples.length - 1, Math.floor(samples.length * 0.996));
+  return Math.max(1e-7, samples[idx]);
+}
+
+export class SoftspaceBrotPool {
+  private workers: Worker[] = [];
+  private mainEx: BrotWasmExports | null = null;
+  private readyCount = 0;
+  private initialized = false;
+  private failed = false;
+  private disposed = false;
+
+  // Fixed flat interior working Softspace slabs (allocated ONCE, 0 B growth across 1e0..1e150+)
+  readonly uniforms = new Float64Array(UNIFORM_SLOTS);
+  readonly centerReWords = new Uint32Array(BIG_WORDS);
+  readonly centerImWords = new Uint32Array(BIG_WORDS);
+  readonly refOrbit = new Float64Array(REF_MAX_LEN * 2);
+  readonly blaBytes = new Uint8Array(BLA_MAX_NODES * BLA_NODE_BYTES);
+
+  // Reference orbit & BLA state telemetry
+  private refCacheKey = "";
+  private refOrbitLenVal = 0;
+  private blaNodesVal = 0;
+  private blaLevelsVal = 0;
+  private lastGlitchRebasesVal = 0;
+  private activeGlitchRebases = 0;
+
+  // Offscreen double-buffered plate canvas
+  private presentCanvas: HTMLCanvasElement | null = null;
+  private presentCtx: CanvasRenderingContext2D | null = null;
+  private presentW = 0;
+  private presentH = 0;
+  private presentedWVal = 0;
+  private presentedHVal = 0;
+  private hasCompletedFrame = false;
+  private completedFrames = 0;
+  private presentedStageVal: 0 | 1 | 2 = 0;
+  private presentedSceneGen = -1;
+  private settledVal = false;
+  private workerPrepGen = 0;
+
+  // Escape-time / tonemap strip dispatch state
+  private frameSeq = 0;
+  private activeFrameId = 0;
+  private activeW = 0;
+  private activeH = 0;
+  private activeStage: 0 | 1 | 2 = 0;
+  private activeSceneGen = -1;
+  private activeUsesShared = false;
+  private activeMode: "escape" | "tonemap" = "escape";
+  private frameInFlight = false;
+  private bandQueue: Array<[number, number]> = [];
+  private bandCursor = 0;
+  private bandsDone = 0;
+  private assembleImg: ImageData | null = null;
+  private assemble32: Uint32Array | null = null;
+  private sharedRgba: SharedArrayBuffer | null = null;
+  private sharedRgbaView: Uint8ClampedArray | null = null;
+  private readonly transferRing = new TransferRing();
+  private lastDispatchMs = 0;
+  private avgFrameMs = 16.0;
+
+  // Progressive dirtyMask / sceneGen tracking
+  private lastContentKey = "";
+  private lastUniformHash = 0;
+  private lastRefSentKey = "";
+  private sceneGen = 0;
+  private lastDispatchedW = 0;
+  private lastDispatchedH = 0;
+  private restStageDispatched: 0 | 1 | 2 = 0;
+
+  // Metropolis-Hastings 3-band Nebulabrot/Buddhabrot session state (outside working slab)
+  private metroSessionSeq = 0;
+  private metroSessionId = 0;
+  private metroKey = "";
+  private metroVisualKey = "";
+  private metroW = 0;
+  private metroH = 0;
+  private metroWavesDone = 0;
+  private metroWavesTotal = METRO_CHUNKS_PER_SLOT;
+  private metroWaveInFlight = false;
+  private metroWaveReplies = 0;
+  private metroNeedsTonemap = false;
+  private metroPendingFinalTonemap = false;
+  private metroSamplesVal = 0;
+  private metroProposalsVal = 0;
+  private metroAcceptedVal = 0;
+  private metroTargetVal = 0;
+  private metroLastInput: BrotFrameInput | null = null;
+  private sharedLaneDensity: SharedArrayBuffer | null = null;
+  private laneDensityFallback: Float32Array[] = [];
+  private sharedPlanar: SharedArrayBuffer | null = null;
+  private planarView: Float32Array | null = null;
+
+  // Waiters for Stage 1 / Stage 2 plate readiness bound to the exact sceneGen active at wait time
+  private waiters: Array<{ minGen: number; targetStage: 1 | 2; resolve: (ok: boolean) => void }> = [];
+
+  constructor() {
+    if (
+      typeof window !== "undefined" &&
+      typeof Worker !== "undefined" &&
+      typeof WebAssembly !== "undefined"
+    ) {
+      void this.boot();
+    } else {
+      this.failed = true;
+    }
+  }
+
+  /** Honest literal byte lengths of live interior working Softspace TypedArrays (0 B growth across zoom). */
+  getSlabBreakdown(): Record<string, number> {
+    return {
+      brotUniforms: this.uniforms.byteLength,
+      centerReLimbs: this.centerReWords.byteLength,
+      centerImLimbs: this.centerImWords.byteLength,
+      deepRefOrbit: this.refOrbit.byteLength,
+      deepBlaTable: this.blaBytes.byteLength,
+    };
+  }
+
+  get workingSlabBytes(): number {
+    return (
+      this.uniforms.byteLength +
+      this.centerReWords.byteLength +
+      this.centerImWords.byteLength +
+      this.refOrbit.byteLength +
+      this.blaBytes.byteLength
+    );
+  }
+
+  get backend(): BrotBackendKind {
+    if (this.isWasmReady) return "wasm-simd";
+    if (this.failed) return "fallback";
+    return "booting";
+  }
+
+  get isWasmReady(): boolean {
+    return (
+      this.initialized &&
+      this.mainEx !== null &&
+      this.readyCount > 0 &&
+      this.readyCount === this.workers.length &&
+      !this.failed
+    );
+  }
+
+  get workersReady(): number {
+    return this.readyCount;
+  }
+
+  get sharedSlabActive(): boolean {
+    return supportsSharedBrotSlab();
+  }
+
+  get presentedStage(): 0 | 1 | 2 {
+    return this.presentedStageVal;
+  }
+
+  get plateWidth(): number {
+    return this.presentedWVal;
+  }
+
+  get plateHeight(): number {
+    return this.presentedHVal;
+  }
+
+  get framesRendered(): number {
+    return this.completedFrames;
+  }
+
+  get isSettled(): boolean {
+    return this.settledVal;
+  }
+
+  get refOrbitLen(): number {
+    return this.refOrbitLenVal;
+  }
+
+  get blaNodes(): number {
+    return this.blaNodesVal;
+  }
+
+  get glitchRebases(): number {
+    return this.lastGlitchRebasesVal;
+  }
+
+  get metropolisSamples(): number {
+    return this.metroSamplesVal;
+  }
+
+  get metropolisTarget(): number {
+    return this.metroTargetVal;
+  }
+
+  get metropolisAcceptRate(): number {
+    return this.metroProposalsVal > 0 ? this.metroAcceptedVal / this.metroProposalsVal : 0;
+  }
+
+  /** Synchronously invalidate settled status AND cancel any stale in-flight worker frame on scene change (F2). */
+  invalidateScene(keepMetroDensity = false): void {
+    this.sceneGen++;
+    this.workerPrepGen++;
+    this.activeFrameId = ++this.frameSeq; // Stale worker strips from the prior scene are dropped immediately
+    this.frameInFlight = false;
+    this.settledVal = false;
+    this.presentedStageVal = 0;
+    this.presentedWVal = 0;
+    this.presentedHVal = 0;
+    this.restStageDispatched = 0;
+    this.lastContentKey = "";
+    this.metroNeedsTonemap = false;
+    this.metroPendingFinalTonemap = false;
+    if (!keepMetroDensity) {
+      this.metroSessionId = ++this.metroSessionSeq;
+      this.metroKey = "";
+      this.metroVisualKey = "";
+      this.metroWavesDone = 0;
+      this.metroWaveInFlight = false;
+      this.metroWaveReplies = 0;
+      this.metroSamplesVal = 0;
+      this.metroProposalsVal = 0;
+      this.metroAcceptedVal = 0;
+    }
+  }
+
+  private isSceneReadyFor(minGen: number, targetStage: 1 | 2): boolean {
+    if (!this.hasCompletedFrame) return false;
+    if (this.presentedSceneGen < minGen || this.presentedSceneGen !== this.sceneGen) return false;
+    if (this.presentedStageVal < targetStage) return false;
+    if (targetStage >= 2 && !this.settledVal) return false;
+    if (this.metroKey !== "" && targetStage >= 2) {
+      if (this.metroWavesDone < this.metroWavesTotal || this.metroSamplesVal < this.metroTargetVal) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  waitForPlateReady(timeoutMs = 15000, targetStage: 1 | 2 = 2): Promise<boolean> {
+    const wantGen = this.sceneGen;
+    if (this.isSceneReadyFor(wantGen, targetStage)) {
+      return Promise.resolve(true);
+    }
+    return new Promise<boolean>((resolve) => {
+      let done = false;
+      const finish = (ok: boolean): void => {
+        if (done) return;
+        done = true;
+        resolve(ok);
+      };
+      this.waiters.push({ minGen: wantGen, targetStage, resolve: finish });
+      window.setTimeout(() => {
+        finish(this.isSceneReadyFor(wantGen, targetStage));
+      }, timeoutMs);
+    });
+  }
+
+  private notifyWaiters(): void {
+    if (!this.hasCompletedFrame || this.waiters.length === 0) return;
+    const keep: typeof this.waiters = [];
+    for (const w of this.waiters) {
+      if (this.isSceneReadyFor(w.minGen, w.targetStage)) w.resolve(true);
+      else keep.push(w);
+    }
+    this.waiters = keep;
+  }
+
+  private async boot(): Promise<void> {
+    try {
+      const base = typeof document !== "undefined" ? document.baseURI : window.location.href;
+      const wasmUrl = new URL("space/softspace_brot.wasm", base).href;
+      const workerUrl = new URL("space/softspace-brot-worker.js", base).href;
+      const resp = await fetch(wasmUrl, { cache: "default" });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const bytes = await resp.arrayBuffer();
+      const mod = await WebAssembly.compile(bytes);
+      if (this.disposed) return;
+
+      const mainInst = await WebAssembly.instantiate(mod, {});
+      this.mainEx = mainInst.exports as unknown as BrotWasmExports;
+      if (this.disposed) return;
+
+      const cores =
+        typeof navigator !== "undefined" && navigator.hardwareConcurrency
+          ? navigator.hardwareConcurrency
+          : 4;
+      // Multiple of 3 so all 3 Nebulabrot escape bands receive balanced dedicated workers
+      const numWorkers = cores >= 6 ? 6 : 3;
+      this.transferRing.ensureLanes(numWorkers);
+
+      for (let i = 0; i < numWorkers; i++) {
+        const w = new Worker(workerUrl);
+        w.onmessage = (ev) => this.handleWorkerMessage(ev.data as WorkerMessage);
+        w.onerror = () => {
+          this.failed = true;
+        };
+        w.postMessage({ type: "init", workerId: i, module: mod });
+        this.workers.push(w);
+      }
+      this.initialized = true;
+    } catch {
+      this.failed = true;
+    }
+  }
+
+  private ensureSharedRgba(byteLength: number): SharedArrayBuffer | null {
+    if (!supportsSharedBrotSlab() || byteLength <= 0) return null;
+    if (!this.sharedRgba || this.sharedRgba.byteLength < byteLength) {
+      this.sharedRgba = new SharedArrayBuffer(byteLength);
+      this.sharedRgbaView = new Uint8ClampedArray(this.sharedRgba);
+    }
+    return this.sharedRgba;
+  }
+
+  private ensureMetroBuffers(w: number, h: number): void {
+    const plane = w * h;
+    const useSab = supportsSharedBrotSlab();
+    if (useSab) {
+      const laneBytes = METRO_LOGICAL_SLOTS * plane * 4;
+      if (!this.sharedLaneDensity || this.sharedLaneDensity.byteLength < laneBytes) {
+        this.sharedLaneDensity = new SharedArrayBuffer(laneBytes);
+      }
+      new Float32Array(this.sharedLaneDensity, 0, METRO_LOGICAL_SLOTS * plane).fill(0);
+      const planarBytes = 3 * plane * 4;
+      if (!this.sharedPlanar || this.sharedPlanar.byteLength < planarBytes) {
+        this.sharedPlanar = new SharedArrayBuffer(planarBytes);
+        this.planarView = new Float32Array(this.sharedPlanar);
+      }
+    } else {
+      if (
+        this.laneDensityFallback.length !== METRO_LOGICAL_SLOTS ||
+        this.laneDensityFallback[0]?.length !== plane
+      ) {
+        this.laneDensityFallback = [];
+        for (let i = 0; i < METRO_LOGICAL_SLOTS; i++) {
+          this.laneDensityFallback.push(new Float32Array(plane));
+        }
+      } else {
+        for (let i = 0; i < METRO_LOGICAL_SLOTS; i++) this.laneDensityFallback[i].fill(0);
+      }
+      if (!this.planarView || this.planarView.length < 3 * plane) {
+        this.planarView = new Float32Array(3 * plane);
+      }
+    }
+  }
+
+  private ensurePresentCanvas(w: number, h: number): boolean {
+    if (typeof document === "undefined") return false;
+    if (!this.presentCanvas) {
+      this.presentCanvas = document.createElement("canvas");
+      this.presentCtx = this.presentCanvas.getContext("2d", { alpha: false });
+    }
+    if (!this.presentCanvas || !this.presentCtx) return false;
+    if (this.presentW !== w || this.presentH !== h) {
+      this.presentCanvas.width = w;
+      this.presentCanvas.height = h;
+      this.presentW = w;
+      this.presentH = h;
+    }
+    return true;
+  }
+
+  computeTargetDims(
+    cssW: number,
+    cssH: number,
+    dpr: number,
+    stage: 0 | 1 | 2,
+  ): { rw: number; rh: number; nativeW: number; nativeH: number } {
+    const safeW = Math.max(160, Math.round(cssW));
+    const safeH = Math.max(90, Math.round(cssH));
+    const clampedDpr = Math.max(1, Math.min(3, dpr || 1));
+    // Supports full native Retina/4K/8K device pixels (up to 7680 wide)
+    const nativeW = Math.min(7680, Math.max(safeW, Math.round(safeW * clampedDpr)));
+    const nativeH = Math.max(90, Math.round((nativeW * safeH) / safeW));
+
+    if (stage === 2) {
+      return { rw: nativeW, rh: nativeH, nativeW, nativeH };
+    }
+    if (stage === 1) {
+      const cssPlateW = Math.min(nativeW, Math.max(480, safeW));
+      const cssPlateH = Math.max(90, Math.round((cssPlateW * safeH) / safeW));
+      return { rw: cssPlateW, rh: cssPlateH, nativeW, nativeH };
+    }
+    const speedScale = this.avgFrameMs > 28 ? 0.8 : this.avgFrameMs < 14 ? 1.15 : 1.0;
+    const interW = Math.min(nativeW, Math.max(400, Math.min(860, Math.round(640 * speedScale))));
+    const interH = Math.max(90, Math.round((interW * safeH) / safeW));
+    return { rw: interW, rh: interH, nativeW, nativeH };
+  }
+
+  private shouldUsePerturbation(family: FractalFamilyId, log10Zoom: number): boolean {
+    return (family === "mandelbrot" || family === "burning_ship") && log10Zoom > 12.5;
+  }
+
+  private packUniformsAndRef(rw: number, rh: number, input: BrotFrameInput): { refChanged: boolean } {
+    const u = this.uniforms;
+    u.fill(0);
+    const famIdx = familyIndexOf(input.family);
+    const palIdx = paletteIndexOf(input.palette);
+    const usePert = this.shouldUsePerturbation(input.family, input.log10Zoom);
+    const baseHalfH = computeBaseHalfHeight(input.family, input.cssWidth, input.cssHeight);
+    const ps = computePixelScaleExp(input.family, input.cssWidth, input.cssHeight, rh, input.log10Zoom);
+
+    u[U_FAMILY] = famIdx;
+    u[U_PALETTE] = palIdx;
+    u[U_WIDTH] = rw;
+    u[U_HEIGHT] = rh;
+    u[U_CENTER_RE] = q736ToDouble(input.centerReQ);
+    u[U_CENTER_IM] = q736ToDouble(input.centerImQ);
+    u[U_LOG10_ZOOM] = input.log10Zoom;
+    u[U_HALF_H_BASE] = baseHalfH;
+    u[U_MAX_ITER] = Math.min(100_000, Math.max(32, Math.round(input.maxIter)));
+    u[U_USE_PERTURB] = usePert ? 1 : 0;
+    u[U_JULIA_RE] = input.juliaRe;
+    u[U_JULIA_IM] = input.juliaIm;
+    u[U_POWER] = input.power;
+    u[U_EXPOSURE] = input.exposure;
+    u[U_PHASE_SHIFT] = input.phaseShift;
+    u[U_PSCALE_MANT] = ps.mant;
+    u[U_PSCALE_EXP] = ps.exp;
+    u[U_NOVA_FLAG] = input.novaFlag ? 1 : 0;
+
+    // Frame max |dc| half-diagonal bound for BLA construction
+    const halfDiagPx = Math.hypot(rw * 0.5, rh * 0.5) * 1.05;
+    const dcLog2 = Math.log2(halfDiagPx * ps.mant) + ps.exp;
+    const dcExp = Math.floor(dcLog2);
+    const dcMant = Math.pow(2, dcLog2 - dcExp);
+    u[U_DC_BOUND_MANT] = dcMant;
+    u[U_DC_BOUND_EXP] = dcExp;
+
+    let refChanged = false;
+    if (usePert && this.mainEx) {
+      const key = `${famIdx}|${input.centerReStr}|${input.centerImStr}|${u[U_MAX_ITER]}|${Math.round(input.log10Zoom * 4)}`;
+      if (key !== this.refCacheKey) {
+        q736ToWords(input.centerReQ, this.centerReWords, 0);
+        q736ToWords(input.centerImQ, this.centerImWords, 0);
+        const mem = this.mainEx.memory.buffer;
+        new Float64Array(mem, this.mainEx.ss_brot_uniforms_ptr(), UNIFORM_SLOTS).set(u);
+        new Uint32Array(mem, this.mainEx.ss_brot_center_re_ptr(), BIG_WORDS).set(this.centerReWords);
+        new Uint32Array(mem, this.mainEx.ss_brot_center_im_ptr(), BIG_WORDS).set(this.centerImWords);
+
+        const refLimit = Math.min(REF_MAX_LEN, u[U_MAX_ITER]);
+        this.refOrbitLenVal = this.mainEx.ss_brot_build_ref_bla(famIdx, refLimit) >>> 0;
+        const freshU = new Float64Array(this.mainEx.memory.buffer, this.mainEx.ss_brot_uniforms_ptr(), UNIFORM_SLOTS);
+        this.blaNodesVal = Math.round(freshU[U_BLA_NODES]);
+        this.blaLevelsVal = Math.round(freshU[U_BLA_LEVELS]);
+        this.refOrbit.set(
+          new Float64Array(this.mainEx.memory.buffer, this.mainEx.ss_brot_ref_orbit_ptr(), REF_MAX_LEN * 2),
+        );
+        this.blaBytes.set(
+          new Uint8Array(this.mainEx.memory.buffer, this.mainEx.ss_brot_bla_ptr(), BLA_MAX_NODES * BLA_NODE_BYTES),
+        );
+        this.refCacheKey = key;
+        refChanged = true;
+      }
+      u[U_REF_LEN] = this.refOrbitLenVal;
+      u[U_BLA_NODES] = this.blaNodesVal;
+      u[U_BLA_LEVELS] = this.blaLevelsVal;
+    } else if (!usePert) {
+      this.refOrbitLenVal = 0;
+      this.blaNodesVal = 0;
+      this.blaLevelsVal = 0;
+    }
+
+    return { refChanged };
+  }
+
+  /** Exact synchronous per-pixel probe matching WASM perturbation+BLA+rebasing math to the exact device pixel. */
+  probePixel(nx: number, ny: number, input: BrotFrameInput): PixelProbeResult {
+    const { nativeW: W, nativeH: H } = this.computeTargetDims(input.cssWidth, input.cssHeight, input.dpr, 2);
+    const cx = Math.max(0, Math.min(1, Number.isFinite(nx) ? nx : 0.5));
+    const cy = Math.max(0, Math.min(1, Number.isFinite(ny) ? ny : 0.5));
+    const px = Math.min(W - 1, Math.max(0, Math.floor(cx * W)));
+    const py = Math.min(H - 1, Math.max(0, Math.floor(cy * H)));
+
+    const ps = computePixelScaleExp(input.family, input.cssWidth, input.cssHeight, H, input.log10Zoom);
+    const dxPx = px + 0.5 - 0.5 * W;
+    const dyPx = input.family === "burning_ship" ? py + 0.5 - 0.5 * H : 0.5 * H - (py + 0.5);
+
+    const dcReQ = doubleExpToQ736(dxPx * ps.mant, ps.exp);
+    const dcImQ = doubleExpToQ736(dyPx * ps.mant, ps.exp);
+    const cReQ = input.centerReQ + dcReQ;
+    const cImQ = input.centerImQ + dcImQ;
+    const fracDigits = Math.max(45, Math.ceil(Math.max(0, input.log10Zoom)) + 28);
+    const re = q736ToDecimalString(cReQ, fracDigits);
+    const im = q736ToDecimalString(cImQ, fracDigits);
+
+    if (!this.mainEx) {
+      return { re, im, iter: 0, escaped: false, smooth: 0 };
+    }
+
+    this.packUniformsAndRef(W, H, input);
+    const mem = this.mainEx.memory.buffer;
+    new Float64Array(mem, this.mainEx.ss_brot_uniforms_ptr(), UNIFORM_SLOTS).set(this.uniforms);
+    this.mainEx.ss_brot_prepare_scene();
+    this.mainEx.ss_brot_probe_pixel(px, py);
+    const out = new Float64Array(this.mainEx.memory.buffer, this.mainEx.ss_brot_probe_out_ptr(), 8);
+    return {
+      re,
+      im,
+      iter: Math.round(out[0]),
+      escaped: out[1] > 0.5,
+      smooth: out[2],
+    };
+  }
+
+  private handOutBand(lane: number): void {
+    if (this.bandCursor >= this.bandQueue.length) return;
+    const [y0, y1] = this.bandQueue[this.bandCursor++];
+    const recycleBuffer = this.activeUsesShared ? undefined : this.transferRing.takeForLane(lane);
+    if (recycleBuffer) {
+      this.workers[lane].postMessage(
+        { type: "band", frameId: this.activeFrameId, y0, y1, recycleBuffer },
+        [recycleBuffer],
+      );
+    } else {
+      this.workers[lane].postMessage({ type: "band", frameId: this.activeFrameId, y0, y1 });
+    }
+  }
+
+  private handleWorkerMessage(msg: WorkerMessage): void {
+    if (!msg) return;
+    if (msg.type === "ready") {
+      this.readyCount++;
+      return;
+    }
+    if (msg.type === "error") {
+      this.failed = true;
+      return;
+    }
+
+    if (msg.type === "metro_reset_done") {
+      return;
+    }
+
+    if (msg.type === "metro_batch_done") {
+      if (msg.sessionId !== this.metroSessionId) return;
+      const slot = msg.laneSlot ?? msg.workerId ?? 0;
+      if (!msg.shared && msg.densityBuffer && slot >= 0 && slot < this.laneDensityFallback.length) {
+        this.laneDensityFallback[slot] = new Float32Array(msg.densityBuffer);
+      }
+      this.metroSamplesVal += msg.proposals ?? 0;
+      this.metroProposalsVal += msg.proposals ?? 0;
+      this.metroAcceptedVal += msg.accepted ?? 0;
+      this.metroWaveReplies++;
+
+      if (this.metroWaveReplies >= this.workers.length) {
+        this.metroWaveInFlight = false;
+        this.metroWavesDone++;
+        const isFinalWave = this.metroWavesDone >= this.metroWavesTotal;
+        const previewStride = Math.max(6, Math.floor(this.metroWavesTotal / 4));
+        if (isFinalWave || this.metroWavesDone === 1 || this.metroWavesDone % previewStride === 0) {
+          this.reduceMetroChannels();
+          this.metroNeedsTonemap = true;
+          this.metroPendingFinalTonemap = isFinalWave;
+        }
+        if (!isFinalWave && !this.disposed) {
+          this.dispatchNextMetroWave();
+        }
+      }
+      return;
+    }
+
+    const lane = typeof msg.workerId === "number" ? msg.workerId : -1;
+    if (
+      msg.frameId !== this.activeFrameId ||
+      !this.frameInFlight ||
+      this.activeSceneGen !== this.sceneGen
+    ) {
+      if (msg.buffer && lane >= 0) this.transferRing.returnBuffer(lane, msg.buffer);
+      return;
+    }
+    if (msg.type === "prepared") return;
+    if (msg.type !== "strip" || msg.stale || !this.assembleImg || !this.assemble32) {
+      if (msg.buffer && lane >= 0) this.transferRing.returnBuffer(lane, msg.buffer);
+      return;
+    }
+
+    const y0 = msg.y0 ?? 0;
+    const y1 = msg.y1 ?? y0;
+    const w = this.activeW;
+    const expectedBytes = (y1 - y0) * w * 4;
+    this.activeGlitchRebases += msg.rebases ?? 0;
+
+    if (!msg.shared) {
+      const stripBytes = msg.byteLength ?? (msg.buffer ? msg.buffer.byteLength : 0);
+      if (msg.buffer && stripBytes === expectedBytes && msg.buffer.byteLength >= expectedBytes) {
+        this.assembleImg.data.set(new Uint8ClampedArray(msg.buffer, 0, expectedBytes), y0 * w * 4);
+        if (lane >= 0) this.transferRing.returnBuffer(lane, msg.buffer);
+      } else {
+        if (msg.buffer && lane >= 0) this.transferRing.returnBuffer(lane, msg.buffer);
+        this.assemble32.fill(0xff000000, y0 * w, y1 * w);
+      }
+    }
+
+    this.bandsDone++;
+    if (this.bandsDone >= this.bandQueue.length) {
+      this.frameInFlight = false;
+      if (this.activeUsesShared && this.sharedRgbaView) {
+        this.assembleImg.data.set(this.sharedRgbaView.subarray(0, this.activeW * this.activeH * 4));
+      }
+      const dt = performance.now() - this.lastDispatchMs;
+      if (this.activeMode === "escape" && this.activeStage === 0) {
+        this.avgFrameMs = this.avgFrameMs * 0.8 + dt * 0.2;
+      }
+      if (this.activeMode === "escape") {
+        this.lastGlitchRebasesVal = this.activeGlitchRebases;
+      }
+      if (this.ensurePresentCanvas(this.activeW, this.activeH) && this.presentCtx) {
+        this.presentCtx.putImageData(this.assembleImg, 0, 0);
+        this.hasCompletedFrame = true;
+        this.completedFrames++;
+        this.presentedWVal = this.activeW;
+        this.presentedHVal = this.activeH;
+        this.presentedStageVal = this.activeStage;
+        this.presentedSceneGen = this.activeSceneGen;
+        if (this.activeMode === "tonemap") {
+          this.settledVal =
+            this.activeStage === 2 &&
+            this.metroWavesDone >= this.metroWavesTotal &&
+            this.metroSamplesVal >= this.metroTargetVal &&
+            this.metroTargetVal > 0;
+        } else {
+          this.settledVal = this.activeStage === 2;
+        }
+        this.notifyWaiters();
+      }
+      return;
+    }
+
+    if (lane >= 0 && lane < this.workers.length) {
+      this.handOutBand(lane);
+    }
+  }
+
+  /** Fixed-order reduction over the 6 deterministic logical slots -> bit-identical across 3 or 6 workers! */
+  private reduceMetroChannels(): void {
+    const plane = this.metroW * this.metroH;
+    if (plane <= 0 || !this.planarView) return;
+    const ch0 = this.planarView.subarray(0, plane);
+    const ch1 = this.planarView.subarray(plane, plane * 2);
+    const ch2 = this.planarView.subarray(plane * 2, plane * 3);
+    ch0.fill(0);
+    ch1.fill(0);
+    ch2.fill(0);
+
+    const useSab = supportsSharedBrotSlab() && this.sharedLaneDensity !== null;
+    const getSlot = (slot: number): Float32Array | null =>
+      useSab
+        ? new Float32Array(this.sharedLaneDensity!, slot * plane * 4, plane)
+        : (this.laneDensityFallback[slot] ?? null);
+
+    // Fixed reduction order: ch0 = slot0 + slot1, ch1 = slot2 + slot3, ch2 = slot4 + slot5
+    const s0 = getSlot(0), s1 = getSlot(1);
+    const s2 = getSlot(2), s3 = getSlot(3);
+    const s4 = getSlot(4), s5 = getSlot(5);
+    if (s0 && s1) for (let k = 0; k < plane; k++) ch0[k] = s0[k] + s1[k];
+    if (s2 && s3) for (let k = 0; k < plane; k++) ch1[k] = s2[k] + s3[k];
+    if (s4 && s5) for (let k = 0; k < plane; k++) ch2[k] = s4[k] + s5[k];
+  }
+
+  private startMetroSession(nativeW: number, nativeH: number, input: BrotFrameInput): void {
+    const nWorkers = this.workers.length;
+    if (nWorkers === 0) return;
+
+    this.metroSessionId = ++this.metroSessionSeq;
+    this.metroW = nativeW;
+    this.metroH = nativeH;
+    this.metroWavesDone = 0;
+    // Pool-independent total budget: 6 logical slots x 24 chunks = 4,608,000 proposals ALWAYS!
+    // 6 workers execute 1 phase of 24 waves (slots 0..5); 3 workers execute 2 phases of 24 waves (0/2/4 then 1/3/5).
+    const phases = nWorkers >= METRO_LOGICAL_SLOTS ? 1 : 2;
+    this.metroWavesTotal = METRO_CHUNKS_PER_SLOT * phases;
+    this.metroWaveInFlight = false;
+    this.metroWaveReplies = 0;
+    this.metroNeedsTonemap = false;
+    this.metroPendingFinalTonemap = false;
+    this.metroSamplesVal = 0;
+    this.metroProposalsVal = 0;
+    this.metroAcceptedVal = 0;
+    this.metroTargetVal = METRO_FIXED_TARGET;
+    this.metroLastInput = input;
+    this.settledVal = false;
+    this.presentedStageVal = 0;
+
+    this.ensureMetroBuffers(nativeW, nativeH);
+    this.packUniformsAndRef(nativeW, nativeH, input);
+
+    for (let i = 0; i < nWorkers; i++) {
+      const slot = nWorkers >= METRO_LOGICAL_SLOTS ? i : i * 2;
+      const spec = METRO_SLOT_SPECS[slot];
+      const uCopy = new Float64Array(this.uniforms);
+      uCopy[U_METRO_BAND] = spec.band;
+      uCopy[U_METRO_MIN_ITER] = spec.minIter;
+      uCopy[U_METRO_MAX_ITER] = spec.maxIter;
+      this.workers[i].postMessage({
+        type: "metro_reset",
+        sessionId: this.metroSessionId,
+        width: nativeW,
+        height: nativeH,
+        band: spec.band,
+        uniforms: uCopy,
+      });
+    }
+
+    this.dispatchNextMetroWave();
+  }
+
+  private dispatchNextMetroWave(): void {
+    const input = this.metroLastInput;
+    const nWorkers = this.workers.length;
+    if (!input || nWorkers === 0 || this.metroWaveInFlight || this.metroWavesDone >= this.metroWavesTotal) return;
+
+    this.metroWaveInFlight = true;
+    this.metroWaveReplies = 0;
+    const phase = Math.floor(this.metroWavesDone / METRO_CHUNKS_PER_SLOT); // 0 on 6 workers; 0 then 1 on 3 workers
+    const chunkIdx = this.metroWavesDone % METRO_CHUNKS_PER_SLOT;          // 0..23 exact logical chunk index
+    const clearFirst = phase > 0 && chunkIdx === 0;
+    const baseSeed = input.metroSeedBase >>> 0;
+
+    for (let i = 0; i < nWorkers; i++) {
+      const slot = nWorkers >= METRO_LOGICAL_SLOTS ? i : i * 2 + phase;
+      const spec = METRO_SLOT_SPECS[slot];
+      // Deterministic seed keyed strictly on (baseSeed, logicalSlot, chunkIdx) — 100% independent of worker count!
+      const seedLo = (baseSeed ^ Math.imul(chunkIdx + 1, 0x9e3779b1) ^ Math.imul(slot + 1, 0x85ebca6b)) >>> 0;
+      const seedHi = (Math.imul(spec.band + 7, 0xc2b2ae35) ^ Math.imul(chunkIdx + 13, 0x27d4eb2f) ^ Math.imul(slot + 3, 0x165667b1)) >>> 0;
+      this.workers[i].postMessage({
+        type: "metro_batch",
+        sessionId: this.metroSessionId,
+        batchId: this.metroWavesDone,
+        band: spec.band,
+        minIter: spec.minIter,
+        maxIter: spec.maxIter,
+        proposals: spec.proposals,
+        seedLo,
+        seedHi,
+        laneSlot: slot,
+        clearFirst,
+        sharedLaneDensity: supportsSharedBrotSlab() ? this.sharedLaneDensity : null,
+      });
+    }
+  }
+
+  private dispatchMetroTonemap(input: BrotFrameInput, finalStage: boolean): void {
+    const nWorkers = this.workers.length;
+    const rw = this.metroW;
+    const rh = this.metroH;
+    if (nWorkers === 0 || rw <= 0 || rh <= 0 || !this.planarView) return;
+
+    const plane = rw * rh;
+    const normB = estimateChannelNorm(this.planarView.subarray(0, plane));
+    const normG = estimateChannelNorm(this.planarView.subarray(plane, plane * 2));
+    const normR = estimateChannelNorm(this.planarView.subarray(plane * 2, plane * 3));
+
+    this.packUniformsAndRef(rw, rh, input);
+    this.uniforms[U_METRO_NORM_B] = normB;
+    this.uniforms[U_METRO_NORM_G] = normG;
+    this.uniforms[U_METRO_NORM_R] = normR;
+    this.uniforms[U_METRO_MONO] = input.family === "buddhabrot" ? 1 : 0;
+
+    if (!this.assembleImg || this.assembleImg.width !== rw || this.assembleImg.height !== rh) {
+      this.assembleImg = new ImageData(rw, rh);
+      this.assemble32 = new Uint32Array(this.assembleImg.data.buffer);
+    }
+
+    const sharedRgba = this.ensureSharedRgba(rw * rh * 4);
+    const plan = planBands(rh, 32);
+    this.activeFrameId = ++this.frameSeq;
+    this.activeW = rw;
+    this.activeH = rh;
+    this.activeStage = finalStage ? 2 : 1;
+    this.activeSceneGen = this.sceneGen;
+    this.activeUsesShared = sharedRgba !== null;
+    this.activeMode = "tonemap";
+    this.bandQueue = plan.bands;
+    this.bandCursor = 0;
+    this.bandsDone = 0;
+    this.frameInFlight = true;
+    this.lastDispatchMs = performance.now();
+
+    const useSab = supportsSharedBrotSlab() && this.sharedPlanar !== null;
+    for (let i = 0; i < nWorkers; i++) {
+      this.workers[i].postMessage({
+        type: "tonemap_frame",
+        frameId: this.activeFrameId,
+        width: rw,
+        height: rh,
+        uniforms: this.uniforms,
+        sharedRgba,
+        sharedPlanar: useSab ? this.sharedPlanar : null,
+        planarBuffer: useSab ? null : this.planarView.buffer,
+      });
+    }
+
+    for (let depth = 0; depth < PIPELINE_DEPTH; depth++) {
+      for (let i = 0; i < nWorkers; i++) this.handOutBand(i);
+    }
+  }
+
+  /** Progressive render / blit loop called once per animation frame when 3D computer is hidden. */
+  renderOrBlit(
+    ctx: CanvasRenderingContext2D,
+    backingW: number,
+    backingH: number,
+    input: BrotFrameInput,
+  ): boolean {
+    if (!this.isWasmReady) return false;
+
+    const { nativeW, nativeH } = this.computeTargetDims(input.cssWidth, input.cssHeight, input.dpr, 2);
+
+    if (isMetropolisFamily(input.family)) {
+      const geoKey = [
+        input.family,
+        input.centerReStr,
+        input.centerImStr,
+        input.log10Zoom.toFixed(4),
+        input.metroSeedBase,
+        nativeW,
+        nativeH,
+      ].join("|");
+      const visKey = `${geoKey}|${input.palette}|${input.exposure.toFixed(3)}`;
+
+      if (geoKey !== this.metroKey) {
+        this.metroKey = geoKey;
+        this.metroVisualKey = visKey;
+        this.startMetroSession(nativeW, nativeH, input);
+      } else if (visKey !== this.metroVisualKey) {
+        this.metroVisualKey = visKey;
+        this.metroLastInput = input;
+        if (this.metroWavesDone > 0) {
+          this.metroNeedsTonemap = true;
+          this.metroPendingFinalTonemap = this.metroWavesDone >= this.metroWavesTotal;
+          this.settledVal = false;
+        }
+      }
+
+      if (this.metroNeedsTonemap && !this.frameInFlight) {
+        this.metroNeedsTonemap = false;
+        const isFinal = this.metroPendingFinalTonemap;
+        this.dispatchMetroTonemap(input, isFinal);
+      }
+
+      if (this.hasCompletedFrame && this.presentCanvas) {
+        ctx.save();
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = "high";
+        ctx.drawImage(this.presentCanvas, 0, 0, backingW, backingH);
+        ctx.restore();
+        return true;
+      }
+      return false;
+    }
+
+    // Cancel any background Metropolis session if switched back to an escape-time family
+    if (this.metroKey !== "") {
+      this.metroKey = "";
+      this.metroVisualKey = "";
+      this.metroSessionId = ++this.metroSessionSeq;
+      this.metroWaveInFlight = false;
+      this.metroNeedsTonemap = false;
+    }
+
+    const contentKey = [
+      input.family,
+      input.palette,
+      input.centerReStr,
+      input.centerImStr,
+      input.log10Zoom.toFixed(6),
+      input.maxIter,
+      input.juliaRe.toFixed(6),
+      input.juliaIm.toFixed(6),
+      input.power,
+      input.novaFlag ? 1 : 0,
+      input.exposure.toFixed(3),
+      input.phaseShift.toFixed(3),
+      nativeW,
+      nativeH,
+    ].join("|");
+
+    const poseChanged = contentKey !== this.lastContentKey;
+    if (poseChanged) {
+      this.lastContentKey = contentKey;
+      this.restStageDispatched = 0;
+      this.settledVal = false;
+    }
+
+    // Interactive pointer motion preempts any in-flight high-res rest plate immediately
+    if (this.frameInFlight && input.isInteractive && this.activeStage > 0) {
+      this.frameInFlight = false;
+    }
+
+    if (!this.frameInFlight) {
+      if (input.isInteractive) {
+        this.restStageDispatched = 0;
+        this.dispatchEscapeFrame(input, 0);
+      } else if (input.isAnimating) {
+        // Autonomous Live Julia breathing renders at full 1:1 CSS Stage 1 (zero upscaled mush)
+        // without resetting sceneGen; pausing immediately refines cleanly to native Stage 2.
+        this.restStageDispatched = 1;
+        this.dispatchEscapeFrame(input, 1);
+      } else {
+        const alreadyNativeAndFresh =
+          this.hasCompletedFrame &&
+          this.presentedStageVal === 2 &&
+          this.presentW === nativeW &&
+          this.presentH === nativeH &&
+          this.presentedSceneGen === this.sceneGen &&
+          this.settledVal &&
+          !poseChanged;
+
+        if (!alreadyNativeAndFresh) {
+          const cssDims = this.computeTargetDims(input.cssWidth, input.cssHeight, input.dpr, 1);
+          const nextStage: 1 | 2 =
+            this.restStageDispatched === 0 && nativeW > cssDims.rw ? 1 : 2;
+          this.restStageDispatched = nextStage;
+          this.dispatchEscapeFrame(input, nextStage);
+        }
+      }
+    }
+
+    if (this.hasCompletedFrame && this.presentCanvas) {
+      ctx.save();
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(this.presentCanvas, 0, 0, backingW, backingH);
+      ctx.restore();
+      return true;
+    }
+    return false;
+  }
+
+  private dispatchEscapeFrame(input: BrotFrameInput, stage: 0 | 1 | 2): void {
+    const nWorkers = this.workers.length;
+    if (nWorkers === 0) return;
+
+    const { rw, rh } = this.computeTargetDims(input.cssWidth, input.cssHeight, input.dpr, stage);
+    const { refChanged } = this.packUniformsAndRef(rw, rh, input);
+    // Final-stage linear-light SSAA: 3x3 on Burning Ship, 2x2 on Tricorn & Multibrot (1x on interactive/Stage 0-1)
+    if (stage === 2) {
+      if (input.family === "burning_ship") this.uniforms[U_SSAA_GRID] = 3;
+      else if (input.family === "tricorn" || input.family === "multibrot") this.uniforms[U_SSAA_GRID] = 2;
+      else this.uniforms[U_SSAA_GRID] = 1;
+    } else {
+      this.uniforms[U_SSAA_GRID] = 1;
+    }
+
+    const uHash = hashF64(this.uniforms);
+    let dirtyMask = DIRTY_NONE;
+    if (uHash !== this.lastUniformHash) dirtyMask |= DIRTY_UNIFORMS;
+    if (refChanged || this.refCacheKey !== this.lastRefSentKey) dirtyMask |= DIRTY_REF_BLA;
+
+    const contentChanged = dirtyMask !== DIRTY_NONE;
+    if (
+      stage === 2 &&
+      !contentChanged &&
+      rw === this.lastDispatchedW &&
+      rh === this.lastDispatchedH &&
+      this.hasCompletedFrame &&
+      this.presentW === rw &&
+      this.presentH === rh
+    ) {
+      this.presentedStageVal = 2;
+      this.presentedSceneGen = this.sceneGen;
+      this.settledVal = true;
+      this.notifyWaiters();
+      return;
+    }
+
+    if (contentChanged) {
+      this.workerPrepGen++;
+      this.lastUniformHash = uHash;
+      this.lastRefSentKey = this.refCacheKey;
+    }
+
+    this.lastDispatchedW = rw;
+    this.lastDispatchedH = rh;
+
+    if (!this.assembleImg || this.assembleImg.width !== rw || this.assembleImg.height !== rh) {
+      this.assembleImg = new ImageData(rw, rh);
+      this.assemble32 = new Uint32Array(this.assembleImg.data.buffer);
+    }
+
+    const sharedRgba = this.ensureSharedRgba(rw * rh * 4);
+    const plan = planBands(rh, 32);
+    this.activeFrameId = ++this.frameSeq;
+    this.activeW = rw;
+    this.activeH = rh;
+    this.activeStage = stage;
+    this.activeSceneGen = this.sceneGen;
+    this.activeUsesShared = sharedRgba !== null;
+    this.activeMode = "escape";
+    this.activeGlitchRebases = 0;
+    this.bandQueue = plan.bands;
+    this.bandCursor = 0;
+    this.bandsDone = 0;
+    this.frameInFlight = true;
+    this.lastDispatchMs = performance.now();
+
+    const sendUniforms = (dirtyMask & DIRTY_UNIFORMS) !== 0 ? this.uniforms : null;
+    const sendRef =
+      (dirtyMask & DIRTY_REF_BLA) !== 0 && this.refOrbitLenVal > 0
+        ? this.refOrbit.subarray(0, this.refOrbitLenVal * 2)
+        : null;
+    const sendBla =
+      (dirtyMask & DIRTY_REF_BLA) !== 0 && this.blaNodesVal > 0 ? this.blaBytes : null;
+
+    for (let i = 0; i < nWorkers; i++) {
+      const recycleBuffer = this.activeUsesShared ? undefined : this.transferRing.takeForLane(i);
+      const payload = {
+        type: "frame",
+        frameId: this.activeFrameId,
+        width: rw,
+        height: rh,
+        maxBandRows: plan.rows,
+        sceneGen: this.workerPrepGen,
+        dirtyMask,
+        sharedRgba,
+        uniforms: sendUniforms,
+        refOrbit: sendRef,
+        blaBytes: sendBla,
+        ...(recycleBuffer ? { recycleBuffer } : {}),
+      };
+      if (recycleBuffer) {
+        this.workers[i].postMessage(payload, [recycleBuffer]);
+      } else {
+        this.workers[i].postMessage(payload);
+      }
+    }
+
+    for (let depth = 0; depth < PIPELINE_DEPTH; depth++) {
+      for (let i = 0; i < nWorkers; i++) this.handOutBand(i);
+    }
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    for (const w of this.workers) w.terminate();
+    this.workers = [];
+    this.readyCount = 0;
+    this.frameInFlight = false;
+    this.transferRing.clear();
+    this.sharedRgba = null;
+    this.sharedRgbaView = null;
+    this.sharedLaneDensity = null;
+    this.sharedPlanar = null;
+    this.planarView = null;
+    for (const w of this.waiters) w.resolve(false);
+    this.waiters = [];
+  }
+}

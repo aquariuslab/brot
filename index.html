@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#000000" />
+    <meta name="color-scheme" content="dark" />
+    <meta
+      name="description"
+      content="eight fractal families rendered at native resolution in freestanding softspace_brot.wasm on a flat working slab with unbounded reversible time, coupled live beside the 12-vessel aquarius computer."
+    />
+    <title>aquarius brot</title>
+    <link rel="canonical" href="https://brot.aquariuslab.org/" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="aquarius♒︎lab" />
+    <meta property="og:title" content="aquarius brot" />
+    <meta
+      property="og:description"
+      content="eight fractal families rendered at native resolution in freestanding softspace_brot.wasm on a flat working slab with unbounded reversible time, coupled live beside the 12-vessel aquarius computer."
+    />
+    <meta property="og:url" content="https://brot.aquariuslab.org/" />
+    <meta property="og:image" content="https://brot.aquariuslab.org/og/brot-20261216.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:type" content="image/png" />
+    <meta
+      property="og:image:alt"
+      content="deep fractal plate rendered in softspace alongside the 12-vessel aquarius computer on obsidian black."
+    />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="aquarius brot" />
+    <meta
+      name="twitter:description"
+      content="eight fractal families rendered at native resolution in freestanding softspace_brot.wasm on a flat working slab with unbounded reversible time, coupled live beside the 12-vessel aquarius computer."
+    />
+    <meta name="twitter:image" content="https://brot.aquariuslab.org/og/brot-20261216.png" />
+    <meta
+      name="twitter:image:alt"
+      content="deep fractal plate rendered in softspace alongside the 12-vessel aquarius computer on obsidian black."
+    />
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <main id="stage" data-computer-open="false">
+      <canvas
+        id="brot-viewport"
+        role="img"
+        aria-label="fractal plate. drag to pan, scroll or pinch to zoom, double-click to zoom in, shift-drag to bend the julia parameter."
+      ></canvas>
+      <canvas
+        id="computer-viewport"
+        role="img"
+        aria-label="the 12-vessel aquarius computer. drag to orbit, scroll to zoom."
+        hidden
+      ></canvas>
+
+      <aside id="instrument-strip" aria-label="live readout">
+        <div id="tabular-readout"></div>
+        <svg id="vessel-micrometer" width="48" height="10" viewBox="0 0 48 10" aria-hidden="true"></svg>
+      </aside>
+
+      <nav id="instrument-dock" role="toolbar" aria-label="instrument"></nav>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

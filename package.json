@@ -1,0 +1,19 @@
+{
+  "name": "aquarius-brot",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone native softspace fractal instrument (arbitrary-depth perturbation Mandelbrot, reversible Metropolis Buddhabrot/Nebulabrot, Burning Ship, Julia, Tricorn, Multibrot, Newton) coupled to the 12-vessel D12 aquarius computer",
+  "scripts": {
+    "dev": "vite",
+    "build:wasm": "make -C native wasm",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --port 4183",
+    "verify": "node tests/verify_brot.mjs"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3",
+    "vite": "^7.3.0"
+  }
+}
