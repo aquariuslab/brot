@@ -10,11 +10,9 @@ declare global {
 function boot(): void {
   const brotCanvas = document.getElementById("brot-viewport") as HTMLCanvasElement | null;
   const computerCanvas = document.getElementById("computer-viewport") as HTMLCanvasElement | null;
-  const readoutEl = document.getElementById("tabular-readout");
-  const meterEl = document.getElementById("vessel-micrometer") as SVGSVGElement | null;
   const dockEl = document.getElementById("instrument-dock");
 
-  if (!brotCanvas || !computerCanvas || !readoutEl || !meterEl || !dockEl) {
+  if (!brotCanvas || !computerCanvas || !dockEl) {
     throw new Error("Missing aquarius-brot stage mount elements");
   }
 
@@ -27,7 +25,7 @@ function boot(): void {
     },
   });
 
-  ui = mountBrotUi(app, { readoutEl, meterEl, dockEl });
+  ui = mountBrotUi(app, { dockEl });
   window.__aquariusBrot = app;
   app.start();
 }

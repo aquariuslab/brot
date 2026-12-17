@@ -2748,3 +2748,83 @@ int main(void) {
     return 0;
 }
 #endif
+
+#ifdef __wasm__
+#include "plate.h"
+static float optical_orbit[4*BROT_REF_MAX_LEN];
+static int refine_plate;
+BROT_EXPORT void ss_plate_refine(int refine){refine_plate=refine;}
+BROT_EXPORT OpticalCommand *ss_plate_prepare(void) {
+    const double *u = g_uniforms;
+    int family = (int)u[U_FAMILY];
+    if (family==1 || family==2 || family==7) return 0;
+    ss_brot_prepare_scene();
+    plate.count=0;
+    for (int i=0;i<16;i++) plate.lens[i]=(float)u[i];
+    plate.lens[16]=(float)g_frame_nu0;
+    plate.lens[17]=(float)g_frame_nu_span;
+    double step=ss_ldexp(u[U_PSCALE_MANT],(int)u[U_PSCALE_EXP]);
+    plate.lens[18]=(float)step;
+    plate.lens[19]=0;
+    if(family==0 && u[U_USE_PERTURB] && g_ref_len>1) {
+        /* P(q) is the orbit perturbation on the entire unit screen disk.
+         * P' = 2 Z P + P^2 + radius * dc/dpixel * q. Each stage retains
+         * powers through N. Bound the omitted tail in the coefficient
+         * one-norm plus the propagated previous remainder. Only advance
+         * while the whole disk remains below bailout and the truncation
+         * bound is small relative to its linear image. This controls
+         * truncation, not roundoff in the subsequent GPU continuation. */
+        enum { N=16 };
+        const double r=.5*ss_sqrt(u[U_WIDTH]*u[U_WIDTH]+u[U_HEIGHT]*u[U_HEIGHT]);
+        double ar[N+1]={0},ai[N+1]={0},mag[N+1]={0},err=0,norm=0;
+        double nr[N+1],ni[N+1];
+        int k=0;
+        for (int j=0;j<g_ref_len;j++){
+            for(int d=0;d<2;d++){
+                double z=g_ref_orbit[2*j+d];
+                optical_orbit[4*j+d]=(float)z;
+                optical_orbit[4*j+2+d]=(float)(z-(float)z);
+            }
+        }
+        for (;k<g_ref_len-1;k++){
+            double x=g_ref_orbit[2*k], y=g_ref_orbit[2*k+1];
+            double zm=ss_sqrt(x*x+y*y);
+            if(zm+norm+err>=2.)break;
+            double tail=0,upper=0;
+            for(int j=1;j<=N;j++){
+                upper+=mag[N+1-j];
+                tail+=mag[j]*upper;
+                nr[j]=2*(x*ar[j]-y*ai[j]);
+                ni[j]=2*(x*ai[j]+y*ar[j]);
+                for(int t=1;t<j;t++){
+                    nr[j]+=ar[t]*ar[j-t]-ai[t]*ai[j-t];
+                    ni[j]+=ar[t]*ai[j-t]+ai[t]*ar[j-t];
+                }
+            }
+            nr[1]+=step*r;
+            double ne=(2*(zm+norm)+err)*err+tail;
+            const double linear=ss_sqrt(nr[1]*nr[1]+ni[1]*ni[1]);
+            if(ne>((refine_plate || u[U_LOG10_ZOOM]<12.)?2e-14:2e-10)*linear || linear>8.)break;
+            err=ne;norm=0;
+            for(int j=1;j<=N;j++) {
+                ar[j]=nr[j]; ai[j]=ni[j];
+                mag[j]=ss_sqrt(nr[j]*nr[j]+ni[j]*ni[j]); norm+=mag[j];
+            }
+        }
+        if(k<1 || ss_fabs(ar[1])+ss_fabs(ai[1])<1.e-28) return 0;
+        plate.lens[19]=(float)g_ref_len;
+        plate.lens[89]=(float)refine_plate;
+        plate.lens[23]=(float)(step-(float)step);
+        plate.lens[88]=(float)(1./r-(float)(1./r));
+        plate.lens[20]=(float)(1./r);plate.lens[21]=(float)err;plate.lens[22]=(float)k;
+        for(int j=1;j<=N;j++){
+            plate.lens[24+2*(j-1)]=(float)ar[j];
+            plate.lens[25+2*(j-1)]=(float)ai[j];
+            plate.lens[56+2*(j-1)]=(float)(ar[j]-(float)ar[j]);
+            plate.lens[57+2*(j-1)]=(float)(ai[j]-(float)ai[j]);
+        }
+    } else if (u[U_LOG10_ZOOM]>2.25) return 0;
+    bind_plane(optical_orbit,256,32,1,4,0);
+    return &plate;
+}
+#endif

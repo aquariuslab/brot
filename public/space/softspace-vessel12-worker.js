@@ -22,23 +22,24 @@ self.onmessage = async (ev) => {
     return;
   }
   if (m.type === "render" && ex) {
-    ex.ss_v12_set_sim_units(m.simUnits, m.timeSec);
-    if (m.pulse > 0.001) ex.ss_v12_pulse(m.activeMask || 4095, m.pulse);
+    new Float64Array(ex.memory.buffer, ex.ss_v12_lens_ptr(), 41).set(m.lens);
+    ex.ss_v12_observe();
     const w = m.width | 0;
     const h = m.height | 0;
     const y0 = m.y0 | 0;
     const y1 = m.y1 | 0;
-    const lit = ex.ss_v12_render_band(w, h, y0, y1, m.yaw, m.pitch, m.dist, m.focusRing | 0) >>> 0;
-    const bytes = w * (y1 - y0) * 4;
-    const ptr = ex.ss_v12_rgba_ptr();
-    const src = new Uint8Array(ex.memory.buffer, ptr, bytes);
-    if (m.sharedRgba && y1 * w * 4 <= m.sharedRgba.byteLength) {
-      new Uint8Array(m.sharedRgba, y0 * w * 4, bytes).set(src);
-      self.postMessage({ type: "band", frameId: m.frameId, workerId: laneId, y0, y1, lit, shared: true });
-    } else {
-      const out = new ArrayBuffer(bytes);
-      new Uint8Array(out).set(src);
-      self.postMessage({ type: "band", frameId: m.frameId, workerId: laneId, y0, y1, lit, buffer: out }, [out]);
+    const bytes = w * (y1-y0) * 4;
+    const shared = !!m.sharedRgba;
+    const out = shared ? new Uint8Array(m.sharedRgba, y0*w*4, bytes) : new Uint8Array(bytes);
+    const rows = Math.max(1, Math.floor(1048576 / w));
+    let lit = 0;
+    for (let y = y0; y < y1; y += rows) {
+      const end = Math.min(y1,y+rows);
+      lit += ex.ss_v12_render_band(w,h,y,end,m.yaw,m.pitch,m.dist,m.focusRing|0) >>> 0;
+      out.set(new Uint8Array(ex.memory.buffer,ex.ss_v12_rgba_ptr(),w*(end-y)*4),(y-y0)*w*4);
     }
+    const packet = {type:"band", frameId:m.frameId, workerId:laneId,y0,y1,lit,shared};
+    if (shared) self.postMessage(packet);
+    else self.postMessage({...packet,buffer:out.buffer},[out.buffer]);
   }
 };

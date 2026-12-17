@@ -1,9 +1,5 @@
-// src/engine/computerCore.ts
-// Always-on 12-vessel aquarius computer core powered directly by freestanding zero-import
-// `space/softspace_vessel12.wasm` (exact RingModesSolver on Z_M x Z_M + pure-CPU analytic
-// 12-vessel PMMA/copper/cobalt/flux band renderer over SharedArrayBuffer).
-// Zero legacy GPU dependency, zero duplicate FrameLatticeUpdater, zero second rAF loop.
-
+// The cutaway is a read port on the world module. Each optical worker
+// receives the same immutable phase, charges, fluxes and sector readouts.
 export type ComputerBackendKind = "softspace-wasm" | "standby";
 export type ComputerCameraPreset = "ring" | "split" | "equator" | "pole";
 
@@ -23,8 +19,10 @@ export class AquariusComputerCore {
   private readonly canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D | null = null;
   private coreEx: Record<string, any> | null = null;
-  private qView: Float64Array | null = null;
-  private fluxView: Float64Array | null = null;
+  private module: WebAssembly.Module | null = null;
+  private bytes: ArrayBuffer | null = null;
+  private held = false;
+  private readonly lens = new Float64Array(41);
 
   private workers: Worker[] = [];
   private workersReady = 0;
@@ -51,12 +49,8 @@ export class AquariusComputerCore {
   private lastPy = 0;
 
   private simUnitsVal = 0;
-  private timeSecVal = 0;
   private tickCount = 0;
   private mutationSeq = 0;
-  private pulseIntensity = 0;
-  private energyScale = 1.0;
-  private activeMask = 4095;
   private disposed = false;
 
   readonly vesselQ = new Float64Array(12);
@@ -102,11 +96,12 @@ export class AquariusComputerCore {
   get simUnits(): number { return this.simUnitsVal; }
   get ticks(): number { return this.tickCount; }
   get stateMutationSeq(): number { return this.mutationSeq; }
+  get machine() { return this.coreEx; }
   get isCoreReady(): boolean { return this.coreEx !== null; }
 
   getSlabBreakdown(): Record<string, number> {
     return {
-      computerWasmBytes: 20888,
+      computerWasmBytes: this.bytes?.byteLength ?? 0,
       computerModes: 12 * 8 * 2 + 12 * 4,
     };
   }
@@ -118,7 +113,7 @@ export class AquariusComputerCore {
 
   getStats(): ComputerEngineStats | null {
     if (!this.coreEx) return null;
-    const fps = this.avgFrameMs > 0.1 ? Math.min(120, 1000 / this.avgFrameMs) : 60;
+    const fps = this.avgFrameMs > 0.1 ? 1000 / this.avgFrameMs : 0;
     return {
       tier: 0,
       backend: "softspace-wasm",
@@ -132,27 +127,16 @@ export class AquariusComputerCore {
     };
   }
 
-  async initCore(): Promise<void> {
+  bindMachine(ex: Record<string, any>, mod: WebAssembly.Module, bytes: ArrayBuffer): void {
     if (this.coreEx || this.disposed) return;
-    try {
-      const resp = await fetch("/space/softspace_vessel12.wasm");
-      if (!resp.ok) return;
-      const bytes = await resp.arrayBuffer();
-      const mod = await WebAssembly.compile(bytes);
-      if (this.disposed) return;
-      const inst = await WebAssembly.instantiate(mod, {});
-      const ex = inst.exports as Record<string, any>;
-      ex.ss_v12_init();
-      this.coreEx = ex;
-      this.qView = new Float64Array(ex.memory.buffer, ex.ss_v12_q_ptr(), 12);
-      this.fluxView = new Float64Array(ex.memory.buffer, ex.ss_v12_flux_ptr(), 12);
-      this.backendVal = "softspace-wasm";
-      (window as unknown as { __colonyOpticalEngineStats?: () => ComputerEngineStats | null }).__colonyOpticalEngineStats =
-        () => this.getStats();
-      this.spawnWorkers(mod, bytes);
-    } catch {
-      // Remain standby cleanly if fetch fails
-    }
+    ex.ss_v12_init();
+    this.coreEx=ex;
+    this.module = mod;
+    this.bytes = bytes;
+    this.backendVal = "softspace-wasm";
+    if (this.held) ex.ss_v12_hold(performance.now(), 1);
+    this.refresh();
+    if (this.visibleVal) this.spawnWorkers(mod, bytes);
   }
 
   private spawnWorkers(mod: WebAssembly.Module, bytes: ArrayBuffer): void {
@@ -186,7 +170,7 @@ export class AquariusComputerCore {
       if (this.bandsPending <= 0) {
         this.frameInFlight = false;
         const dt = performance.now() - this.lastDispatchMs;
-        if (dt > 0.5 && dt < 250) {
+        if (dt > 0) {
           this.avgFrameMs = this.avgFrameMs * 0.8 + dt * 0.2;
         }
         if (this.ctx && this.assembleImg) {
@@ -204,48 +188,55 @@ export class AquariusComputerCore {
     }
   }
 
-  tick(dtSec: number, energyScale = 1.0, activePhase12Mask = 4095): boolean {
-    if (!this.coreEx || !this.qView || !this.fluxView) return false;
-    const dt = Math.max(0.001, Math.min(0.05, dtSec));
-    this.timeSecVal += dt;
-    this.energyScale = Math.max(0.35, Math.min(2.2, energyScale));
-    this.activeMask = activePhase12Mask || 4095;
-    this.pulseIntensity = Math.max(0, this.pulseIntensity - dt * 1.6);
-    this.simUnitsVal = (this.simUnitsVal + dt * 750 * 0.55) % 2250000;
+  hold(value: boolean): void {
+    this.held = value;
+    this.coreEx?.ss_v12_hold(performance.now(), Number(value));
+  }
+
+  due(): number {
+    return this.coreEx?.ss_v12_due(performance.now()) ?? 0;
+  }
+
+  advance(): boolean {
+    if (!this.coreEx?.ss_v12_advance()) return false;
     this.tickCount++;
-
-    this.coreEx.ss_v12_set_sim_units(this.simUnitsVal, this.timeSecVal);
-    if (this.pulseIntensity > 0.001) {
-      this.coreEx.ss_v12_pulse(this.activeMask, this.pulseIntensity);
-    }
-
-    let qMean = 0;
-    for (let i = 0; i < 12; i++) {
-      this.vesselQ[i] = this.qView[i];
-      this.vesselFlux[i] = this.fluxView[i];
-      qMean += this.vesselQ[i];
-    }
-    qMean /= 12;
-    const pBoost = this.pulseIntensity * 0.18;
-    for (let i = 0; i < 12; i++) {
-      const qSpatial = Math.min(1.0, Math.abs(this.vesselQ[i] - qMean) * 1.65);
-      const fluxNorm = Math.min(1.0, Math.abs(this.vesselFlux[i]) / 0.2218);
-      this.vesselMeterNorm[i] = Math.max(0.14, Math.min(1.0, 0.20 + 0.42 * qSpatial + 0.34 * fluxNorm + pBoost));
-    }
-
-    if (this.visibleVal) {
-      this.dispatchFrame();
-    }
+    this.refresh();
     return true;
   }
 
+  observe(commit: Float64Array): void {
+    const ex = this.coreEx;
+    if (!ex) return;
+    new Float64Array(ex.memory.buffer, ex.ss_v12_lens_ptr(), 41).set(commit);
+    ex.ss_v12_observe();
+    this.tickCount++;
+    this.refresh();
+  }
+
+  refresh(): void {
+    const ex = this.coreEx;
+    if (!ex) return;
+    this.lens.set(new Float64Array(ex.memory.buffer, ex.ss_v12_read(), 41));
+    this.simUnitsVal = this.lens[0];
+    for (let i = 0; i < 12; i++) {
+      this.vesselQ[i] = this.lens[5+i];
+      this.vesselFlux[i] = this.lens[17+i];
+      this.vesselMeterNorm[i] = Math.min(1, Math.abs(this.vesselFlux[i]) / .2218);
+    }
+  }
+
+  present(): void {
+    if (this.visibleVal) this.dispatchFrame();
+  }
+
   private dispatchFrame(): void {
-    if (this.frameInFlight || !this.coreEx) return;
+    if (this.frameInFlight || !this.coreEx || !this.visibleVal ||
+        !this.workers.length || this.workersReady !== this.workers.length) return;
     const rect = this.canvas.getBoundingClientRect();
-    const cssW = Math.max(120, Math.round(rect.width || this.canvas.clientWidth || 604));
-    const cssH = Math.max(120, Math.round(rect.height || this.canvas.clientHeight || 900));
-    const rw = Math.min(720, cssW);
-    const rh = Math.min(900, Math.max(120, Math.round((rw * cssH) / cssW)));
+    const rw = Math.round(rect.width * (window.devicePixelRatio || 1));
+    const rh = Math.round(rect.height * (window.devicePixelRatio || 1));
+    if (rw < 1 || rh < 1) return;
+    this.refresh();
 
     if (!this.assembleImg || this.assembleImg.width !== rw || this.assembleImg.height !== rh) {
       this.assembleImg = new ImageData(rw, rh);
@@ -277,10 +268,7 @@ export class AquariusComputerCore {
           height: rh,
           y0,
           y1,
-          simUnits: this.simUnitsVal,
-          timeSec: this.timeSecVal,
-          pulse: this.pulseIntensity,
-          activeMask: this.activeMask,
+          lens: this.lens,
           yaw: this.yaw,
           pitch: this.pitch,
           dist: this.dist,
@@ -291,30 +279,9 @@ export class AquariusComputerCore {
       return;
     }
 
-    const t0 = performance.now();
-    this.coreEx.ss_v12_render_band(rw, rh, 0, rh, this.yaw, this.pitch, this.dist, focusRing);
-    const src = new Uint8Array(this.coreEx.memory.buffer, this.coreEx.ss_v12_rgba_ptr(), totalBytes);
-    this.assembleImg.data.set(src);
-    if (this.ctx) {
-      if (this.canvas.width !== rw || this.canvas.height !== rh) {
-        this.canvas.width = rw;
-        this.canvas.height = rh;
-      }
-      this.ctx.putImageData(this.assembleImg, 0, 0);
-      this.renderedFrames++;
-    }
-    const dt = performance.now() - t0;
-    if (dt > 0.5 && dt < 250) this.avgFrameMs = this.avgFrameMs * 0.8 + dt * 0.2;
   }
 
-  notifyFractalEvent(pulseStrength = 0.85, energyBoost = 1.25): void {
-    this.mutationSeq++;
-    this.pulseIntensity = Math.min(1.8, Math.max(this.pulseIntensity, pulseStrength));
-    this.energyScale = Math.max(this.energyScale, Math.min(2.0, energyBoost));
-    if (this.coreEx) {
-      this.coreEx.ss_v12_pulse(this.activeMask, this.pulseIntensity);
-    }
-  }
+  noteInput(): void { this.mutationSeq++; }
 
   async setVisible(visible: boolean): Promise<void> {
     if (this.disposed) return;
@@ -323,10 +290,7 @@ export class AquariusComputerCore {
     if (!visible) return;
     void this.canvas.getBoundingClientRect();
     this.applyRingCameraFraming();
-    this.pulseIntensity = Math.max(this.pulseIntensity, 0.75);
-    if (!this.coreEx) {
-      await this.initCore();
-    }
+    if (this.module && this.bytes && !this.workers.length) this.spawnWorkers(this.module, this.bytes);
     this.dispatchFrame();
   }
 

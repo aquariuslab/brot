@@ -1,14 +1,3 @@
-/**
- * Instrument surface: the top-left tabular readout, the 12-bar vessel meter and the
- * five-button icon dock. Display-only elements never take pointer input; every action
- * lives in the dock or on its keyboard shortcut. Canvas input (zoom, pan, Julia bend)
- * belongs to the engine.
- *
- * Readout: magnification · working-slab size · measured rate · signed reversible step
- *          e.g. 1.00e+00 · 58.4 KB · 60.0 Hz · t+000000
- * Meter:   twelve hairline bars, one per vessel, scaled by the live RingModesSolver q[0..11].
- */
-
 import type {
   BrotComputerController,
   BrotComputerSnapshot,
@@ -18,8 +7,6 @@ import type {
 import { DOCK_BUTTONS, type DockAction, type DockButtonSpec } from "./icons";
 
 export interface BrotUiMount {
-  readonly readoutEl: HTMLElement;
-  readonly meterEl: SVGSVGElement;
   readonly dockEl: HTMLElement;
 }
 
@@ -27,15 +14,6 @@ export interface BrotUiHandle {
   render(snapshot: BrotComputerSnapshot): void;
   dispose(): void;
 }
-
-const SVG_NS = "http://www.w3.org/2000/svg";
-const SEP = " · ";
-const METER_BARS = 12;
-const METER_HEIGHT = 10;
-const METER_PITCH = 4;
-const METER_X0 = 2;
-/** The rate digits refresh twice a second so they stay legible; everything else is per frame. */
-const HZ_REFRESH_MS = 500;
 
 const FAMILY_NAMES: Readonly<Record<FractalFamilyId, string>> = {
   mandelbrot: "Mandelbrot",
@@ -54,10 +32,6 @@ const PALETTE_NAMES: Readonly<Record<PaletteId, string>> = {
   spectral_blackbody: "spectral blackbody",
   distance_relief: "distance relief",
 };
-
-function clamp(v: number, lo: number, hi: number): number {
-  return Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : lo;
-}
 
 export function formatStep(step: number): string {
   const n = Math.trunc(Number.isFinite(step) ? step : 0);
@@ -81,14 +55,14 @@ function labelFor(spec: DockButtonSpec, s: BrotComputerSnapshot | null): string 
     case "palette":
       return s ? `${spec.label}: ${PALETTE_NAMES[s.palette] ?? s.palette} (P)` : `${spec.label} (P)`;
     case "time":
-      return `${spec.label} (R); pause (Space)`;
+      return `${spec.label} (R), pause (Space)`;
     default:
       return `${spec.label} (${spec.shortcut})`;
   }
 }
 
 export function mountBrotUi(controller: BrotComputerController, mount: BrotUiMount): BrotUiHandle {
-  const { readoutEl, meterEl, dockEl } = mount;
+  const { dockEl } = mount;
 
   // Dock: one button per action, glyph only.
   const buttons = new Map<DockAction, HTMLButtonElement>();
@@ -108,23 +82,6 @@ export function mountBrotUi(controller: BrotComputerController, mount: BrotUiMou
     specs.set(spec.action, spec);
   }
 
-  // Meter: twelve 1 px bars on integer x positions, bottom-anchored.
-  meterEl.replaceChildren();
-  const bars: SVGRectElement[] = [];
-  const barHeights = new Float64Array(METER_BARS).fill(-1);
-  for (let k = 0; k < METER_BARS; k++) {
-    const bar = document.createElementNS(SVG_NS, "rect");
-    bar.setAttribute("x", String(METER_X0 + k * METER_PITCH));
-    bar.setAttribute("width", "1");
-    bar.setAttribute("y", String(METER_HEIGHT));
-    bar.setAttribute("height", "0");
-    meterEl.appendChild(bar);
-    bars.push(bar);
-  }
-
-  let lastReadout = "";
-  let hzText = "";
-  let hzStamp = Number.NEGATIVE_INFINITY;
   const lastAttr = new Map<string, string>();
 
   const setAttr = (action: DockAction, name: string, value: string): void => {
@@ -135,28 +92,6 @@ export function mountBrotUi(controller: BrotComputerController, mount: BrotUiMou
   };
 
   function render(s: BrotComputerSnapshot): void {
-    const now = performance.now();
-    if (hzText === "" || now - hzStamp >= HZ_REFRESH_MS) {
-      hzText = `${clamp(s.fps, 0, 999.9).toFixed(1)} Hz`;
-      hzStamp = now;
-    }
-    const readout =
-      s.zoomLabel + SEP + `${s.workingSlabKb.toFixed(1)} KB` + SEP + hzText + SEP + formatStep(s.simStep);
-    if (readout !== lastReadout) {
-      readoutEl.textContent = readout;
-      lastReadout = readout;
-    }
-
-    const norm = s.vesselMeterNorm;
-    for (let k = 0; k < METER_BARS; k++) {
-      const h = Math.round(METER_HEIGHT * clamp(norm[k] ?? 0, 0, 1) * 100) / 100;
-      if (h !== barHeights[k]) {
-        barHeights[k] = h;
-        bars[k].setAttribute("y", String(METER_HEIGHT - h));
-        bars[k].setAttribute("height", String(h));
-      }
-    }
-
     setAttr("computer", "aria-pressed", String(s.computerVisible));
     setAttr("time", "aria-pressed", String(s.timeDirection === -1));
     setAttr("time", "data-paused", String(s.paused));
@@ -237,7 +172,6 @@ export function mountBrotUi(controller: BrotComputerController, mount: BrotUiMou
       dockEl.removeEventListener("click", onClick);
       window.removeEventListener("keydown", onKey);
       dockEl.replaceChildren();
-      meterEl.replaceChildren();
       buttons.clear();
     },
   };

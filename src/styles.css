@@ -28,7 +28,7 @@ html,
 body {
   width: 100%;
   height: 100%;
-  min-height: 100lvh;
+  min-height: 100dvh;
   overflow: hidden;
   overscroll-behavior: none;
   background: var(--black);
@@ -45,7 +45,7 @@ body {
   top: 0;
   left: 0;
   width: 100vw;
-  height: 100lvh;
+  height: 100dvh;
   min-height: 100dvh;
   overflow: hidden;
   background: var(--black);
@@ -143,41 +143,6 @@ body {
     bottom: auto;
     height: 1px;
   }
-}
-
-/* Display only: no pointer input, no hover, no frame. */
-#instrument-strip {
-  position: fixed;
-  top: max(var(--edge), env(safe-area-inset-top));
-  left: max(var(--edge), env(safe-area-inset-left));
-  z-index: 10;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 7px;
-  pointer-events: none;
-}
-
-#tabular-readout {
-  font-family: var(--mono);
-  font-size: 11px;
-  line-height: 14px;
-  font-variant-numeric: tabular-nums slashed-zero;
-  font-feature-settings: "tnum" 1, "zero" 1;
-  letter-spacing: 0.04em;
-  white-space: pre;
-  color: var(--ink);
-}
-
-#vessel-micrometer {
-  display: block;
-  width: 48px;
-  height: 10px;
-  overflow: visible;
-}
-
-#vessel-micrometer rect {
-  fill: var(--ink-quiet);
 }
 
 /* The one interactive surface: a floating hairline bar of glyph buttons. */
@@ -358,3 +323,14 @@ body {
     transition: none;
   }
 }
+
+
+/* Keep the observation surface clear. Runtime measurements live in getSnapshot(). */
+#instrument-dock {
+  background: rgba(10, 12, 14, .54);
+  border-color: rgba(255,255,255,.2);
+  transition: opacity .25s ease;
+}
+.dock-btn { color: rgba(255,255,255,.85); }
+#stage:has(canvas:active) #instrument-dock:not(:focus-within) { opacity: .26; }
+@media (prefers-reduced-motion: reduce) { #instrument-dock { transition: none; } }

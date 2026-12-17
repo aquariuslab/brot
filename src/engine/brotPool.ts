@@ -1,13 +1,7 @@
-// src/engine/brotPool.ts
-// Parallel WASM-SIMD128 fractal worker pool driving `space/softspace_brot.wasm` +
-// `space/softspace-brot-worker.js` with:
-//   - Zero-copy SharedArrayBuffer strips whenever crossOriginIsolated === true
-//   - Recyclable transferable ArrayBuffer ring fallback (0 steady-state GC churn)
-//   - dirtyMask + sceneGen skipping (0% idle CPU burn once native Retina plate settles)
-//   - Main-thread authoritative WASM Q32.736 reference orbit + BLA builder & exact probePixel
-//   - Parallel 3-band unbiased Expected-Value Metropolis-Hastings Nebulabrot/Buddhabrot engine
-//     with instant 18 ms palette/exposure re-tonemapping on accumulated multi-billion-hit slabs.
+// Build the high-precision reference once per view, then submit the native optical pass.
+// SIMD workers handle CPU fallback and the two Metropolis families.
 
+import { NativePlate, type PlateMachine } from "./nativePlate";
 import {
   BIG_WORDS,
   computeBaseHalfHeight,
@@ -57,7 +51,7 @@ export interface BrotFrameInput {
   readonly isAnimating?: boolean;
 }
 
-interface BrotWasmExports {
+interface BrotWasmExports extends PlateMachine {
   readonly memory: WebAssembly.Memory;
   ss_brot_uniforms_ptr(): number;
   ss_brot_center_re_ptr(): number;
@@ -69,7 +63,10 @@ interface BrotWasmExports {
   ss_brot_tonemap_slab_ptr(floatCount: number): number;
   ss_brot_density_ptr(floatCount: number): number;
   ss_brot_working_slab_bytes(): number;
-  ss_brot_build_ref_bla(family: number, maxIter: number): number;
+  ss_plate_refine(refine: number): void;
+  ss_v12_registers(): number;
+  ss_v12_transition(inverse: number): number;
+  ss_v12_reference(family: number, maxIter: number): number;
   ss_brot_prepare_scene(): void;
   ss_brot_render_rows(y0: number, y1: number, rgbaPtr: number): number;
   ss_brot_last_glitch_rebases(): number;
@@ -292,8 +289,6 @@ export class SoftspaceBrotPool {
   private sharedRgba: SharedArrayBuffer | null = null;
   private sharedRgbaView: Uint8ClampedArray | null = null;
   private readonly transferRing = new TransferRing();
-  private lastDispatchMs = 0;
-  private avgFrameMs = 16.0;
 
   // Progressive dirtyMask / sceneGen tracking
   private lastContentKey = "";
@@ -373,8 +368,6 @@ export class SoftspaceBrotPool {
     return (
       this.initialized &&
       this.mainEx !== null &&
-      this.readyCount > 0 &&
-      this.readyCount === this.workers.length &&
       !this.failed
     );
   }
@@ -500,6 +493,23 @@ export class SoftspaceBrotPool {
     this.waiters = keep;
   }
 
+  readonly optics = new NativePlate();
+  transition(current: Uint32Array, next: Uint32Array | null, ring: Uint32Array, offset: number): boolean {
+    const ex = this.mainEx;
+    if (!ex) throw new Error("No native state machine");
+    const port = new Uint32Array(ex.memory.buffer,ex.ss_v12_registers(),204);
+    port.set(current);
+    const delta = ring.subarray(offset,offset+68);
+    if (next) port.set(next,68);
+    else port.set(delta,136);
+    if (!ex.ss_v12_transition(next ? 0 : 1)) return false;
+    current.set(port.subarray(0,68));
+    if (next) delta.set(port.subarray(136,204));
+    return delta.subarray(0,67).some(v=>v!==0);
+  }
+
+  onMachine?: (machine: BrotWasmExports, mod: WebAssembly.Module, bytes: ArrayBuffer) => void;
+  private startLanes?: () => void;
   private async boot(): Promise<void> {
     try {
       const base = typeof document !== "undefined" ? document.baseURI : window.location.href;
@@ -513,25 +523,28 @@ export class SoftspaceBrotPool {
 
       const mainInst = await WebAssembly.instantiate(mod, {});
       this.mainEx = mainInst.exports as unknown as BrotWasmExports;
+      this.onMachine?.(this.mainEx, mod, bytes);
       if (this.disposed) return;
 
-      const cores =
-        typeof navigator !== "undefined" && navigator.hardwareConcurrency
-          ? navigator.hardwareConcurrency
-          : 4;
-      // Multiple of 3 so all 3 Nebulabrot escape bands receive balanced dedicated workers
-      const numWorkers = cores >= 6 ? 6 : 3;
-      this.transferRing.ensureLanes(numWorkers);
+      this.startLanes = () => {
+        const cores =
+          typeof navigator !== "undefined" && navigator.hardwareConcurrency
+            ? navigator.hardwareConcurrency
+            : 4;
+        // Multiple of 3 so all 3 Nebulabrot escape bands receive balanced dedicated workers
+        const numWorkers = cores >= 6 ? 6 : 3;
+        this.transferRing.ensureLanes(numWorkers);
 
-      for (let i = 0; i < numWorkers; i++) {
-        const w = new Worker(workerUrl);
-        w.onmessage = (ev) => this.handleWorkerMessage(ev.data as WorkerMessage);
-        w.onerror = () => {
-          this.failed = true;
-        };
-        w.postMessage({ type: "init", workerId: i, module: mod });
-        this.workers.push(w);
-      }
+        for (let i = 0; i < numWorkers; i++) {
+          const w = new Worker(workerUrl);
+          w.onmessage = (ev) => this.handleWorkerMessage(ev.data as WorkerMessage);
+          w.onerror = () => {
+            this.failed = true;
+          };
+          w.postMessage({ type: "init", workerId: i, module: mod });
+          this.workers.push(w);
+        }
+      };
       this.initialized = true;
     } catch {
       this.failed = true;
@@ -599,31 +612,16 @@ export class SoftspaceBrotPool {
     cssW: number,
     cssH: number,
     dpr: number,
-    stage: 0 | 1 | 2,
+    _stage: 0 | 1 | 2,
   ): { rw: number; rh: number; nativeW: number; nativeH: number } {
-    const safeW = Math.max(160, Math.round(cssW));
-    const safeH = Math.max(90, Math.round(cssH));
-    const clampedDpr = Math.max(1, Math.min(3, dpr || 1));
-    // Supports full native Retina/4K/8K device pixels (up to 7680 wide)
-    const nativeW = Math.min(7680, Math.max(safeW, Math.round(safeW * clampedDpr)));
-    const nativeH = Math.max(90, Math.round((nativeW * safeH) / safeW));
-
-    if (stage === 2) {
-      return { rw: nativeW, rh: nativeH, nativeW, nativeH };
-    }
-    if (stage === 1) {
-      const cssPlateW = Math.min(nativeW, Math.max(480, safeW));
-      const cssPlateH = Math.max(90, Math.round((cssPlateW * safeH) / safeW));
-      return { rw: cssPlateW, rh: cssPlateH, nativeW, nativeH };
-    }
-    const speedScale = this.avgFrameMs > 28 ? 0.8 : this.avgFrameMs < 14 ? 1.15 : 1.0;
-    const interW = Math.min(nativeW, Math.max(400, Math.min(860, Math.round(640 * speedScale))));
-    const interH = Math.max(90, Math.round((interW * safeH) / safeW));
-    return { rw: interW, rh: interH, nativeW, nativeH };
+    // Stages control convergence and antialiasing. Every stage owns the full device raster.
+    const nativeW = Math.max(1, Math.round(cssW * dpr));
+    const nativeH = Math.max(1, Math.round(cssH * dpr));
+    return { rw: nativeW, rh: nativeH, nativeW, nativeH };
   }
 
   private shouldUsePerturbation(family: FractalFamilyId, log10Zoom: number): boolean {
-    return (family === "mandelbrot" || family === "burning_ship") && log10Zoom > 12.5;
+    return (family==="mandelbrot" && log10Zoom>1.75) || (family==="burning_ship" && log10Zoom>12.5);
   }
 
   private packUniformsAndRef(rw: number, rh: number, input: BrotFrameInput): { refChanged: boolean } {
@@ -664,7 +662,7 @@ export class SoftspaceBrotPool {
 
     let refChanged = false;
     if (usePert && this.mainEx) {
-      const key = `${famIdx}|${input.centerReStr}|${input.centerImStr}|${u[U_MAX_ITER]}|${Math.round(input.log10Zoom * 4)}`;
+      const key = `${famIdx}|${input.centerReQ}|${input.centerImQ}|${u[U_MAX_ITER]}|${Math.round(input.log10Zoom * 4)}`;
       if (key !== this.refCacheKey) {
         q736ToWords(input.centerReQ, this.centerReWords, 0);
         q736ToWords(input.centerImQ, this.centerImWords, 0);
@@ -674,7 +672,7 @@ export class SoftspaceBrotPool {
         new Uint32Array(mem, this.mainEx.ss_brot_center_im_ptr(), BIG_WORDS).set(this.centerImWords);
 
         const refLimit = Math.min(REF_MAX_LEN, u[U_MAX_ITER]);
-        this.refOrbitLenVal = this.mainEx.ss_brot_build_ref_bla(famIdx, refLimit) >>> 0;
+        this.refOrbitLenVal = this.mainEx.ss_v12_reference(famIdx, refLimit) >>> 0;
         const freshU = new Float64Array(this.mainEx.memory.buffer, this.mainEx.ss_brot_uniforms_ptr(), UNIFORM_SLOTS);
         this.blaNodesVal = Math.round(freshU[U_BLA_NODES]);
         this.blaLevelsVal = Math.round(freshU[U_BLA_LEVELS]);
@@ -832,10 +830,6 @@ export class SoftspaceBrotPool {
       this.frameInFlight = false;
       if (this.activeUsesShared && this.sharedRgbaView) {
         this.assembleImg.data.set(this.sharedRgbaView.subarray(0, this.activeW * this.activeH * 4));
-      }
-      const dt = performance.now() - this.lastDispatchMs;
-      if (this.activeMode === "escape" && this.activeStage === 0) {
-        this.avgFrameMs = this.avgFrameMs * 0.8 + dt * 0.2;
       }
       if (this.activeMode === "escape") {
         this.lastGlitchRebasesVal = this.activeGlitchRebases;
@@ -1010,7 +1004,6 @@ export class SoftspaceBrotPool {
     this.bandCursor = 0;
     this.bandsDone = 0;
     this.frameInFlight = true;
-    this.lastDispatchMs = performance.now();
 
     const useSab = supportsSharedBrotSlab() && this.sharedPlanar !== null;
     for (let i = 0; i < nWorkers; i++) {
@@ -1033,7 +1026,7 @@ export class SoftspaceBrotPool {
 
   /** Progressive render / blit loop called once per animation frame when 3D computer is hidden. */
   renderOrBlit(
-    ctx: CanvasRenderingContext2D,
+    ctx: NativePlate,
     backingW: number,
     backingH: number,
     input: BrotFrameInput,
@@ -1042,17 +1035,21 @@ export class SoftspaceBrotPool {
 
     const { nativeW, nativeH } = this.computeTargetDims(input.cssWidth, input.cssHeight, input.dpr, 2);
 
+    const useLanes = isMetropolisFamily(input.family) || !this.optics.available || input.family === "newton" ||
+      (input.family !== "mandelbrot" && input.log10Zoom > 2.25);
+    if (useLanes && !this.workers.length) this.startLanes?.();
+    if (useLanes && (!this.workers.length || this.readyCount !== this.workers.length)) return false;
     if (isMetropolisFamily(input.family)) {
       const geoKey = [
         input.family,
-        input.centerReStr,
-        input.centerImStr,
-        input.log10Zoom.toFixed(4),
+        input.centerReQ,
+        input.centerImQ,
+        input.log10Zoom,
         input.metroSeedBase,
         nativeW,
         nativeH,
       ].join("|");
-      const visKey = `${geoKey}|${input.palette}|${input.exposure.toFixed(3)}`;
+      const visKey = `${geoKey}|${input.palette}|${input.exposure}`;
 
       if (geoKey !== this.metroKey) {
         this.metroKey = geoKey;
@@ -1075,12 +1072,8 @@ export class SoftspaceBrotPool {
       }
 
       if (this.hasCompletedFrame && this.presentCanvas) {
-        ctx.save();
-        ctx.imageSmoothingEnabled = true;
-        ctx.imageSmoothingQuality = "high";
-        ctx.drawImage(this.presentCanvas, 0, 0, backingW, backingH);
-        ctx.restore();
-        return true;
+        if (this.presentW !== backingW || this.presentH !== backingH) return false;
+        return ctx.copy(this.presentCanvas,this.completedFrames);
       }
       return false;
     }
@@ -1094,23 +1087,49 @@ export class SoftspaceBrotPool {
       this.metroNeedsTonemap = false;
     }
 
+    const refine = !input.isInteractive && input.family==="mandelbrot" && input.log10Zoom>=12;
     const contentKey = [
+      ctx.generation,Number(refine),
       input.family,
       input.palette,
-      input.centerReStr,
-      input.centerImStr,
-      input.log10Zoom.toFixed(6),
+      input.centerReQ,
+      input.centerImQ,
+      input.log10Zoom,
       input.maxIter,
-      input.juliaRe.toFixed(6),
-      input.juliaIm.toFixed(6),
+      input.juliaRe,
+      input.juliaIm,
       input.power,
       input.novaFlag ? 1 : 0,
-      input.exposure.toFixed(3),
-      input.phaseShift.toFixed(3),
+      input.exposure,
+      input.phaseShift,
       nativeW,
       nativeH,
     ].join("|");
 
+    if (this.mainEx && this.optics.available && input.family!=="newton" &&
+        (input.family==="mandelbrot" || input.log10Zoom<=2.25)) {
+      if (this.lastContentKey===contentKey && this.presentedSceneGen===this.sceneGen && this.settledVal) return true;
+      this.packUniformsAndRef(nativeW,nativeH,input);
+      const m=this.mainEx;
+      m.ss_plate_refine(Number(refine));
+      new Float64Array(m.memory.buffer,m.ss_brot_uniforms_ptr(),UNIFORM_SLOTS).set(this.uniforms);
+      if(this.optics.draw(m,nativeW,nativeH)){
+        this.lastContentKey=contentKey;
+        this.activeFrameId=++this.frameSeq;
+        this.frameInFlight=false;
+        this.presentedWVal=nativeW;
+        this.presentedHVal=nativeH;
+        this.completedFrames++;
+        this.presentedStageVal=2;
+        this.hasCompletedFrame=true;
+        this.presentedSceneGen=this.sceneGen;
+        this.settledVal=true;
+        this.notifyWaiters();
+        return true;
+      }
+    }
+    if (!this.workers.length) this.startLanes?.();
+    if (!this.workers.length || this.readyCount !== this.workers.length) return false;
     const poseChanged = contentKey !== this.lastContentKey;
     if (poseChanged) {
       this.lastContentKey = contentKey;
@@ -1153,12 +1172,8 @@ export class SoftspaceBrotPool {
     }
 
     if (this.hasCompletedFrame && this.presentCanvas) {
-      ctx.save();
-      ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = "high";
-      ctx.drawImage(this.presentCanvas, 0, 0, backingW, backingH);
-      ctx.restore();
-      return true;
+      if (this.presentW !== backingW || this.presentH !== backingH) return false;
+      return ctx.copy(this.presentCanvas,this.completedFrames);
     }
     return false;
   }
@@ -1228,7 +1243,6 @@ export class SoftspaceBrotPool {
     this.bandCursor = 0;
     this.bandsDone = 0;
     this.frameInFlight = true;
-    this.lastDispatchMs = performance.now();
 
     const sendUniforms = (dirtyMask & DIRTY_UNIFORMS) !== 0 ? this.uniforms : null;
     const sendRef =
@@ -1267,6 +1281,7 @@ export class SoftspaceBrotPool {
   }
 
   dispose(): void {
+    this.optics.dispose();
     this.disposed = true;
     for (const w of this.workers) w.terminate();
     this.workers = [];
