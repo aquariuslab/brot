@@ -37,7 +37,12 @@ vec3 silver(vec2 z,vec2 deriv,float n){
   float energy=u[3].y;
   float glow=1./(1.+d*.31+.004*d*d);
   vec2 normal=normalize(cmul(z,vec2(deriv.x,-deriv.y)));
-  float ridge=max(0.,dot(normal,vec2(-.58,.72))+.28);
+  // A derivative gives the outward normal to an equipotential even
+  // when the centre itself is below the fragment precision.
+  float phase=u[3].z;
+  vec2 key=vec2(cos(2.16+phase),sin(2.16+phase));
+  float facing=dot(normal,key);
+  float ridge=max(0.,facing+.18);
   float contour=.5+.5*cos(6.2831853*nu);
   float ink=(.30+.70*w)*edge;
   vec3 rgb=vec3(.85,.925,1.)*ink;
@@ -52,7 +57,26 @@ vec3 silver(vec2 z,vec2 deriv,float n){
     rgb=hot*ink+mix(vec3(.075,.095,.36),vec3(.76,.135,.04),w)*glow*(.23+.20*ridge);
   }
   if(u[0].y==3.)rgb=vec3(.7,.86,1.)*(ink*.75+ridge*exp(-.22*d)*.92+glow*.05);
-  return pow(1.-exp(-1.48*max(vec3(0.),rgb)*energy),vec3(.45454545));
+  // Shade the escape potential itself. Attenuate fine interference
+  // fringes analytically where the potential changes within one pixel.
+  float band=log2(1.+d);
+  float fringe=.5+.5*cos(1.32*nu+.55*band+phase);
+  float sheet=exp(-.11*band*band);
+  float grazing=pow(max(0.,1.-abs(facing-.61)*1.35),6.);
+  float relief=pow(.5+.5*facing,3.);
+  float narrow=exp(-.24*d);
+  vec3 cool=mix(vec3(.006,.024,.089),vec3(.018,.28,.36),fringe);
+  vec3 metal=mix(vec3(.58,.118,.019),vec3(1.42,.73,.265),.12+.88*relief);
+  vec3 silk=mix(cool*.26,metal,smoothstep(.39,.97,fringe)*.73);
+  if(u[0].y==1. || u[0].y==0.){
+    vec3 filament=metal*(.95+1.08*relief)*ink+vec3(.98,.8,.53)*narrow*(.07+.32*grazing);
+    vec3 pearl=vec3(.93,.98,1.)*ink*(.56+.8*relief)+vec3(.42,.81,1.)*narrow*.12;
+    vec3 field=(cool*(.22+.58*relief)+silk*(.065+.19*ridge))*glow;
+    field+=mix(vec3(.001,.004,.012),vec3(.003,.009,.016),relief)*(.3+.7*fringe);
+    field+=sheet*(.04+.24*grazing)*(.42+.58*fringe)*vec3(.23,.58,.71);
+    rgb=field+(u[0].y==1.?filament:pearl);
+  }else rgb*=.63+.84*relief+.25*grazing;
+  return pow(1.-exp(-1.64*max(vec3(0.),rgb)*energy),vec3(.45454545));
 }
 void main(){
   int family=int(u[0].x),limit=int(u[2].x);

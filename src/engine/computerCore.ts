@@ -59,7 +59,7 @@ export class AquariusComputerCore {
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
-    this.ctx = canvas.getContext("2d", { alpha: false });
+    this.ctx = canvas.getContext("2d", { alpha: true });
     this.bindPointerOrbit();
   }
 
@@ -182,6 +182,7 @@ export class AquariusComputerCore {
             this.canvas.height = this.activeH;
           }
           this.ctx.putImageData(this.assembleImg, 0, 0);
+          if (this.visibleVal) this.canvas.dataset.ready = "true";
           this.renderedFrames++;
         }
       }
@@ -287,6 +288,7 @@ export class AquariusComputerCore {
     if (this.disposed) return;
     this.visibleVal = visible;
     this.canvas.hidden = !visible;
+    if (!visible) delete this.canvas.dataset.ready;
     if (!visible) return;
     void this.canvas.getBoundingClientRect();
     this.applyRingCameraFraming();
@@ -299,8 +301,8 @@ export class AquariusComputerCore {
     const w = rect.width || window.innerWidth || 604;
     const h = rect.height || window.innerHeight || 900;
     const isPortraitPane = h > w;
-    this.pitch = isPortraitPane ? 0.62 : 0.48;
-    this.dist = isPortraitPane ? 29.5 : 23.5;
+    this.pitch = isPortraitPane ? .87 : .81;
+    this.dist = isPortraitPane ? 29 : 25.5;
   }
 
   setCameraPreset(preset: ComputerCameraPreset): void {

@@ -1,3 +1,5 @@
+/// <reference types="vite/client" />
+import embeddedPlate from "../../native/plate.frag?raw";
 /** Present a native optical command at its exact raster extent. */
 export interface PlateMachine {
   memory: WebAssembly.Memory;
@@ -12,6 +14,7 @@ export class NativePlate {
   private fbo: WebGLFramebuffer | null = null;
   private copied = -1;
   private lost = false;
+  private linking: WebGLProgram | null = null;
   private revision = 0;
   get generation() { return this.revision; }
 
@@ -25,9 +28,12 @@ export class NativePlate {
       if (!this.cpu) throw Error("No native display surface");
       this.unavailable=true;
     } else {
+      // Start the link alongside the WASM fetch, startup and the first
+      // lattice step. Defer the synchronizing status query until the draw.
+      try { this.linking = this.link(embeddedPlate); } catch { this.linking = null; }
       surface.addEventListener("webglcontextlost", e=>{e.preventDefault();this.lost=true;});
       surface.addEventListener("webglcontextrestored", ()=>{
-        this.textures=[];this.layout=[];this.program=null;this.upload=null;this.fbo=null;
+        this.textures=[];this.layout=[];this.program=null;this.linking=null;this.upload=null;this.fbo=null;
         this.lost=false;this.copied=-1;this.revision++;
       });
     }
@@ -77,9 +83,9 @@ export class NativePlate {
   submitted = 0;
   get available() { return !this.unavailable; }
 
-  private init(ex: PlateMachine): void {
+  private link(source: string): WebGLProgram {
     const gl=this.gl!;
-    this.linear = !!gl.getExtension("OES_texture_float_linear");
+    gl.getExtension("KHR_parallel_shader_compile");
     const program = gl.createProgram()!;
     const attach = (type: number, source: string) => {
       const shader = gl.createShader(type)!;
@@ -89,12 +95,30 @@ export class NativePlate {
       gl.deleteShader(shader);
       return shader;
     };
-    const src = new Uint8Array(ex.memory.buffer,ex.ss_plate_source());
-    const vertex = attach(gl.VERTEX_SHADER,"#version 300 es\nvoid main(){gl_Position=vec4(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.,0.,1.);}");
-    const fragment = attach(gl.FRAGMENT_SHADER,new TextDecoder().decode(src.subarray(0,src.indexOf(0))));
+    attach(gl.VERTEX_SHADER,"#version 300 es\nvoid main(){gl_Position=vec4(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.,0.,1.);}");
+    attach(gl.FRAGMENT_SHADER,source);
     gl.linkProgram(program);
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS))
-      throw Error([gl.getProgramInfoLog(program),gl.getShaderInfoLog(vertex),gl.getShaderInfoLog(fragment)].join("\n"));
+    gl.flush();
+    return program;
+  }
+
+  private init(ex: PlateMachine): void {
+    const gl=this.gl!;
+    this.linear=!!gl.getExtension("OES_texture_float_linear");
+    const bytes=new Uint8Array(ex.memory.buffer,ex.ss_plate_source());
+    const source=new TextDecoder().decode(bytes.subarray(0,bytes.indexOf(0)));
+    // A cached module from another release must use its own optical ABI.
+    if(this.linking && source!==embeddedPlate){
+      gl.deleteProgram(this.linking);
+      this.linking=null;
+    }
+    const program=this.linking ?? this.link(source);
+    this.linking=null;
+    if(!gl.getProgramParameter(program,gl.LINK_STATUS)){
+      const error=gl.getProgramInfoLog(program);
+      gl.deleteProgram(program);
+      throw Error(error || "optical program link failed");
+    }
     gl.useProgram(program);
     this.program = program;
     this.params = gl.getUniformLocation(program,"u[0]");
@@ -158,6 +182,7 @@ export class NativePlate {
   dispose(): void {
     for(const t of this.textures)this.gl?.deleteTexture(t);
     if(this.program)this.gl?.deleteProgram(this.program);
+    if(this.linking)this.gl?.deleteProgram(this.linking);
     this.gl?.deleteFramebuffer(this.fbo);
     this.gl?.deleteTexture(this.upload);
     this.gl?.getExtension("WEBGL_lose_context")?.loseContext();

@@ -169,7 +169,7 @@ export interface BrotComputerController {
 // =========================================================================
 
 const STATE_WORDS = 68;
-const REWIND_RING_CAPACITY = 320;
+
 const MIN_LOG10_ZOOM = -0.6;
 const MAX_LOG10_ZOOM = 155.0;
 
@@ -237,10 +237,17 @@ export class BrotComputerApp implements BrotComputerController {
   private timeDirection: TimeDirection = 1;
   private paused = false;
 
-  // Exact involutory N2 bitwise XOR rewind ring (fixed flat slab, allocated ONCE)
+  // Store only actual changes. Idle ticks are implicit in the signed cursor.
   private readonly curState = new Uint32Array(STATE_WORDS);
   private readonly tmpState = new Uint32Array(STATE_WORDS);
-  private readonly xorRing = new Uint32Array(REWIND_RING_CAPACITY * STATE_WORDS);
+  private readonly changes=new Map<number,Uint32Array>();
+  private readonly delta=new Uint32Array(STATE_WORDS);
+  private crossChange(dir:1|-1):boolean {
+    const change=this.changes.get(this.ringHead);
+    if(change)return this.pool.transition(this.curState,null,change,0);
+    this.curState[67]=(this.curState[67]+dir)>>>0;
+    return false;
+  }
   private ringHead = 0;
   private ringLen = 0;
   private ringRedo = 0;
@@ -478,10 +485,10 @@ export class BrotComputerApp implements BrotComputerController {
   private commitStateOp(invalidate = true, keepMetroDensity = false): void {
     this.simStep += 1;
     this.packCurrentState(this.tmpState);
-    const base = this.ringHead * STATE_WORDS;
-    this.pool.transition(this.curState,this.tmpState,this.xorRing,base);
-    this.ringHead = (this.ringHead + 1) % REWIND_RING_CAPACITY;
-    if (this.ringLen < REWIND_RING_CAPACITY) this.ringLen++;
+    if(this.ringRedo)for(const k of this.changes.keys())if(k>=this.ringHead)this.changes.delete(k);
+    if(this.pool.transition(this.curState,this.tmpState,this.delta,0))this.changes.set(this.ringHead,this.delta.slice());
+    this.ringHead++;
+    this.ringLen++;
     this.ringRedo = 0;
     this.inNegBijection = false;
     if (invalidate) this.pool.invalidateScene(keepMetroDensity);
@@ -734,14 +741,12 @@ export class BrotComputerApp implements BrotComputerController {
   private applyNegBijectionStep(dir: 1 | -1): boolean {
     this.simStep += dir;
     const rel = this.simStep - this.negAnchorStep;
-    let visualChanged = false;
     if (rel === 0) {
       this.juliaThetaSteps = this.negAnchorThetaSteps;
       this.phaseShift = this.negAnchorPhaseShift;
       this.juliaRe = this.negAnchorJuliaRe;
       this.juliaIm = this.negAnchorJuliaIm;
       this.inNegBijection = false;
-      visualChanged = this.family === "julia";
     } else {
       this.juliaThetaSteps = (this.negAnchorThetaSteps + rel) | 0;
       const twoPi = Math.PI * 2;
@@ -750,17 +755,15 @@ export class BrotComputerApp implements BrotComputerController {
         const theta = this.juliaThetaSteps * 0.015;
         this.juliaRe = -0.74543 + 0.055 * Math.cos(theta);
         this.juliaIm = 0.11301 + 0.055 * Math.sin(theta * 1.31);
-        visualChanged = true;
       }
     }
     this.packCurrentState(this.curState);
-    return visualChanged;
+    return true;
   }
 
   private replayRedoStep(): boolean {
-    const base = this.ringHead * STATE_WORDS;
-    const visualChanged = this.pool.transition(this.curState,null,this.xorRing,base);
-    this.ringHead = (this.ringHead + 1) % REWIND_RING_CAPACITY;
+    const visualChanged = this.crossChange(1);
+    this.ringHead++;
     this.ringLen++;
     this.ringRedo--;
     this.unpackCurrentState(this.curState);
@@ -769,7 +772,7 @@ export class BrotComputerApp implements BrotComputerController {
 
   /**
    * Bit-exact involutory N2 bitwise XOR rewind across all t in (-infinity, +infinity):
-   * pops the 320-step N2 XOR ring while entries remain, then steps smoothly past t = 0 into
+   * replays every recorded gesture back to the first visit state, then steps smoothly past t = 0 into
    * unbounded signed negative time via an exact 0-byte-history modular bijection.
    */
   rewindSteps(steps = 1): boolean {
@@ -780,12 +783,11 @@ export class BrotComputerApp implements BrotComputerController {
     let ringPopped = 0;
     for (let s = 0; s < take; s++) {
       if (this.ringLen > 0) {
-        this.ringHead = (this.ringHead - 1 + REWIND_RING_CAPACITY) % REWIND_RING_CAPACITY;
+        this.ringHead--;
         this.ringLen--;
-        if (this.ringRedo < REWIND_RING_CAPACITY) this.ringRedo++;
+        this.ringRedo++;
         ringPopped++;
-        const base = this.ringHead * STATE_WORDS;
-        if (this.pool.transition(this.curState,null,this.xorRing,base)) visualChanged = true;
+        if (this.crossChange(-1)) visualChanged = true;
       } else {
         if (ringPopped > 0) {
           this.unpackCurrentState(this.curState);
@@ -894,7 +896,7 @@ export class BrotComputerApp implements BrotComputerController {
       ...compSlab,
       ...poolSlab,
       n2CurrentState: this.curState.byteLength,
-      n2XorRing: this.xorRing.byteLength,
+      n2XorRing: (1+this.changes.size)*this.delta.byteLength,
     };
     let workingSlabBytes = 0;
     for (const v of Object.values(slabBreakdown)) workingSlabBytes += v;
@@ -940,7 +942,7 @@ export class BrotComputerApp implements BrotComputerController {
       timeDirection: this.timeDirection,
       paused: this.paused,
       rewindDepth: this.ringLen,
-      rewindCapacity: REWIND_RING_CAPACITY,
+      rewindCapacity: this.ringLen+this.ringRedo,
 
       computerVisible: this.computer.visible,
       computerBackend: this.computer.backend,

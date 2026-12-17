@@ -91,7 +91,23 @@ export function mountBrotUi(controller: BrotComputerController, mount: BrotUiMou
     buttons.get(action)?.setAttribute(name, value);
   };
 
+  // A reading is separate from the toolbar, with no action styling.
+  const reading=document.createElement("div");
+  reading.id="reading";
+  dockEl.before(reading);
+  let lastRead=-Infinity,details=false;
   function render(s: BrotComputerSnapshot): void {
+    const now=performance.now();
+    if(now-lastRead>180||details!==s.computerVisible){
+      lastRead=now;details=s.computerVisible;
+      const line=s.metropolisSamples && s.precisionMode==="metropolis" ? `${s.metropolisSamples.toLocaleString("en-US")} samples` : `${s.zoomLabel}×   ·   ${s.maxIter.toLocaleString("en-US")} iter max`;
+      const t=s.simStep;
+      const clock=(t<0?"−":"")+Math.abs(t).toLocaleString("en-US")+" steps";
+      const raster=s.plateWidth&&s.plateHeight?s.plateWidth+" × "+s.plateHeight:"";
+      const cadence=s.fps>0 && !s.paused ? "   ·   "+Math.round(s.fps)+" fps":"";
+      const text=line+(details?"\n"+raster+cadence:"")+(s.timeDirection<0||t<0?"\n"+clock:"");
+      if(reading.textContent!==text)reading.textContent=text;
+    }
     setAttr("computer", "aria-pressed", String(s.computerVisible));
     setAttr("time", "aria-pressed", String(s.timeDirection === -1));
     setAttr("time", "data-paused", String(s.paused));
@@ -169,6 +185,7 @@ export function mountBrotUi(controller: BrotComputerController, mount: BrotUiMou
   return {
     render,
     dispose(): void {
+      reading.remove();
       dockEl.removeEventListener("click", onClick);
       window.removeEventListener("keydown", onKey);
       dockEl.replaceChildren();

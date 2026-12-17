@@ -572,7 +572,7 @@ SS_EXPORT uint32_t ss_v12_render_band(
     const float inv_w = 1.0f / (float)W;
     const float inv_h = 1.0f / (float)H;
     const float phase_spin = (float)(g_sim_units * (SS_TWO_PI_D / 4500.0));
-    const float show_ground = (pitch < 1.35f) ? 1.0f : 0.0f;
+    const float show_ground = 0.0f; /* Project the ring directly into the world. */
 
     uint32_t lit = 0u;
     for (int py = y0; py < y1; py++) {
@@ -614,7 +614,7 @@ SS_EXPORT uint32_t ss_v12_render_band(
             const int near_obj = (u >= row_u_min && u <= row_u_max);
             /* N3a empty-space fast skip when above horizon and outside all projected vessels/channels */
             if (!near_obj && (show_ground <= 0.0f || ray_y.z >= -0.004f)) {
-                row_out[0] = 0u; row_out[1] = 0u; row_out[2] = 0u; row_out[3] = 255u;
+                row_out[0] = 0u; row_out[1] = 0u; row_out[2] = 0u; row_out[3] = 0u;
                 row_out += 4;
                 continue;
             }
@@ -664,6 +664,7 @@ SS_EXPORT uint32_t ss_v12_render_band(
                 }
             }
 
+            float opacity = ss_clamp_f((r+g+b)*12.f,0.f,1.f);
             /* 3. Nearest PMMA vessel ray-ellipsoid intersection (N3a AABB culled!) */
             if (row_vmask) {
                 float best_t0 = t_floor;
@@ -683,13 +684,14 @@ SS_EXPORT uint32_t ss_v12_render_band(
                     }
                 }
                 if (best_j >= 0) {
+                    opacity = 1.f;
                     ss_v12_shade_vessel(cam.cam, rd, best_j, best_t0, best_t1, phase_spin, &r, &g, &b);
                     lit++;
                 }
             }
 
             if (r <= 0.0005f && g <= 0.0006f && b <= 0.0009f) {
-                row_out[0] = 0u; row_out[1] = 0u; row_out[2] = 0u; row_out[3] = 255u;
+                row_out[0] = 0u; row_out[1] = 0u; row_out[2] = 0u; row_out[3] = 0u;
                 row_out += 4;
                 continue;
             }
@@ -702,7 +704,7 @@ SS_EXPORT uint32_t ss_v12_render_band(
             row_out[0] = (uint8_t)(ss_clamp_f(ss_srgb_enc(r) + dth, 0.0f, 1.0f) * 255.0f + 0.5f);
             row_out[1] = (uint8_t)(ss_clamp_f(ss_srgb_enc(g) + dth, 0.0f, 1.0f) * 255.0f + 0.5f);
             row_out[2] = (uint8_t)(ss_clamp_f(ss_srgb_enc(b) + dth, 0.0f, 1.0f) * 255.0f + 0.5f);
-            row_out[3] = 255u;
+            row_out[3] = (uint8_t)(255.f * opacity);
             row_out += 4;
         }
     }

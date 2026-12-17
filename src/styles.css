@@ -4,7 +4,6 @@
   --ink: rgba(236, 240, 245, 0.88);
   --ink-quiet: rgba(236, 240, 245, 0.56);
   --hairline: rgba(255, 255, 255, 0.1);
-  --seam: rgba(255, 255, 255, 0.14);
   --ease: cubic-bezier(0.2, 0, 0, 1);
   --amber: #f0a85a;
   --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -24,14 +23,13 @@
   display: none !important;
 }
 
-html,
-body {
+/* Only the controls honour the safe-area insets. Keep the document's
+   painting surface in the page, including behind Safari's moving bars. */
+html, body {
   width: 100%;
   height: 100%;
-  min-height: 100dvh;
   overflow: hidden;
   overscroll-behavior: none;
-  background: var(--black);
   color: var(--ink);
   -webkit-font-smoothing: antialiased;
   -webkit-text-size-adjust: 100%;
@@ -39,140 +37,56 @@ body {
   user-select: none;
   -webkit-touch-callout: none;
 }
-
+html { background: #060b16; }
 #stage {
-  position: fixed;
-  top: 0;
-  left: 0;
-  width: 100vw;
-  height: 100dvh;
-  min-height: 100dvh;
-  overflow: hidden;
-  background: var(--black);
-}
-
-/* Both viewports are sized in CSS pixels only; their renderers own the backing stores. */
-#brot-viewport,
-#computer-viewport {
   position: absolute;
   inset: 0;
+  min-height: 100vh;
+  min-height: 100lvh;
+  overflow: clip;
+}
+#brot-viewport, #computer-viewport {
+  position: absolute;
   display: block;
-  width: 100%;
-  height: 100%;
-  background: var(--black);
   outline: none;
   touch-action: none;
   cursor: grab;
 }
+#brot-viewport { inset: 0; width: 100%; height: 100%; }
+canvas:active { cursor: grabbing; }
 
-#brot-viewport:active,
-#computer-viewport:active {
-  cursor: grabbing;
-}
-
-#brot-viewport {
-  z-index: 1;
-}
-
-/* The computer fades in once its first frame is ready, and again on every later reveal. */
+/* The live D12 lens never resizes the world or changes the point under
+   a finger. A slow or failed optical worker cannot open an empty panel. */
 #computer-viewport {
+  --diameter: min(46vmin, 440px);
   z-index: 2;
-  opacity: 0;
-  transition: opacity 240ms ease;
-}
-
-#computer-viewport[data-ready="true"] {
-  opacity: 1;
-}
-
-@starting-style {
-  #computer-viewport[data-ready="true"] {
-    opacity: 0;
-  }
-}
-
-
-/* Simultaneous dual-aperture split: 58% live fractal / 1px hairline / 42% live 12-vessel computer. */
-#stage[data-computer-open="true"] #brot-viewport {
-  width: 58%;
-  width: round(down, 58%, 1px);
-}
-
-#stage[data-computer-open="true"] #computer-viewport {
-  left: calc(58% + 1px);
-  left: calc(round(down, 58%, 1px) + 1px);
-  width: calc(42% - 1px);
-  width: calc(100% - round(down, 58%, 1px) - 1px);
-}
-
-#stage[data-computer-open="true"]::after {
-  content: "";
-  position: absolute;
-  z-index: 3;
-  top: 0;
-  bottom: 0;
-  left: 58%;
-  left: round(down, 58%, 1px);
-  width: 1px;
-  background: var(--seam);
+  width: var(--diameter);
+  height: var(--diameter);
+  top: max(10px, env(safe-area-inset-top));
+  right: max(10px, env(safe-area-inset-right));
+  clip-path: circle(50%);
+  filter: drop-shadow(0 3px 6px rgba(0,0,0,.45));
   pointer-events: none;
+  opacity: 0;
+  transition: opacity 160ms ease;
 }
+#computer-viewport[data-ready="true"] { opacity: 1; pointer-events: auto; }
 
-@media (max-aspect-ratio: 849/1000) {
-  #stage[data-computer-open="true"] #brot-viewport {
-    width: 100%;
-    height: 58%;
-    height: round(down, 58%, 1px);
-  }
-
-  #stage[data-computer-open="true"] #computer-viewport {
-    left: 0;
-    top: calc(58% + 1px);
-    top: calc(round(down, 58%, 1px) + 1px);
-    width: 100%;
-    height: calc(42% - 1px);
-    height: calc(100% - round(down, 58%, 1px) - 1px);
-  }
-
-  #stage[data-computer-open="true"]::after {
-    left: 0;
-    right: 0;
-    width: auto;
-    top: 58%;
-    top: round(down, 58%, 1px);
-    bottom: auto;
-    height: 1px;
-  }
-}
-
-/* The one interactive surface: a floating hairline bar of glyph buttons. */
 #instrument-dock {
   position: fixed;
   left: 50%;
-  bottom: max(18px, calc(env(safe-area-inset-bottom) + 10px));
+  bottom: max(14px, calc(env(safe-area-inset-bottom) + 8px));
   z-index: 20;
   display: flex;
   align-items: center;
   gap: 2px;
-  padding: 3px;
+  padding: 2px;
   transform: translateX(-50%);
-  border: 1px solid var(--hairline);
   border-radius: 999px;
-  background: rgba(0, 0, 0, 0.72);
-  -webkit-backdrop-filter: blur(12px) saturate(120%);
-  backdrop-filter: blur(12px) saturate(120%);
-  transition: left 240ms var(--ease);
-}
-
-#stage[data-computer-open="true"] #instrument-dock {
-  left: 29%;
-  left: calc(round(down, 58%, 1px) / 2);
-}
-
-@media (max-aspect-ratio: 849/1000) {
-  #stage[data-computer-open="true"] #instrument-dock {
-    left: 50%;
-  }
+  background: rgba(8, 12, 18, .48);
+  -webkit-backdrop-filter: blur(18px) saturate(130%);
+  backdrop-filter: blur(18px) saturate(130%);
+  transition: opacity .2s ease;
 }
 
 .dock-btn {
@@ -325,12 +239,26 @@ body {
 }
 
 
-/* Keep the observation surface clear. Runtime measurements live in getSnapshot(). */
-#instrument-dock {
-  background: rgba(10, 12, 14, .54);
-  border-color: rgba(255,255,255,.2);
-  transition: opacity .25s ease;
-}
 .dock-btn { color: rgba(255,255,255,.85); }
 #stage:has(canvas:active) #instrument-dock:not(:focus-within) { opacity: .26; }
 @media (prefers-reduced-motion: reduce) { #instrument-dock { transition: none; } }
+
+@font-face {
+  font-family: BudMax;
+  src: url("/fonts/budmax-058.woff2") format("woff2");
+  font-display: swap;
+}
+#reading {
+  position: fixed;
+  z-index: 4;
+  top: max(16px, calc(env(safe-area-inset-top) + 9px));
+  left: max(16px, calc(env(safe-area-inset-left) + 10px));
+  color: rgba(255,255,255,.9);
+  font: 14px/1.42 BudMax, ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: .035em;
+  white-space: pre-line;
+  text-shadow: 0 1px 4px #000b, 0 0 9px #0006;
+  pointer-events: none;
+  user-select: none;
+}
