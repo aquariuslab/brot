@@ -1720,7 +1720,7 @@ export class BrotComputerApp implements BrotComputerController {
       this.lastFrameMs = nowMs;
       this.lastRendered = frames;
     }
-    if (this.apertureHeld || this.computer.whole) return;
+    if (this.apertureHeld) return;
 
     // Keep fractal worker pool live simultaneously beside the 12-vessel WebGPU computer
     {
