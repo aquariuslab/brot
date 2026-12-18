@@ -3,11 +3,22 @@ import { mountBrotUi, type BrotUiHandle } from "./ui";
 
 declare global {
   interface Window {
+    __aquariusStage?: {
+      memory:WebAssembly.Memory;
+      instantiate(bytes:ArrayBuffer):Promise<WebAssembly.Instance>;
+      register(name:string, boot:()=>MountedStage):void;
+    };
+
     __aquariusBrot?: BrotComputerController;
   }
 }
 
-function boot(): void {
+interface MountedStage {
+  hold(held:boolean):void;
+  close():Promise<void>;
+}
+
+function boot(): MountedStage {
   const brotCanvas = document.getElementById("brot-viewport") as HTMLCanvasElement | null;
   const computerCanvas = document.getElementById("computer-viewport") as HTMLCanvasElement | null;
   const dockEl = document.getElementById("instrument-dock");
@@ -29,6 +40,26 @@ function boot(): void {
   ui = mountBrotUi(app, { dockEl });
   window.__aquariusBrot = app;
   app.start();
+  return {
+    hold(held){
+      if(held){
+        app.setMachineHeld(true);
+        app.stop();
+        delete window.__aquariusBrot;
+      }else{
+        window.__aquariusBrot=app;
+        app.resize();
+        app.setMachineHeld(false);
+        app.start();
+      }
+    },
+    async close(){
+      ui?.dispose();
+      app.dispose();
+      if(window.__aquariusBrot===app)delete window.__aquariusBrot;
+    }
+  };
 }
 
-boot();
+if(window.__aquariusStage)window.__aquariusStage.register("brot",boot);
+else boot();

@@ -176,6 +176,7 @@ export function mountBrotUi(controller: BrotComputerController, mount: BrotUiMou
   };
 
   const onKey = (ev: KeyboardEvent): void => {
+    if(!dockEl.isConnected)return;
     if (ev.defaultPrevented || ev.metaKey || ev.ctrlKey || ev.altKey) return;
     const target = ev.target as HTMLElement | null;
     if (target && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName))) return;

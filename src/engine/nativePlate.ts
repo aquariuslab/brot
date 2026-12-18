@@ -95,7 +95,7 @@ export class NativePlate {
     const gl=this.gl!;
     this.linear=!!gl.getExtension("OES_texture_float_linear");
     const bytes=new Uint8Array(ex.memory.buffer,ex.ss_plate_source());
-    const source=new TextDecoder().decode(bytes.subarray(0,bytes.indexOf(0)));
+    const source=new TextDecoder().decode(bytes.slice(0,bytes.indexOf(0)));
     // A cached module from another release must use its own optical ABI.
     if(this.linking && source!==this.earlySource){
       gl.deleteProgram(this.linking);

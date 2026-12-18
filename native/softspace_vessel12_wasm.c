@@ -756,3 +756,33 @@ int main(void) {
 #endif
 
 #include "machine.h"
+
+#if defined(__wasm__) && defined(SS_BROT)
+/* A new arrival can borrow dirty scratch from an unrelated program.
+ * Static initializers have already run. Initialize the remaining globals
+ * but leave write-before-read outputs and unoccupied samples alone. */
+extern unsigned char __data_end;
+SS_EXPORT uint32_t ss_site_claim(uint32_t start){
+    const uintptr_t end=(uintptr_t)&__data_end;
+    struct Hole { uintptr_t at; uint32_t n; } skip[]={
+        {(uintptr_t)g_rgba_slab,sizeof(g_rgba_slab)},
+    };
+    const unsigned count=sizeof(skip)/sizeof(skip[0]);
+    if(start<65536 || start>end)return 0;
+    for(unsigned i=0;i<count;i++){
+        for(unsigned j=i+1;j<count;j++)if(skip[j].at<skip[i].at){
+            struct Hole move=skip[i];skip[i]=skip[j];skip[j]=move;
+        }
+    }
+    uintptr_t cursor=start;
+    uint32_t live=0;
+    for(unsigned i=0;i<=count;i++){
+        const uintptr_t stop=i<count ? skip[i].at : end;
+        if(stop<cursor || stop>end)return 0;
+        __builtin_memset((void *)cursor,0,stop-cursor);
+        live+=stop-cursor;
+        if(i<count)cursor=stop+skip[i].n;
+    }
+    return live;
+}
+#endif

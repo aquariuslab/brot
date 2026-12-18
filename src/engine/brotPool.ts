@@ -520,13 +520,17 @@ export class SoftspaceBrotPool {
   onMachine?: (machine: BrotWasmExports, mod: WebAssembly.Module, bytes: ArrayBuffer) => void;
   private startLanes?: () => void;
   private async boot(): Promise<void> {
+    // Back detaches the stage while bytes may still be arriving. Keep
+    // the owner that began this visit across all asynchronous work.
+    const stage=window.__aquariusStage;
     try {
       const base = typeof document !== "undefined" ? document.baseURI : window.location.href;
       const workerUrl = new URL("space/softspace-brot-worker.js", base).href;
       const {mod,bytes} = await compileProgram("space/softspace_brot.wasm");
       if (this.disposed) return;
 
-      const mainInst = await WebAssembly.instantiate(mod, {});
+      const mainInst = await (stage?.instantiate(bytes) ?? WebAssembly.instantiate(mod, {}));
+      if(this.disposed)return;
       this.mainEx = mainInst.exports as unknown as BrotWasmExports;
       this.onMachine?.(this.mainEx, mod, bytes);
       if (this.disposed) return;
