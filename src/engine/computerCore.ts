@@ -152,7 +152,7 @@ export class AquariusComputerCore {
     const cores = typeof navigator !== "undefined" && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 4;
     const count = Math.max(2, Math.min(4, cores >= 8 ? 3 : 2));
     for (let i = 0; i < count; i++) {
-      const w = new Worker("/space/softspace-vessel12-worker.js");
+      const w = new Worker(new URL("space/softspace-vessel12-worker.js", document.baseURI));
       w.onmessage = (ev) => this.onWorkerMessage(ev.data);
       this.workers.push(w);
       try {
