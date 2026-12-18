@@ -7,7 +7,7 @@ OBJ := softspace_brot.o
 SELFTEST := softspace_brot_selftest
 
 WASM_CFLAGS := --target=wasm32 -O3 -std=c23 -msimd128 -mbulk-memory -fno-builtin -nostdlib -ffp-contract=off -Wall -Wextra -Werror
-WASM_LDFLAGS := --strip-all --no-entry --export=__stack_pointer --no-stack-first --global-base=$(SITE_END) --export-dynamic --initial-memory=8388608 --max-memory=268435456
+WASM_LDFLAGS := --strip-all --compress-relocations --no-entry --export=__stack_pointer --no-stack-first --global-base=$(SITE_END) --export-dynamic --initial-memory=8388608 --max-memory=268435456
 HOST_CFLAGS := -O3 -std=c11 -ffp-contract=off -Wall -Wextra -Werror -DSOFTSPACE_BROT_SELFTEST
 
 .PHONY: all wasm selftest clean

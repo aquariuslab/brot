@@ -186,15 +186,20 @@ self.onmessage = async (ev) => {
       if(msg.op==='open'){
         lastPreparedGen=-1;
         frame=null;
+      }else if(msg.op==='plan'){
+        reply.orbits=ex.br_pair_plan(msg.open)>>>0;
+      }else if(msg.op==='sample'){
+        reply.orbits=ex.br_pair_sample(msg.band,msg.step,msg.ptr)>>>0;
       }else if(msg.op==='advance'){
         u[23]=msg.band;
         u[24]=msg.minIter;
         u[25]=msg.maxIter;
-        if(!ex.br_lane_field(msg.slot,msg.start,msg.count,msg.step))throw Error("Density window");
+        if(!(msg.phase?ex.br_pair_field(msg.slot,msg.phase):ex.br_lane_field(msg.slot,msg.start,msg.count,msg.step)))throw Error("Density window");
         reply.orbits=ex.ss_brot_metro_accumulate(msg.band,msg.proposals,msg.lo,msg.hi)>>>0;
         reply.accepted=ex.ss_brot_metro_last_accepted()>>>0;
       }else if(msg.op==='light'){
-        ex.br_lane_tone(msg.from,msg.height,msg.y,msg.end);
+        if(msg.paired)ex.br_pair_tone(msg.y,msg.end);
+        else ex.br_lane_tone(msg.from,msg.height,msg.y,msg.end);
         reply.ptr=ex.ss_brot_rgba_ptr((msg.end-msg.y)*u[2]*4);
         if(!reply.ptr)throw Error("Strip window");
       }else throw Error("Unknown operation");

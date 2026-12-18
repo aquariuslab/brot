@@ -18,6 +18,9 @@ export class ParentDensity {
   private stopped=false
   private running=false
   private windows:Slice[]=[]
+  private paired=false
+  private committed=0
+  private overflow=false
   private current=0
   private wave=0
   private visible=0
@@ -43,6 +46,9 @@ export class ParentDensity {
     this.generation=session
     this.end=144/workers.length
     this.count=w*h
+    // The pair map has a bounded support and a separate exact overflow
+    // pool. Off-axis, larger and odd images retain the original windows.
+    this.paired=this.count>stride && w<=4096 && !(w&1) && !u[5] && (1+w/2)*h<=65000*64
     this.step=Math.max(1,Math.floor(this.count/140000))
     this.sample=this.count<=stride?0:Math.ceil(this.count/this.step)
     const rows=this.sample?Math.floor((stride-this.sample)/w)-4:h
@@ -102,10 +108,8 @@ export class ParentDensity {
       await this.all(()=>({op:'open',uniforms:this.u}))
       if(this.stopped)return
       this.ledger.fill(0)
-      for(const plane of this.table){
-        plane.fill(0,0,this.w*this.windows[0].rows)
-        if(this.sample)plane.fill(0,stride-this.sample)
-      }
+      if(this.paired)await this.plan(1)
+      else this.clearFields()
     }
     while(!this.stopped){
       if(this.visible && this.visible===this.wave && this.painted!==this.revision){
@@ -113,30 +117,80 @@ export class ParentDensity {
         continue
       }
       if(this.wave===this.end)break
-      await this.advance(this.wave,true)
+      if(this.paired && this.wave && this.committed===this.wave)await this.plan(2)
+      if(this.stopped)return
+      await this.advance(this.wave,true,this.paired?1:0)
       if(this.stopped)return
       const t=++this.wave
       this.observe.progress(t,this.accepted,this.requested,this.executions)
       if(t===1 || t%(this.end/4)===0){
-        this.norms=[this.norm(2),this.norm(1),this.norm(0)]
+        if(this.paired)await this.deposit()
+        if(this.stopped)return
+        this.norms=this.paired?await this.pairNorms():[this.norm(2),this.norm(1),this.norm(0)]
+        if(this.stopped)return
         this.visible=t
         this.painted=-1
       }
     }
   }
-  private async advance(j:number,novel:boolean){
+  private clearFields(){
+      for(const plane of this.table){
+        plane.fill(0,0,this.w*this.windows[0].rows)
+        if(this.sample)plane.fill(0,stride-this.sample)
+      }
+  }
+  private async plan(open:number){
+    const a=await this.all(i=>i?null:{op:"plan",open})
+    return a[0]!.orbits
+  }
+  // Seal the support before the first weighted store. Every worker
+  // deposits its new requests once, in original slot and RNG order.
+  private async deposit(){
+    this.overflow=!(await this.plan(0))
+    if(this.stopped)return
+    for(let j=this.committed;!this.overflow && j<this.wave;j++){
+      await this.advance(j,false,2)
+      if(this.stopped)return
+    }
+    if(this.overflow){
+      // The failed content is never published. Reconstruct only through
+      // the current observation and restore the original strided sample.
+      this.paired=false
+      this.current=0
+      this.clearFields()
+      for(let j=0;j<this.wave;j++){
+        await this.advance(j,false,0,true)
+        if(this.stopped)return
+      }
+    }
+    this.committed=this.wave
+  }
+  private async pairNorms(){
+    const norm:number[]=[]
+    for(const band of [2,1,0]){
+      const a=await this.all(i=>i?null:{op:"sample",band,step:this.step,ptr:this.sort.byteOffset})
+      if(this.stopped)return []
+      const n=a[0]!.orbits
+      if(n>this.sort.length)throw Error('Invalid exposure count')
+      this.sort.subarray(0,n).sort()
+      norm.push(n?Math.max(1e-7,this.sort[Math.min(n-1,Math.floor(n*.996))]):1)
+    }
+    return norm
+  }
+  private async advance(j:number,novel:boolean,phase=0,restore=false){
     const m=this.workers.length,part=this.windows[this.current]
     const result=await this.all(i=>{
       const slot=m===6?i:i*2+Math.floor(j/24), k=j%24, spec=this.specs[slot]
       const lo=(this.seed^Math.imul(k+1,0x9e3779b1)^Math.imul(slot+1,0x85ebca6b))>>>0
       const hi=(Math.imul(spec.band+7,0xc2b2ae35)^Math.imul(k+13,0x27d4eb2f)^Math.imul(slot+3,0x165667b1))>>>0
-      return {op:'advance',wave:j,slot,lo,hi,...spec,start:part.from*this.w,count:part.rows*this.w,
-        step:novel&&this.sample?this.step:0}
+      return {op:'advance',wave:j,slot,lo,hi,phase,...spec,start:part.from*this.w,count:part.rows*this.w,
+        step:(novel||restore)&&this.sample?this.step:0}
     })
     if(this.stopped)return
     for(let i=0;i<m;i++){
       const a=result[i]!,index=2*(j*m+i)
-      if(novel){
+      if(phase===2 && a.orbits===0xffffffff)this.overflow=true
+      else if(novel){
         this.ledger[index]=a.orbits
         this.ledger[index+1]=a.accepted
         this.accepted+=a.accepted
@@ -165,9 +219,10 @@ export class ParentDensity {
     const dir=this.current===0?1:-1
     // Continue from the last completed window. Only the intervening
     // windows are regenerated, and the new samples stay untouched.
-    for(let t=0;t<this.windows.length;t++){
+    const views=this.paired?[{from:0,rows:this.count/w,y0:0,y1:this.count/w}]:this.windows
+    for(let t=0;t<views.length;t++){
       if(t)this.current+=dir
-      const {from,rows:height,y0,y1}=this.windows[this.current]
+      const {from,rows:height,y0,y1}=views[this.current]
       if(t){
         for(const plane of this.table)plane.fill(0,0,height*w)
         for(let j=0;j<this.wave;j++){
@@ -178,7 +233,7 @@ export class ParentDensity {
       for(let base=y0;base<y1;base+=m*rows){
         const result=await this.all(i=>{
           const y=base+i*rows
-          return y>=y1?null:{op:'light',from,height,y,end:Math.min(y1,y+rows),uniforms:base===y0?uniforms:null}
+          return y>=y1?null:{op:'light',from,height,paired:this.paired,y,end:Math.min(y1,y+rows),uniforms:base===y0?uniforms:null}
         })
         if(this.stopped)return
         for(let i=0;i<m;i++){

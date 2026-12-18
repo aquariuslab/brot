@@ -544,6 +544,7 @@ typedef struct {
     union {
         struct { double ref_orbit[BROT_REF_MAX_LEN * 2]; BlaNode bla_nodes[BROT_BLA_MAX_NODES]; };
         BrFold fold;
+        float tone_rows[15*4096];
     };
     int32_t  bla_level_off[BROT_BLA_LEVELS];
     int32_t  bla_level_cnt[BROT_BLA_LEVELS];
@@ -565,7 +566,7 @@ typedef struct {
     };
     uint32_t target, count, start, stride;
     float *sample;
-    uint32_t pitch,slot;
+    uint32_t pitch,slot,pair_phase,part_mask,part,filter;
     uint8_t *map;
     uint32_t read,threshold,ready,collect,terms,unique,abort_fold;
     uint64_t stats[16];
@@ -594,9 +595,9 @@ BROT_EXPORT uint32_t br_lane_field(uint32_t slot,uint32_t start,uint32_t n,uint3
     uint32_t samples=step ? (uint32_t)((pixels+step-1)/step) : 0;
     if(samples>SLOT_FLOATS-n)return 0;
     uint32_t base=FIELD_BEGIN+slot*SLOT_FLOATS*4u;
-    br_private->slot=slot;
+    br_private->pair_phase=0;br_private->slot=slot;
     br_private->target=base;br_private->count=n;br_private->start=start;
-    br_private->stride=step;
+    br_private->stride=step;if(step)br_private->ready=0;
     br_private->sample=(float*)(uintptr_t)base+SLOT_FLOATS-samples;
     return base;
 }
@@ -2597,8 +2598,197 @@ static __attribute__((noinline)) float exact_cycles(float a,uint32_t first,uint3
    }
    return a;
 }
+/* Each occupied coordinate owns two independently rounded words. The common
+   case encodes b-a in a spare sign bit and a side nibble. Code 15 owns
+   two explicit words from the slot's free list. */
+enum { PAIR_G=65000, PAIR_N=7600000, PAIR_E=20000 };
+typedef struct {uint32_t a,b;} BrWords;
+typedef struct {
+ uint32_t free,top,fault,end;
+ BrWords ex[PAIR_E];
+} BrWide;
+typedef struct {
+ uint64_t mask[6][PAIR_G];
+ uint32_t rank[6][PAIR_G];
+ uint64_t pending[4][PAIR_G];
+ BrWide wide[6];
+ uint32_t head[PAIR_N];
+ uint8_t side[PAIR_N/2];
+} BrPairs;
+#define PAIR ((BrPairs*)(uintptr_t)FIELD_BEGIN)
+_Static_assert(sizeof(BrPairs)<=FIELD_END-FIELD_BEGIN,"pair capacity");
+static inline uint64_t *pending(uint32_t slot){
+ if(slot<4)return PAIR->pending[slot];
+ return (uint64_t*)(uintptr_t)(FIELD_BEGIN-131072u-(slot-3u)*PAIR_G*8u);
+}
+static inline uint32_t nib(uint32_t i){return (PAIR->side[i>>1]>>(4*(i&1)))&15;}
+static inline void putnib(uint32_t i,uint32_t v){
+ uint32_t sh=4*(i&1);uint8_t *p=PAIR->side+(i>>1);
+ *p=(*p&~(15<<sh))|(v<<sh);
+}
+static inline uint32_t rank_pair(uint32_t slot,uint32_t i){
+ uint32_t g=i>>6;uint64_t p=UINT64_C(1)<<(i&63),a=PAIR->mask[slot][g];
+ return PAIR->rank[slot][g]+__builtin_popcountll(a&(p-1));
+}
+static inline BrWords get_pair(uint32_t slot,uint32_t j){
+ uint32_t x=PAIR->head[j],m=nib(j);
+ if(m==15)return PAIR->wide[slot].ex[x];
+ uint32_t a=x&0x7fffffffu;
+ return (BrWords){a,(x>>31)?a-m:a+m};
+}
+static inline void put_pair(uint32_t slot,uint32_t j,BrWords q){
+ uint32_t d=q.a>q.b?q.a-q.b:q.b-q.a;
+ uint32_t prev=nib(j),i=PAIR->head[j];
+ BrWide *a=PAIR->wide+slot;
+ if(d<15){
+   if(prev==15){a->ex[i].a=a->free;a->free=i;}
+   PAIR->head[j]=q.a|((uint32_t)(q.b<q.a)<<31);
+   putnib(j,d);
+ }else{
+   if(prev!=15){
+      i=a->free;
+      if(i)a->free=a->ex[i].a;
+      else if(a->top+1<PAIR_E)i=++a->top;
+      else {a->fault=1;return;}
+      PAIR->head[j]=i;putnib(j,15);
+   }
+   a->ex[i]=q;
+ }
+}
+/* Between barriers merge old and new masks. Regions only grow, hence
+   every old pair can be read in descending order before being covered. */
+BROT_EXPORT uint32_t br_pair_plan(int open){
+ if(open==1){
+   __builtin_memset(PAIR->mask,0,sizeof(PAIR->mask));
+   __builtin_memset(PAIR->rank,0,sizeof(PAIR->rank));
+   for(int s=0;s<6;s++)__builtin_memset(PAIR->wide+s,0,16);
+ }
+ if(open){
+   for(int s=0;s<6;s++)__builtin_memset(pending(s),0,PAIR_G*8);
+   return 1;
+ }
+ uint32_t n=0;
+ for(int s=0;s<6;s++){
+   uint64_t *t=pending(s);
+   for(int g=0;g<PAIR_G;g++)n+=__builtin_popcountll(PAIR->mask[s][g]|t[g]);
+   PAIR->wide[s].end=n;n=(n+1)&~1u;
+ }
+ if(n>PAIR_N)return 0;
+ for(int s=5;s>=0;s--){
+   uint32_t to=PAIR->wide[s].end;
+   uint64_t *t=pending(s);
+   for(int g=PAIR_G-1;g>=0;g--){
+     uint64_t a=PAIR->mask[s][g],b=a|t[g];PAIR->mask[s][g]=b;
+     uint32_t p=PAIR->rank[s][g]+__builtin_popcountll(a);
+     while(b){
+       uint64_t q=UINT64_C(1)<<(63-__builtin_clzll(b));
+       uint32_t v=0,u=0;
+       if(a&q){--p;v=PAIR->head[p];u=nib(p);}
+       --to;PAIR->head[to]=v;putnib(to,u);
+       b^=q;
+     }
+     PAIR->rank[s][g]=to;
+   }
+ }
+ return n;
+}
+BROT_EXPORT uint32_t br_pair_field(uint32_t slot,uint32_t phase){
+ if(!br_lane_field(slot,0,1,0) || phase<1 || phase>2)return 0;
+ uint32_t w=g_uniforms[U_WIDTH],h=g_uniforms[U_HEIGHT];
+ if(!w||!h||(w&1)||g_uniforms[U_CENTER_IM]!=0 || (uint64_t)(1+w/2)*h>PAIR_G*64u || w>4096)return 0;
+ br_private->pair_phase=phase;
+ br_private->stride=phase==1;if(phase==1)br_private->ready=0;
+ return 1;
+}
+static inline uint32_t pair_id(uint32_t y,uint32_t x,uint32_t w){
+ return y*(1+w/2)+(x>w/2?w-x:x);
+}
+/* Preserve all revisits, both conjugates and both translation residues.
+   Partition by address only when a single trajectory is too long. */
+static inline void pair_parcel(uint32_t at,float l,float r){
+   uint32_t key=at+1u,bucket=key*2654435761u;
+   if(((bucket>>10)&br_private->part_mask)!=br_private->part)return;
+   if(br_private->abort_fold)return;
+   uint32_t h=bucket>>19;
+   while(BF->keys[h] && BF->keys[h]!=key)h=(h+1)&8191u;
+   uint32_t n=(++br_private->terms)*2;
+   if(n+1>=24576 || br_private->unique>=6500){br_private->abort_fold=1;return;}
+   if(BF->keys[h]){
+     BF->next[BF->tail[h]]=n;
+     BF->next[BF->tail[h]+1]=n+1;
+   }else{
+     BF->keys[h]=key;BF->head[h]=n;
+     BF->touched[br_private->unique++]=(uint16_t)h;
+   }
+   BF->term[n]=l; BF->term[n+1]=r;
+   BF->tail[h]=n;BF->next[n]=0;BF->next[n+1]=0;
+}
+
+static inline void change_pair(uint32_t x,float v){
+ uint32_t w=g_uniforms[U_WIDTH],s=br_private->slot,j=x%w;
+ uint32_t at=pair_id(x/w,j,w);
+ if(br_private->collect){
+    if(!j||j==w/2)pair_parcel(at,v,v);
+    else pair_parcel(at,j>w/2?0:v,j>w/2?v:0);
+    return;
+ }
+ if(br_private->filter && ((((at+1)*2654435761u)>>10)&br_private->part_mask)!=br_private->part)return;
+ uint32_t i=rank_pair(s,at);
+ BrWords t=get_pair(s,i);
+ uint32_t *which=j>w/2?&t.b:&t.a;
+ OrbitWord a={.u=*which};
+ a.f+=v;
+ *which=a.u;
+ if(!j||j==w/2)t.b=t.a;
+ put_pair(s,i,t);
+}
+static inline void pair_add(uint32_t at,float l,float r){
+ if(br_private->collect){pair_parcel(at,l,r);return;}
+ if(br_private->filter && ((((at+1)*2654435761u)>>10)&br_private->part_mask)!=br_private->part)return;
+ uint32_t s=br_private->slot,j=rank_pair(s,at);
+ BrWords t=get_pair(s,j);
+ OrbitWord a={.u=t.a},b={.u=t.b};
+ a.f+=l;b.f+=r;
+ put_pair(s,j,(BrWords){a.u,b.u});
+}
+/* The last escaping iterate can lie outside the inner disk. Mark all four
+   addresses of both conjugates independently, including clipped edges. */
+static __attribute__((noinline)) void support(int W,int H,float *re,float *im,int len,double cr,double scale){
+ ADDSTAT(14,len-1);
+ uint64_t *t=pending(br_private->slot);
+ for(int k=1;k<len;k++){
+   double y=H*.5+((double)re[k]-cr)*scale;
+   if(y<0.||y>=H-1.)continue;
+   for(int sign=-1;sign<=1;sign+=2){
+     double x=W*.5+sign*(double)im[k]*scale;
+     if(x<0.||x>=W-1.)continue;
+     for(int c=0;c<2;c++){
+        uint32_t a=pair_id((uint32_t)y,(uint32_t)x+c,W),b=a+W/2+1;
+        t[a>>6]|=UINT64_C(1)<<(a&63);
+        t[b>>6]|=UINT64_C(1)<<(b&63);
+     }
+   }
+ }
+}
+static inline float pair_read(uint32_t s,uint32_t i,uint32_t w){
+ uint32_t x=i%w,j=pair_id(i/w,x,w);
+ if(!((PAIR->mask[s][j>>6]>>(j&63))&1))return 0.f;
+ BrWords q=get_pair(s,rank_pair(s,j));
+ return ((OrbitWord){.u=x>w/2?q.b:q.a}).f;
+}
+BROT_EXPORT uint32_t br_pair_sample(uint32_t band,uint32_t step,float *out){
+ if(!lane_addr || !step || band>2)return 0;
+ uint32_t w=g_uniforms[U_WIDTH],h=g_uniforms[U_HEIGHT],n=0;
+ for(uint32_t i=0;i<w*h;i+=step){
+    float a=pair_read(2*band,i,w)+pair_read(2*band+1,i,w);
+    if(a>1.e-9)out[n++]=a;
+ }
+ return n;
+}
+
 static inline void weighted(float *dens,uint32_t i,float x){
-   if(br_private->collect)parcel(i,x);
+   if(br_private->pair_phase)change_pair(i,x);
+   else if(br_private->collect)parcel(i,x);
    else dens[i]+=x;
 }
 
@@ -2618,7 +2808,7 @@ static inline void splat_bilinear(float *dens, int32_t W, int32_t H, double fx, 
         /* Select after acceptance, never clip the Metropolis hit test.
            Test each edge cell separately for halo rows. */
         uint32_t a=row0-br_private->start,b=row1-br_private->start;
-        uint32_t n=br_private->count,s=br_private->stride;
+        uint32_t n=br_private->pair_phase?(uint32_t)(W*H):br_private->count,s=br_private->stride;
         if(a<n)weighted(dens,a,w*omx*omy);
         if(a+1<n)weighted(dens,a+1,w*tx*omy);
         if(b<n)weighted(dens,b,w*omx*ty);
@@ -2646,25 +2836,78 @@ static void plot_trajectory_upright(
 ) {
     double half_w = 0.5 * (double)W;
     double half_h = 0.5 * (double)H;
+#ifdef __wasm__
+    if(lane_addr){ADDSTAT(12,len-1);ADDSTAT(13,1);}
+#endif
     for (int32_t n = 1; n < len; ++n) {
         double rr = (double)traj_re[n];
         double ii = (double)traj_im[n];
         /* Upright seated figure: Re along vertical (py: -Re top, +Re bottom), Im along horizontal (px) */
         double fy  = half_h + (rr - center_re) * inv_scale;
 #if defined(__wasm__)
-        if(lane_addr && br_private->stride==0 && br_private->start%(uint32_t)W==0 && br_private->count%(uint32_t)W==0){
+        if(lane_addr && !br_private->pair_phase && br_private->stride==0 && br_private->start%(uint32_t)W==0 && br_private->count%(uint32_t)W==0){
            if(fy<((double)(br_private->start/(uint32_t)W)-1.0) ||
               fy>=(double)((br_private->start+br_private->count)/(uint32_t)W)) continue;
         }
 #endif
         double fx1 = half_w + (ii - center_im) * inv_scale;
         double fx2 = half_w + (-ii - center_im) * inv_scale; /* exact conjugate mirror */
+#ifdef __wasm__
+        if(lane_addr && br_private->pair_phase){
+            if(fy<0.||fy>=H-1.)continue;
+            double a=fx1<fx2?fx1:fx2,b=fx1<fx2?fx2:fx1;
+            if(a>=0.&&b<W-1.){
+               uint32_t l=(uint32_t)a,r=(uint32_t)b;
+               if(l+1+r==(uint32_t)W&&l+1<(uint32_t)W/2){
+                  uint32_t y=(uint32_t)fy,j=y*(W/2+1)+l,k=j+W/2+1;
+                  float u=(float)(a-(double)l),v=(float)(b-(double)r);
+                  float t=(float)(fy-(double)y),d=1.f-t;
+                  float p=weight*(1.f-u),q=weight*u,m=weight*v,h=weight*(1.f-v);
+                  pair_add(j,p*d,m*d);pair_add(j+1,q*d,h*d);
+                  pair_add(k,p*t,m*t);pair_add(k+1,q*t,h*t);
+                  continue;
+               }
+            }
+        }
+#endif
         splat_bilinear(dens, W, H, fx1, fy, weight);
         splat_bilinear(dens, W, H, fx2, fy, weight);
     }
 }
 
 #if defined(__wasm__)
+static __attribute__((noinline)) void repeat_pairs(float *dens,int W,int H,float *re,float *im,int len,float w,
+ double cr,double ci,double inv,uint32_t repeat,uint32_t mask,uint32_t part){
+  br_private->part_mask=mask;br_private->part=part;
+  br_private->collect=1;
+  br_private->terms=br_private->unique=br_private->abort_fold=0;
+  plot_trajectory_upright(dens,W,H,re,im,len,w,cr,ci,inv);
+  br_private->collect=0;
+  uint32_t s=br_private->slot;
+  for(uint32_t k=0;k<br_private->unique;k++){
+    uint32_t h=BF->touched[k],a=BF->keys[h]-1;
+    if(!br_private->abort_fold){
+      uint32_t i=rank_pair(s,a),p=BF->head[h];
+      BrWords v=get_pair(s,i);
+      OrbitWord l={.u=v.a},r={.u=v.b};
+      l.f=exact_cycles(l.f,p,repeat);r.f=exact_cycles(r.f,p+1,repeat);
+      put_pair(s,i,(BrWords){l.u,r.u});
+    }
+    BF->keys[h]=0;
+  }
+  if(br_private->abort_fold){
+     ADDSTAT(6,1);
+     if(mask<63u){
+       repeat_pairs(dens,W,H,re,im,len,w,cr,ci,inv,repeat,mask*2+1,part);
+       repeat_pairs(dens,W,H,re,im,len,w,cr,ci,inv,repeat,mask*2+1,part+mask+1);
+     }else{
+       br_private->filter=1;
+       while(repeat--)plot_trajectory_upright(dens,W,H,re,im,len,w,cr,ci,inv);
+       br_private->filter=0;
+     }
+  }else ADDSTAT(4,2*br_private->terms);
+}
+
 static __attribute__((noinline)) void repeat_current(
  float *dens, int32_t W,int32_t H,float *re,float *im,int32_t len,int32_t hits,
  double center_re,double center_im,double inv_scale,uint32_t repeat
@@ -2672,6 +2915,13 @@ static __attribute__((noinline)) void repeat_current(
     if(!repeat)return;
     float w=(float)(1.0/(double)hits);
     ADDSTAT(0,repeat);ADDSTAT(1,(uint64_t)(len-1)*repeat);
+    if(br_private->pair_phase && repeat>=br_private->threshold){
+       uint32_t groups=1;
+       while(groups*1500u<(uint32_t)len)groups*=2;
+       for(uint32_t j=0;j<groups;j++)repeat_pairs(dens,W,H,re,im,len,w,center_re,center_im,inv_scale,repeat,groups-1,j);
+       ADDSTAT(2,repeat-1);ADDSTAT(3,(uint64_t)(repeat-1)*(len-1));
+       return;
+    }
     if(repeat>=br_private->threshold){
        br_private->collect=1;
        br_private->terms=br_private->unique=br_private->abort_fold=0;
@@ -2811,6 +3061,7 @@ BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, 
         int32_t cur_len = 0;
 #ifdef __wasm__
         uint32_t postponed=0;
+        const int scan=lane_addr&&br_private->pair_phase==1;
         if(trace && !replay)br_private->map[ch]=200;
 #endif
 
@@ -2877,7 +3128,12 @@ BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, 
             int32_t prop_hits = metro_trace_orbit(prop_re, prop_im, min_iter, max_iter, re_min, re_max, im_max, prop_re_buf, prop_im_buf, &prop_len);
 
 #ifdef __wasm__
-            if(trace){
+            if(scan){
+                if(prop_hits){ADDSTAT(10,1);ADDSTAT(11,prop_len);}
+                if(prop_hits && trace)note(ch,st);
+                if(st==12)support(W,H,cur_re_buf,cur_im_buf,cur_len,center_re,inv_scale);
+                if(st>=12 && prop_hits)support(W,H,prop_re_buf,prop_im_buf,prop_len,center_re,inv_scale);
+            }else if(trace){
                 if(prop_hits>0){
                     if(!replay)note(ch,st);
                     ADDSTAT(9,1);
@@ -2895,11 +3151,17 @@ BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, 
             if (st >= 12U) {
                 if (prop_hits > 0 && alpha > 1e-6) {
                     float w_prop = (float)(alpha / (double)prop_hits);
+#ifdef __wasm__
+                    if(!scan)
+#endif
                     plot_trajectory_upright(dens, W, H, prop_re_buf, prop_im_buf, prop_len, w_prop, center_re, center_im, inv_scale);
                     total_orbits++;
                 }
                 if (1.0 - alpha > 1e-6 && cur_len > 0) {
                     float w_cur = (float)((1.0 - alpha) / (double)cur_hits);
+#ifdef __wasm__
+                    if(!scan)
+#endif
                     plot_trajectory_upright(dens, W, H, cur_re_buf, cur_im_buf, cur_len, w_cur, center_re, center_im, inv_scale);
                     total_orbits++;
                 }
@@ -2921,6 +3183,9 @@ BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, 
 #endif
     }
 
+#ifdef __wasm__
+    if(lane_addr && br_private->pair_phase && PAIR->wide[br_private->slot].fault)return 0xffffffff;
+#endif
     g_metro_last_accepted = total_accepted;
     return total_orbits;
 }
@@ -2930,7 +3195,7 @@ BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, 
 /* Round the same pair at its observation. A second full planar
  * image is unnecessary. The original unpaired reader keeps its ABI. */
 static inline float paired(const float *q,uint32_t i,uint32_t mate){
-    return mate ? q[i]+q[i+mate] : q[i];
+    return mate && mate!=UINT32_MAX ? q[i]+q[i+mate] : q[i];
 }
 static uint32_t tonemap_planar_region(
     const float *ch0, const float *ch1, const float *ch2, uint32_t mate,
@@ -2959,6 +3224,23 @@ static uint32_t tonemap_planar_region(
             if (r >= src_rows) r = src_rows - 1;
             ry[k] = r;
         }
+#ifdef __wasm__
+        if(mate==UINT32_MAX){
+           for(int k=0;k<5;k++){
+             uint32_t r=(uint32_t)ry[k];
+             if(py==y0 || k==4){
+               for(int z=0;z<3;z++){
+                  float *p=(float*)ch0+(z*5+r%5)*W;
+                  for(int j=0;j<W;j++){
+                     uint32_t a=r*W+j;
+                     p[j]=pair_read(z*2,a,W)+pair_read(z*2+1,a,W);
+                  }
+               }
+             }
+             ry[k]=(int)(r%5);
+           }
+        }
+#endif
         size_t ro0 = (size_t)ry[0] * (size_t)W;
         size_t ro1 = (size_t)ry[1] * (size_t)W;
         size_t ro2 = (size_t)ry[2] * (size_t)W;
@@ -3103,6 +3385,14 @@ BROT_EXPORT uint32_t ss_brot_metro_tonemap_rows(int32_t y0, int32_t y1, uint32_t
 }
 
 #if defined(__wasm__)
+BROT_EXPORT uint32_t br_pair_tone(uint32_t y0,uint32_t y1){
+    if(!lane_addr)return 0;
+    uint32_t w=(uint32_t)g_uniforms[U_WIDTH],h=(uint32_t)g_uniforms[U_HEIGHT];
+    if(!w || w>4096 || y1>h || y1<=y0 || (uint64_t)(y1-y0)*w>LANE_PIXELS)return 0;
+    br_private->ready=0;
+    float *p=br_private->tone_rows;
+    return tonemap_planar_region(p,p+5*w,p+10*w,UINT32_MAX,w,0,h,y0,y1,br_private->pixels);
+}
 /* Rows in a resident halo of reduced pairs, global viewport unchanged. */
 BROT_EXPORT uint32_t br_lane_tone(uint32_t from,uint32_t rows,uint32_t y0,uint32_t y1) {
     if(!lane_addr)return 0;
