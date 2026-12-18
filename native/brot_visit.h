@@ -235,7 +235,7 @@ static inline BWord br_limb(uint64_t m,int shift,int index){
 }
 /* Exact signed Q32.736 addition, including near-zero half-up rounding
    of the scaled displacement. Work one limb at a time, MSW at index 1. */
-static inline int br_axis(BWord *out,const BWord *a,double val,int exponent,int mode){
+static inline int br_axis(BWord *out,const BWord *a,double val,int exponent,int mode,uint64_t *offset){
     BrBits b={.d=val};
     int raw=(int)((b.u>>52)&2047);
     uint64_t m=b.u&UINT64_C(0xfffffffffffff);
@@ -248,6 +248,9 @@ static inline int br_axis(BWord *out,const BWord *a,double val,int exponent,int 
     }
     if(m && shift>715)return 0;
     BWord neg=(BWord)(b.u>>63),minus=a[0]^neg,flip=0;
+    // the display already holds the exact anchor. give it only the
+    // rounded offset used below, as 54 signed bits and a 10-bit shift.
+    if(offset)*offset=m?((neg?0-m:m)<<10)|(unsigned)shift:0;
     if(minus){
         for(int i=1;i<=24;i++){
             BWord d=br_limb(m,shift,i);
@@ -278,8 +281,8 @@ static inline int br_project(BWord *out,const BWord *a,const BWord *e,double log
     double scale=-br_fraction(z-k,correction);
     if(log>208.)k+=__builtin_floor(log*0x1.71547652b82fep+0*0x1.26bb1bbb55516p+1)-640.;
     int exp=(int)k;
-    return br_axis(out,a,br_read(e+B_X)*scale,exp,mode) &&
-           br_axis(out+25,a+25,br_read(e+B_Y)*scale,exp,mode);
+    return br_axis(out,a,br_read(e+B_X)*scale,exp,mode,0) &&
+           br_axis(out+25,a+25,br_read(e+B_Y)*scale,exp,mode,0);
 }
 /* Once velocity is stationary the lift is z <- round64(z + d).
    Inside a binade that is a fixed integer translation. Take one literal
@@ -548,9 +551,12 @@ SS_EXPORT int br_visit_flight(BWord *v,BWord *r,BWord capacity,
    gesture. A sample supplies steering and an exact scale witness. All 50
    Q words are produced in the parent. No camera-state packet is needed.
    A declined sample leaves the live cursor and its records intact. */
-SS_EXPORT int br_visit_steer(BWord *v,BWord *r,BWord capacity,
+static __attribute__((address_space(1))) uint64_t hold_dx,hold_dy;
+SS_EXPORT int64_t br_hold_dx(void){return (int64_t)hold_dx;}
+SS_EXPORT int64_t br_hold_dy(void){return (int64_t)hold_dy;}
+static int br_steer(BWord *v,BWord *r,BWord capacity,
         double t,double speed,double drive,double x,double y,double base,
-        double observed,double mant,int exponent,double anchor){
+        double observed,double mant,int exponent,double anchor,int local){
     if(capacity<br_visit_need(v) || v[B_REDO] || br_at(v,r)!=br_tip(v) ||
        br_at(v,r)>=BR_LIMIT || r[53]!=0 || !(t>0.) ||
        !(drive>=-9. && drive<=9.) || !(speed>=-9. && speed<=9.) ||
@@ -563,10 +569,12 @@ SS_EXPORT int br_visit_steer(BWord *v,BWord *r,BWord capacity,
     double power=base-z.d*0x1.71547652b82fep+0*0x1.26bb1bbb55516p+1;
     double p0=__builtin_floor(power);
     double scale=z.d>208.?__builtin_floor(z.d*0x1.71547652b82fep+0*0x1.26bb1bbb55516p+1)-640.:0.;
-    if(p0+scale!=(double)exponent)return 0;
+    if(local)exponent=(int)(p0+scale);
+    else if(p0+scale!=(double)exponent)return 0;
     BrBits bend={.d=br_fraction(power-p0,0)},exact={.d=mant};
     int correction=0;
-    if(bend.u!=exact.u){
+    if(local)mant=bend.d;
+    else if(bend.u!=exact.u){
         if(bend.u+1==exact.u)correction=1;
         else if(bend.u-1==exact.u)correction=-1;
         else return 0;
@@ -587,8 +595,10 @@ SS_EXPORT int br_visit_steer(BWord *v,BWord *r,BWord capacity,
     }
     /* Use spare capacity only until both signed coordinates have passed. */
     BWord *next=v+v[B_USED]+B_GLIDE_SIZE;
-    if(!br_axis(next,origin,-x*mant,exponent,BR_WRITE) ||
-       !br_axis(next+25,origin+25,-y*mant,exponent,BR_WRITE))return 0;
+    uint64_t dx,dy;
+    if(!br_axis(next,origin,-x*mant,exponent,BR_WRITE,&dx) ||
+       !br_axis(next+25,origin+25,-y*mant,exponent,BR_WRITE,&dy))return 0;
+    if(local){hold_dx=dx;hold_dy=dy;}
     if(!extend){
         e[B_PARENT]=v[B_HEAD];e[B_FORWARD]=0;
         e[B_MASK]=r[B_CLOCK];e[B_MASK+2]=BR_GLIDE|law;
@@ -609,6 +619,95 @@ SS_EXPORT int br_visit_steer(BWord *v,BWord *r,BWord capacity,
     br_end(e,r,v);
     v[B_TIP]=v[B_HEAD]=off;br_publish(v,r);
     return 1;
+}
+SS_EXPORT int br_visit_steer(BWord *v,BWord *r,BWord capacity,
+        double t,double speed,double drive,double x,double y,double base,
+        double observed,double mant,int exponent,double anchor){
+    return br_steer(v,r,capacity,t,speed,drive,x,y,base,observed,mant,exponent,anchor,0);
+}
+// one transient hold per live machine. the existing signed visit owns
+// the reversible edges and their witnesses. these words are overwritten
+// on each new finger, never appended to the visit or a saved branch.
+// clang 23 can turn a constant or bit copy into i64 for global.set.
+// the two local volatile loads keep zero and previous typed as f64.
+// as with the lane pointer, each wasm instance owns its registers.
+// attached workers cannot overwrite a held finger on the shared heap.
+#define BR_PRIVATE __attribute__((address_space(1)))
+static BR_PRIVATE double hold_target,hold_previous,hold_speed,hold_elapsed;
+static BR_PRIVATE double hold_next,hold_origin,hold_x0,hold_y0;
+static BR_PRIVATE double hold_y,hold_follow,hold_drive,hold_raw;
+static BR_PRIVATE double hold_anchor,hold_limit;
+#undef BR_PRIVATE
+static inline double br_clip(double lo,double x,double hi){
+    return x<lo?lo:x>hi?hi:x;
+}
+SS_EXPORT double br_hold_read(BWord i){
+    switch(i){
+        case 0:return hold_target;
+        case 1:return hold_previous;
+        case 2:return hold_speed;
+        case 3:return hold_elapsed;
+        case 4:return hold_next;
+        case 5:return hold_origin;
+        default:return 0.;
+    }
+}
+SS_EXPORT void br_hold_begin(const BWord *r,double u,double y,double x0,double y0,
+                             double left,double width,int follow){
+    hold_x0=x0;hold_y0=y0;hold_y=y;
+    hold_target=u;hold_origin=left+u*width;
+    hold_follow=follow;
+    volatile double z=br_read(r+50);hold_previous=z;hold_next=hold_previous+1.25;
+    volatile double zero=0.;hold_elapsed=hold_speed=hold_drive=zero;
+}
+SS_EXPORT int br_hold_focus_due(const BWord *r){
+    return hold_follow && br_read(r+50)>=hold_next && hold_speed>0.;
+}
+SS_EXPORT void br_hold_focus(const BWord *r,int found){
+    hold_next=br_read(r+50)+(found?1.25:.25);
+}
+// translate the grabbed ray in css pixels. normalize only once, including
+// a lift between two ticks. the observation cannot advance the hold.
+SS_EXPORT double br_hold_x(double finger,double left,double width){
+    if(!(width>0.))return hold_target;
+    double px=finger+(hold_origin-hold_x0);
+    double x=(px-left)/width;
+    return x<=0.?0.:x>1.?1.:x;
+}
+SS_EXPORT double br_hold_slide(const BWord *r,double x,double y,double left,double width,
+                                double height,double bottom,double viewport,double anchor,double limit){
+    double down=(bottom<viewport?bottom:viewport)-hold_y0;
+    double travel=height*.22;
+    if(travel<90.)travel=90.;
+    double rise=hold_y0-y;
+    double slide=rise/(y<=hold_y0?travel:br_clip(24.,down*.62,travel));
+    double drive=hold_drive=br_clip(-9.,3.6+8.*slide,9.);
+    double t=hold_elapsed+=1./60.;
+    double speed=hold_speed=br_velocity(t,hold_speed,drive);
+    hold_target=br_hold_x(x,left,width);
+    volatile double z=br_read(r+50);hold_previous=z;
+    hold_anchor=anchor;hold_limit=limit;
+    hold_raw=br_clip(-.6,hold_previous+speed/60.,limit);
+    double delta=hold_raw-anchor;
+    return __builtin_fabs(delta)>280.?0.:delta;
+}
+// the browser supplies only the rounding of log10(10**delta) on that
+// engine. larger spans take the original direct path without a power.
+SS_EXPORT double br_hold_arrive(double rounded){
+    return __builtin_fabs(hold_raw-hold_anchor)>280.?hold_raw:
+           br_clip(-.6,hold_anchor+rounded,hold_limit);
+}
+SS_EXPORT double br_hold_display(const BWord *r,double remaining_ms){
+    double z=br_read(r+50),part=br_clip(0.,remaining_ms*.06,1.);
+    return z+(hold_previous-z)*part;
+}
+SS_EXPORT int br_hold_commit(BWord *v,BWord *r,BWord capacity,double observed,
+                             double base,double width,double height){
+    double t=hold_elapsed,speed=hold_speed,drive=hold_drive,anchor=hold_anchor;
+    if(hold_target==.5 && hold_y==.5)
+        return br_visit_flight(v,r,capacity,t,speed,drive,observed,anchor);
+    double x=(hold_target-.5)*width,y=(.5-hold_y)*height;
+    return br_steer(v,r,capacity,t,speed,drive,x,y,base,observed,0.,0,anchor,1);
 }
 /* Compose a quiet interval in one integer operation at its exact deadline. */
 SS_EXPORT int br_visit_span(BWord *v,BWord *r,double ticks){

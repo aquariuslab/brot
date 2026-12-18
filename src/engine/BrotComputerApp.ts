@@ -694,43 +694,33 @@ export class BrotComputerApp implements BrotComputerController {
           performance.now()-this.tap.t>380) {
         const rect=this.brotCanvas.getBoundingClientRect();
         const [finger]=this.activePointers.values();
+        const ex=this.visit!.ex,reg=this.visit!.reg;
         if (!this.dive) {
           const x=(this.tap.x-rect.left)/rect.width, y=(this.tap.y-rect.top)/rect.height;
           const {anchor,u,v,follow}=this.flightTarget(x,y,rect,this.tap.hint);
-          this.dive={anchor,x:u,y:v,targetX:u,follow,nextFocus:this.log10Zoom+1.25,
-            originPx:rect.left+u*rect.width,
-            previousLog:this.log10Zoom,speed:0,elapsed:0};
+          ex.br_hold_begin(reg,u,v,this.tap.x,this.tap.y,rect.left,rect.width,+follow);
+          // existing input and diagnostic interfaces read the live child.
+          this.dive={anchor,x:u,y:v,follow,
+            get targetX(){return ex.br_hold_read(0)},get previousLog(){return ex.br_hold_read(1)},
+            get speed(){return ex.br_hold_read(2)},get elapsed(){return ex.br_hold_read(3)},
+            get nextFocus(){return ex.br_hold_read(4)},get originPx(){return ex.br_hold_read(5)}};
         }
         const d=this.dive;
-        if(d.follow && this.log10Zoom>=d.nextFocus && d.speed>0){
-          // After magnification resolve the next subpixel branch on the
-          // same local ray. Translate by the measured correction only.
+        if(ex.br_hold_focus_due(reg)){
           const a=this.pool.aim(d.targetX,d.y,this.buildFrameInput(true));
           if(a){
-            const pt=this.pointAt(a.u,a.v);
-            d.anchor=pt;d.resident=false;
+            d.anchor=this.pointAt(a.u,a.v);d.resident=false;
           }
-          d.nextFocus=this.log10Zoom+(a?1.25:.25);
+          ex.br_hold_focus(reg,a?1:0);
         }
-        d.elapsed+=1/60;
-        const downRoom=Math.min(rect.bottom,window.visualViewport?.height ?? innerHeight)-this.tap.y;
-        const travel=Math.max(90,rect.height*.22);
-        const slide=(this.tap.y-finger.y)/(finger.y<=this.tap.y ? travel :
-          Math.max(24,Math.min(travel,downRoom*.62)));
-        const gain=Math.min(1,d.elapsed/.75);
-        const drive=Math.min(9,Math.max(-9,3.6+8*slide));
-        const target=drive*gain;
-        d.speed+=(target-d.speed)*.18;
-        // Translate in CSS pixels before the one normalization used
-        // by picking. Dividing twice gives a different deep coordinate.
-        const targetPx=finger.x+(d.originPx-this.tap.x);
-        const x=d.targetX=Math.max(0,Math.min(1,(targetPx-rect.left)/rect.width));
-        d.previousLog=this.log10Zoom;
-        const log=Math.min(this.precisionLimit(d.anchor),Math.max(MIN_LOG10_ZOOM,this.log10Zoom+d.speed/60));
+        const delta=ex.br_hold_slide(reg,finger.x,finger.y,rect.left,rect.width,
+          rect.height,rect.bottom,window.visualViewport?.height??innerHeight,
+          d.anchor.log,this.precisionLimit(d.anchor));
+        // preserve this engine's final rounding for the original scale.
+        const log=ex.br_hold_arrive(delta===0?0:Math.log10(10**delta));
         this.interactionActiveUntilMs=performance.now()+80;
         this.timeDirection=1;
-        const direct=Math.abs(log-d.anchor.log)>280;
-        this.placePoint(d.anchor,x,d.y,direct?1:10**(log-d.anchor.log),drive,direct?log:undefined);
+        this.placePoint(d.anchor,d.targetX,d.y,1,log);
         continue;
       }
       if (this.paused) continue;
@@ -1091,53 +1081,40 @@ export class BrotComputerApp implements BrotComputerController {
     this.placePoint(this.pointAt(cx, cy), cx, cy, factor);
   }
 
-  private placePoint(anchor: { re: bigint; im: bigint; log: number }, x: number, y: number, scale: number, drive?: number, destination?:number) {
+  private placePoint(anchor: { re: bigint; im: bigint; log: number }, x: number, y: number, scale: number, destination?:number) {
     if (this.machineHeld || !this.computer.isCoreReady || !this.canAppend()) return;
-    const nextZoom = Math.max(MIN_LOG10_ZOOM, Math.min(this.precisionLimit(anchor), destination??(anchor.log + Math.log10(scale))));
-    // An exact centered flight changes only zoom, the iteration ceiling
-    // and signed time. Leave both 736-bit coordinates in the parent.
+    const nextZoom=destination??Math.max(MIN_LOG10_ZOOM,Math.min(this.precisionLimit(anchor),anchor.log+Math.log10(scale)));
     const d=this.dive;
     const root=this.family==="mandelbrot"&&atRoot(anchor.re,anchor.im);
     const relative=this.family==="mandelbrot"&&chart(anchor.re,anchor.im,onset+1);
-    if (drive!==undefined && (root||!relative||Math.max(this.log10Zoom,nextZoom)<=onset) && d && x===.5 && y===.5 && this.family==="mandelbrot" &&
-        this.centerReQ===anchor.re && this.centerImQ===anchor.im && !this.inNegBijection &&
-        !this.ringRedo && nextZoom!==this.log10Zoom) {
-      const v=this.reserveVisit();
-      if (v.ex.br_visit_flight(v.base,v.reg,v.capacity,d.elapsed,d.speed,drive,nextZoom,anchor.log)) {
-        this.interactionActiveUntilMs=performance.now()+120;
-        this.log10Zoom=nextZoom;
-        this.maxIter=this.curState[52];
-        this.simStep++;this.ringHead++;this.ringLen++;
-        this.pool.invalidateScene();
-        this.computer.noteInput();
-        this.emitSnapshot();
-        return;
-      }
-    }
-    if (drive!==undefined && (root||Math.max(this.log10Zoom,nextZoom)<=onset) && d && d.anchor===anchor && (x!==.5 || y!==.5) &&
-        this.family==="mandelbrot" && !this.inNegBijection && !this.ringRedo &&
-        nextZoom!==this.log10Zoom) {
-      const v=this.reserveVisit();
-      if(!d.resident){
-        q736ToWords(anchor.re,this.tmpState,0);
-        q736ToWords(anchor.im,this.tmpState,BIG_WORDS);
-        d.resident=true;
-      }
-      const px=(x-.5)*this.backingW,py=(.5-y)*this.backingH;
-      const base=Math.log2(2*computeBaseHalfHeight(this.family,this.cssW,this.cssH)/Math.max(1,this.backingH));
-      const {mant,exp}=computePixelScaleExp(this.family,this.cssW,this.cssH,this.backingH,nextZoom,v.ex.br_visit_fraction);
-      if(v.ex.br_visit_steer(v.base,v.reg,v.capacity,d.elapsed,d.speed,drive,px,py,base,nextZoom,mant,exp+(root?shift(nextZoom):0),anchor.log)){
-        // Preserve the original optical coordinates for the current aperture.
-        this.centerReQ=anchor.re-doubleExpToQ736(px*mant,exp+(root?shift(nextZoom):0));
-        this.centerImQ=anchor.im-doubleExpToQ736(py*mant,exp+(root?shift(nextZoom):0));
-        this.interactionActiveUntilMs=performance.now()+120;
-        this.log10Zoom=nextZoom;
-        this.maxIter=this.curState[52];
-        this.simStep++;this.ringHead++;this.ringLen++;
-        this.pool.invalidateScene();
-        this.computer.noteInput();
-        this.emitSnapshot();
-        return;
+    if(destination!==undefined && d && this.family==="mandelbrot" &&
+       !this.inNegBijection && !this.ringRedo && nextZoom!==this.log10Zoom){
+      const centered=x===.5 && y===.5;
+      const within=root||Math.max(this.log10Zoom,nextZoom)<=onset;
+      if(centered ? (within||!relative)&&this.centerReQ===anchor.re&&this.centerImQ===anchor.im : within){
+        const v=this.reserveVisit();
+        if(!centered && (!d.resident || d.anchor!==anchor)){
+          q736ToWords(anchor.re,this.tmpState,0);
+          q736ToWords(anchor.im,this.tmpState,BIG_WORDS);
+          d.resident=d.anchor===anchor;
+        }
+        const base=centered?0:Math.log2(2*computeBaseHalfHeight(this.family,this.cssW,this.cssH)/Math.max(1,this.backingH));
+        if(v.ex.br_hold_commit(v.base,v.reg,v.capacity,nextZoom,base,this.backingW,this.backingH)){
+          if(!centered){
+            // decode the native signed offsets in the aperture's bigint format.
+            const dx=v.ex.br_hold_dx(),dy=v.ex.br_hold_dy();
+            this.centerReQ=anchor.re+((dx>>10n)<<(dx&1023n));
+            this.centerImQ=anchor.im+((dy>>10n)<<(dy&1023n));
+          }
+          this.interactionActiveUntilMs=performance.now()+120;
+          this.log10Zoom=nextZoom;
+          this.maxIter=this.curState[52];
+          this.simStep++;this.ringHead++;this.ringLen++;
+          this.pool.invalidateScene();
+          this.computer.noteInput();
+          this.emitSnapshot();
+          return;
+        }
       }
     }
     const [dx,dy]=this.offsetAt(x,y,nextZoom,relative);
@@ -1486,12 +1463,10 @@ export class BrotComputerApp implements BrotComputerController {
     // displacement at the display time, without another simulation step.
     if(releaseX!==undefined && this.tap){
       const box=this.brotCanvas.getBoundingClientRect();
-      const x=releaseX+(d.originPx-this.tap.x);
-      if(box.width>0)target=Math.max(0,Math.min(1,(x-box.left)/box.width));
+      target=v!.ex.br_hold_x(releaseX,box.left,box.width);
     }
     if(d.previousLog===this.log10Zoom&&target===d.targetX)return input;
-    const remaining=Math.min(1,Math.max(0,this.computer.untilNextTick()*.06));
-    const log=this.log10Zoom+(d.previousLog-this.log10Zoom)*remaining;
+    const log=v!.ex.br_hold_display(v!.reg,this.computer.untilNextTick());
     const a=d.anchor,relative=chart(a.re,a.im,onset+1);
     const [dx,dy]=this.offsetAt(target,d.y,log,relative);
     const re=(relative?rechart(a.re,rootR,a.log,log):a.re)-dx;

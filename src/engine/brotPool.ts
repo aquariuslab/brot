@@ -72,6 +72,17 @@ export interface BrotWasmExports extends PlateMachine {
   br_visit_need(base:number): number;
   br_visit_commit(base:number,reg:number,capacity:number): number;
   br_visit_fraction(f:number):number;
+  br_hold_begin(reg:number,u:number,v:number,x:number,y:number,left:number,width:number,follow:number):void;
+  br_hold_dx():bigint;
+  br_hold_dy():bigint;
+  br_hold_read(i:number):number;
+  br_hold_focus_due(reg:number):number;
+  br_hold_focus(reg:number,found:number):void;
+  br_hold_x(x:number,left:number,width:number):number;
+  br_hold_slide(reg:number,x:number,y:number,left:number,width:number,height:number,bottom:number,viewport:number,anchor:number,limit:number):number;
+  br_hold_arrive(rounded:number):number;
+  br_hold_display(reg:number,remainingMs:number):number;
+  br_hold_commit(base:number,reg:number,capacity:number,log:number,log2Base:number,width:number,height:number):number;
   br_visit_steer(base:number,reg:number,capacity:number,t:number,speed:number,drive:number,x:number,y:number,log2Base:number,log:number,mant:number,exp:number,anchor:number): number;
   br_visit_flight(base:number,reg:number,capacity:number,t:number,speed:number,drive:number,observed:number,anchor:number): number;
   br_visit_pin(base:number,reg:number,capacity:number): number;
