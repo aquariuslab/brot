@@ -23,6 +23,7 @@ enum { B_CLOCK=67, B_WORDS=68, B_MAX_EDGE=B_DATA+B_CLOCK,
    space. All offsets remain relative to the same memory. */
 typedef int64_t BrTime;
 #define BR_LIMIT INT64_C(9007199254740991)
+#define BR_REL UINT32_C(0x04000000)
 #define BR_TAG UINT32_C(0xe0000000)
 #define BR_WIDE UINT32_C(0x80000000)
 static inline BrTime br_join(BWord lo,BWord hi){
@@ -44,7 +45,7 @@ static inline BrTime br_stop(const BWord *e){
 }
 static inline void br_set_stop(BWord *e,BrTime t){
     e[B_STEP]=(BWord)t;
-    e[B_MASK+2]=(e[B_MASK+2]&(BR_TAG|7u))|((br_hi(t)&0x7fffffu)<<3);
+    e[B_MASK+2]=(e[B_MASK+2]&(BR_TAG|BR_REL|7u))|((br_hi(t)&0x7fffffu)<<3);
 }
 static inline BWord br_tag(const BWord *e){return e[B_MASK+2]&BR_TAG;}
 static inline BWord br_saved(const BWord *p){return p[B_SAVED_HEAD]&~BR_WIDE;}
@@ -294,13 +295,16 @@ static inline BrTime br_first(const BWord *e){
 static inline void br_position(BWord *vessel,BWord *r,const BWord *e,BrTime at){
     if(br_flight(e)){
         double t=br_read(e+B_T0),v=br_read(e+B_V0),drive=br_read(e+B_DRIVE);
+        int relative=(e[B_MASK+2]&BR_REL)!=0;
+        double anchor=relative?t:0.;
+        if(relative)t=.75; /* gain has saturated for this entire run */
         double log=br_read(e+B_SEED);
         BWord iter=e[B_SEED+2],n=at-br_first(e);
         for(BWord i=0;i<n;i++){
             if(i){
                 t+=1./60.;
                 double next=br_velocity(t,v,drive);
-                if(t>=.75 && v==next){
+                if(!relative && t>=.75 && v==next){
                     /* Constant velocity is monotone. Peak iteration demand
                        occurs at one endpoint, including a reverse run. */
                     log=br_drift(log,v/60.,n-i);
@@ -310,6 +314,7 @@ static inline void br_position(BWord *vessel,BWord *r,const BWord *e,BrTime at){
                 v=next;
             }
             log+=v/60.;
+            if(relative)log=anchor+(log-anchor);
             iter=br_budget(log,iter);
         }
         if(br_glide(e))br_project(r,e+B_ANCHOR,e,log,BR_WRITE,br_correction(e,n));
@@ -339,7 +344,7 @@ static inline BWord br_prefix(BWord *v,const BWord *r){
         BWord saved=br_saved(v+q);
         if(!saved)continue;
         const BWord *old=v+saved;
-        if(br_tag(old)!=br_tag(src))continue;
+        if(((old[B_MASK+2]^src[B_MASK+2])&(BR_TAG|BR_REL))!=0)continue;
         unsigned j=br_flight(src)?50:64;
         if(j==50){
             if(old[B_ITER]!=r[52])continue;
@@ -460,27 +465,44 @@ SS_EXPORT int br_visit_commit(BWord *v,BWord *r,BWord capacity){
     v[B_TIP]=v[B_HEAD];br_publish(v,r);v[B_REDO]=0;
     return delta!=0;
 }
+/* The browser composes an absolute zoom through its gesture anchor.
+   On inversion from great depth the ordered subtraction and addition
+   can move the result by many ulps. Once gain is one, t0 no longer
+   changes any velocity, so that slot can carry the original anchor.
+   Select a law only when it matches the actual observed bits. */
+static inline int br_zoom(const BWord *v,double t,double raw,double anchor,double observed){
+    BrBits a={.d=raw},b={.d=observed};
+    if(t>=.75 && anchor>=-1. && anchor<=256.){
+        BrBits c={.d=anchor+(raw-anchor)};
+        if(c.u==b.u && (a.u!=b.u || (v[B_HEAD] && (v[v[B_HEAD]+B_MASK+2]&BR_REL))))return BR_REL;
+    }
+    return a.u==b.u?0:-1;
+}
+static inline int br_same_zoom(const BWord *e,int law,double anchor){
+    return (e[B_MASK+2]&BR_REL)==(BWord)law && (!law || br_read(e+B_T0)==anchor);
+}
 /* Called only for an unchanged exact centre and a live one-finger
    Mandelbrot dive. Check the original log10(pow10(...)) result bitwise.
    Clamps or a different rounding route to the ordinary reversible edit.
    A zero return leaves every byte of the parent and child untouched. */
 SS_EXPORT int br_visit_flight(BWord *v,BWord *r,BWord capacity,
-                               double t,double speed,double drive,double observed){
+                               double t,double speed,double drive,double observed,double anchor){
     if(capacity<br_visit_need(v) || v[B_REDO] || br_at(v,r)!=br_tip(v) ||
        br_at(v,r)>=BR_LIMIT || r[53]!=0 || !(t>0.) ||
        !(drive>=-9. && drive<=9.) || !(speed>=-9. && speed<=9.) ||
        !(observed>=-1. && observed<=256.))return 0;
-    BrPhase x={.d=br_read(r+50)+speed/60.},y={.d=observed};
-    if(x.w[0]!=y.w[0] || x.w[1]!=y.w[1] || x.d==br_read(r+50))return 0;
+    BrPhase x={.d=observed};
+    int law=br_zoom(v,t,br_read(r+50)+speed/60.,anchor,observed);
+    if(law<0 || observed==br_read(r+50))return 0;
     BWord off=v[B_HEAD],*e=v+off;
-    if(!off || br_tag(e)!=BR_FLIGHT || off+B_FLIGHT_SIZE!=v[B_USED] ||
+    if(!off || br_tag(e)!=BR_FLIGHT || !br_same_zoom(e,law,anchor) || off+B_FLIGHT_SIZE!=v[B_USED] ||
        br_stop(e)!=br_at(v,r) || br_stop(e)-br_first(e)>=0x7fffffff || br_read(e+B_DRIVE)!=drive ||
        br_read(e+B_T1)+1./60.!=t || br_velocity(t,br_read(e+B_V1),drive)!=speed){
         off=v[B_USED];e=v+off;
         e[B_PARENT]=v[B_HEAD];e[B_FORWARD]=0;
-        e[B_MASK]=r[B_CLOCK];e[B_MASK+2]=BR_FLIGHT;
+        e[B_MASK]=r[B_CLOCK];e[B_MASK+2]=BR_FLIGHT|law;
         for(unsigned i=0;i<3;i++)e[B_SEED+i]=r[50+i];
-        br_write(e+B_T0,t);br_write(e+B_V0,speed);br_write(e+B_DRIVE,drive);
+        br_write(e+B_T0,law?anchor:t);br_write(e+B_V0,speed);br_write(e+B_DRIVE,drive);
         v[B_USED]+=B_FLIGHT_SIZE;v[B_EDGES]++;
     }
     br_write(e+B_T1,t);br_write(e+B_V1,speed);
@@ -495,15 +517,16 @@ SS_EXPORT int br_visit_flight(BWord *v,BWord *r,BWord capacity,
    A declined sample leaves the live cursor and its records intact. */
 SS_EXPORT int br_visit_steer(BWord *v,BWord *r,BWord capacity,
         double t,double speed,double drive,double x,double y,double base,
-        double observed,double mant,int exponent){
+        double observed,double mant,int exponent,double anchor){
     if(capacity<br_visit_need(v) || v[B_REDO] || br_at(v,r)!=br_tip(v) ||
        br_at(v,r)>=BR_LIMIT || r[53]!=0 || !(t>0.) ||
        !(drive>=-9. && drive<=9.) || !(speed>=-9. && speed<=9.) ||
        !(base>=-64. && base<=32.) || !(x>=-65536. && x<=65536.) ||
        !(y>=-65536. && y<=65536.) || !(observed>=-1. && observed<=256.))return 0;
     double old=br_read(r+50);
-    BrBits z={.d=old+speed/60.},want={.d=observed};
-    if(!(old>=-1. && old<=256.) || z.u!=want.u || z.d==old)return 0;
+    BrBits z={.d=observed};
+    int law=br_zoom(v,t,old+speed/60.,anchor,observed);
+    if(!(old>=-1. && old<=256.) || law<0 || z.d==old)return 0;
     double power=base-z.d*0x1.71547652b82fep+0*0x1.26bb1bbb55516p+1;
     if(__builtin_floor(power)!=(double)exponent)return 0;
     BrBits bend={.d=br_fraction(power-exponent,0)},exact={.d=mant};
@@ -515,7 +538,7 @@ SS_EXPORT int br_visit_steer(BWord *v,BWord *r,BWord capacity,
     }
     BWord off=v[B_HEAD],*e=v+off;
     const BWord *origin=r+B_WORDS;
-    int extend=off && br_glide(e) && off+B_GLIDE_SIZE+e[B_NFIX]==v[B_USED] &&
+    int extend=off && br_glide(e) && br_same_zoom(e,law,anchor) && off+B_GLIDE_SIZE+e[B_NFIX]==v[B_USED] &&
        br_stop(e)==br_at(v,r) && br_read(e+B_DRIVE)==drive &&
        br_read(e+B_T1)+1./60.==t && br_velocity(t,br_read(e+B_V1),drive)==speed &&
        br_read(e+B_X)==x && br_read(e+B_Y)==y && br_read(e+B_BASE)==base;
@@ -533,11 +556,11 @@ SS_EXPORT int br_visit_steer(BWord *v,BWord *r,BWord capacity,
        !br_axis(next+25,origin+25,-y*mant,exponent,BR_WRITE))return 0;
     if(!extend){
         e[B_PARENT]=v[B_HEAD];e[B_FORWARD]=0;
-        e[B_MASK]=r[B_CLOCK];e[B_MASK+2]=BR_GLIDE;
+        e[B_MASK]=r[B_CLOCK];e[B_MASK+2]=BR_GLIDE|law;
         e[B_CORR]=B_GLIDE_SIZE;e[B_NFIX]=0;
         for(unsigned i=0;i<3;i++)e[B_SEED+i]=r[50+i];
         for(unsigned i=0;i<50;i++)e[B_ANCHOR+i]=origin[i];
-        br_write(e+B_T0,t);br_write(e+B_V0,speed);br_write(e+B_DRIVE,drive);
+        br_write(e+B_T0,law?anchor:t);br_write(e+B_V0,speed);br_write(e+B_DRIVE,drive);
         v[B_USED]+=B_GLIDE_SIZE;v[B_EDGES]++;
     }
     br_write(e+B_T1,t);br_write(e+B_V1,speed);

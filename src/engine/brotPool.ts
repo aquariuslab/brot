@@ -68,8 +68,8 @@ export interface BrotWasmExports extends PlateMachine {
   br_visit_init(base:number,reg:number): void;
   br_visit_need(base:number): number;
   br_visit_commit(base:number,reg:number,capacity:number): number;
-  br_visit_steer(base:number,reg:number,capacity:number,t:number,speed:number,drive:number,x:number,y:number,log2Base:number,log:number,mant:number,exp:number): number;
-  br_visit_flight(base:number,reg:number,capacity:number,t:number,speed:number,drive:number,observed:number): number;
+  br_visit_steer(base:number,reg:number,capacity:number,t:number,speed:number,drive:number,x:number,y:number,log2Base:number,log:number,mant:number,exp:number,anchor:number): number;
+  br_visit_flight(base:number,reg:number,capacity:number,t:number,speed:number,drive:number,observed:number,anchor:number): number;
   br_visit_pin(base:number,reg:number,capacity:number): number;
   br_visit_ticket(base:number,index:number): number;
   br_visit_open(base:number,reg:number,ticket:number,capacity:number): number;

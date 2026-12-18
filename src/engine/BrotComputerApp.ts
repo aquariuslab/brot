@@ -811,7 +811,7 @@ export class BrotComputerApp implements BrotComputerController {
         this.centerReQ===anchor.re && this.centerImQ===anchor.im && !this.inNegBijection &&
         !this.ringRedo && nextZoom!==this.log10Zoom) {
       const v=this.reserveVisit();
-      if (v.ex.br_visit_flight(v.base,v.reg,v.capacity,d.elapsed,d.speed,drive,nextZoom)) {
+      if (v.ex.br_visit_flight(v.base,v.reg,v.capacity,d.elapsed,d.speed,drive,nextZoom,anchor.log)) {
         this.interactionActiveUntilMs=performance.now()+120;
         this.log10Zoom=nextZoom;
         this.maxIter=this.curState[52];
@@ -834,7 +834,7 @@ export class BrotComputerApp implements BrotComputerController {
       const px=(x-.5)*this.backingW,py=(.5-y)*this.backingH;
       const base=Math.log2(2*computeBaseHalfHeight(this.family,this.cssW,this.cssH)/Math.max(1,this.backingH));
       const {mant,exp}=computePixelScaleExp(this.family,this.cssW,this.cssH,this.backingH,nextZoom);
-      if(v.ex.br_visit_steer(v.base,v.reg,v.capacity,d.elapsed,d.speed,drive,px,py,base,nextZoom,mant,exp)){
+      if(v.ex.br_visit_steer(v.base,v.reg,v.capacity,d.elapsed,d.speed,drive,px,py,base,nextZoom,mant,exp,anchor.log)){
         // Preserve the original optical coordinates for the current aperture.
         this.centerReQ=anchor.re-doubleExpToQ736(px*mant,exp);
         this.centerImQ=anchor.im-doubleExpToQ736(py*mant,exp);
