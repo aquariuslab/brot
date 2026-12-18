@@ -12,7 +12,7 @@
     "typecheck": "tsc --noEmit",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview --port 4183",
-    "verify": "node tests/entry.mjs && node tests/visit.mjs && node tests/absent.mjs && node tests/verify_brot.mjs"
+    "verify": "node tests/entry.mjs && node tests/visit.mjs && node tests/absent.mjs && node tests/intervals.mjs && node tests/verify_brot.mjs"
   },
   "devDependencies": {
     "typescript": "^5.9.3",

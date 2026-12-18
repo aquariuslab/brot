@@ -77,6 +77,7 @@ export interface BrotWasmExports extends PlateMachine {
   br_visit_walk(base:number,reg:number,direction:number,count:number): number;
   br_visit_phase(base:number,reg:number,count:number,capacity:number): number;
   br_visit_julia(base:number,reg:number,count:number,capacity:number,re:number,im:number,live:number): number;
+  br_visit_view(base:number,reg:number,dir:number,part:number):number;
   br_visit_span(base:number,reg:number,count:number): number;
   ss_v12_transition(inverse: number): number;
   ss_v12_reference(family: number, maxIter: number): number;

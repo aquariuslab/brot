@@ -333,6 +333,7 @@ export class BrotComputerApp implements BrotComputerController {
   private paused = false;
 
   // Store only actual changes. Idle ticks are implicit in the signed cursor.
+  private juliaView?: Float64Array;
   private curState: Uint32Array = new Uint32Array(68);
   private tmpState: Uint32Array = new Uint32Array(68);
   private visit: ResidentVisit | null = null;
@@ -1403,6 +1404,21 @@ export class BrotComputerApp implements BrotComputerController {
    * pixel scale, never a stretched copy of the previous image. */
   private displayInput(isInteractive: boolean, isAnimating: boolean): BrotFrameInput {
     const input=this.buildFrameInput(isInteractive,isAnimating);
+    const v=this.visit;
+    if(v && this.family==="julia" && !this.paused && !this.machineHeld && !this.pointerDown &&
+       !this.inNegBijection){
+      const remaining=Math.min(1,Math.max(0,this.computer.untilNextTick()*.06));
+      const part=Math.round((this.timeDirection<0?remaining:1-remaining)*16777216);
+      const ptr=v.ex.br_visit_view(v.base,v.reg,this.timeDirection,part);
+      if(ptr){
+        const mem=v.ex.memory.buffer;
+        if(this.juliaView?.buffer!==mem || this.juliaView.byteOffset!==ptr)
+          this.juliaView=new Float64Array(mem,ptr,3);
+        const q=this.juliaView;
+        const [juliaRe,juliaIm]=this.juliaPair(q[0],true,q[1],q[2]);
+        return {...input,juliaRe,juliaIm};
+      }
+    }
     const d=this.dive;
     if (!d || this.family!=="mandelbrot" || d.previousLog===this.log10Zoom) return input;
     const remaining=Math.min(1,Math.max(0,this.computer.untilNextTick()*.06));
@@ -1603,7 +1619,7 @@ export class BrotComputerApp implements BrotComputerController {
 
     // A timer can arrive later than its native deadline. Drain only
     // already-due work before sampling an active flight.
-    if (this.dive) this.advanceDue();
+    if (this.dive || (this.family==="julia" && !this.paused)) this.advanceDue();
     this.computer.present();
     if (nowMs - this.lastFrameMs >= 500) {
       const frames = this.pool.framesRendered;
