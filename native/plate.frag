@@ -226,6 +226,29 @@ void main(){
         j++;
       }
     }
+  }else if(u[31].z>0.){
+    // Keep the same family branches and expression order as the plain
+    // loop below. Removing the inactive branches changes rounding on
+    // some drivers. Two consecutive tests cover both cycle parities.
+    for(i=0;i<limit;i++){
+      if(dot(z,z)>4.)break;
+      if((i&6)==0){
+        vec2 e=z-u[31].xy;
+        if(dot(e,e)<u[31].z){pixel=vec4(0,0,0,1);return;}
+      }
+      if(family==3){
+        dz*=sign(z+vec2(1.e-30));
+        z=abs(z);
+      }else if(family==5){z.y=-z.y;dz.y=-dz.y;}
+      vec2 d=2.*z, f=cmul(z,z);
+      if(family==6){
+        d=3.*f;
+        f=cmul(f,z);
+        if(u[3].x>3.5){d=4.*f;f=cmul(f,z);}
+      }
+      dz=cmul(d,dz)+vec2(family==4?0.:stepPx,0);
+      z=f+c;
+    }
   }else{
     for(i=0;i<limit;i++){
       if(dot(z,z)>4.)break;

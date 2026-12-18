@@ -3022,6 +3022,42 @@ static int lens_suffix(int start){
     }
     return 0;
 }
+// Certify an absorbing disk for the shallow Julia path in the exact
+// binary32 coordinates sent to the GPU. The root is merely a guess.
+// With f(z)=z²+c, q=f(p), and z=p+d,
+// f²(z)-p = f(q)-p + 4pq d + (4p²+2q)d² + 4p d³ + d⁴.
+// Test the full residual at the stored centre, including a safe bound
+// for roundoff even if multiply-adds are fused. Strictly contain both
+// the first image below bailout and the second inside the input disk.
+static double jnorm(double x,double y){return ss_sqrt(x*x+y*y);}
+static void julia_capture(void) {
+    const double a=plate.lens[10], b=plate.lens[11];
+    if(!(jnorm(a,b)<2.))return;
+    for(int two=0;two<2;two++){
+        // p² - p + c = 0 or p² + p + 1 + c = 0.
+        const double t=(two?-.75:.25)-a, m=jnorm(t,b);
+        const double x=(float)((two?-1.:1.)*(.5-ss_sqrt(.5*(m+t))));
+        const double y=(float)((two?-1.:1.)*(b<0.?-1.:1.)*ss_sqrt(.5*(m-t)));
+        const double p=jnorm(x,y),u=x*x-y*y+a,v=2.*x*y+b,q=jnorm(u,v);
+        const double linear=4.*p*q;
+        if(!(linear<1.))continue;
+        const double quad=jnorm(4.*(x*x-y*y)+2.*u,8.*x*y+2.*v);
+        const double drift=jnorm(u*u-v*v+a-x,2.*u*v+b-y);
+        // For |z|, |c| < 2 each real operation has absolute error
+        // <= 2^-21. Allow 2^-17 per complex step, propagated by <= 4
+        // in the second step. 2^-14 also covers binary64 bounds.
+        const double guard=0x1p-14;
+        for(double r=1.;r>0x1p-10;r*=.875){
+            if(!(p+r+guard<2. && q+r*(2.*p+r)+guard<2.))continue;
+            if(drift+guard+r*(linear+r*(quad+r*(4.*p+r)))<r){
+                plate.lens[124]=(float)x;
+                plate.lens[125]=(float)y;
+                plate.lens[126]=(float)(r*r*.99999);
+                return;
+            }
+        }
+    }
+}
 static int refine_plate;
 BROT_EXPORT void ss_plate_refine(int refine){refine_plate=refine;}
 BROT_EXPORT OpticalCommand *ss_plate_prepare(void) {
@@ -3040,6 +3076,8 @@ BROT_EXPORT OpticalCommand *ss_plate_prepare(void) {
     plate.lens[89]=0;
     plate.lens[92]=0;
     plate.lens[93]=0;
+    plate.lens[124]=plate.lens[125]=plate.lens[126]=0;
+    if(family==BROT_FAM_JULIA && !u[U_USE_PERTURB])julia_capture();
     if(interior) {
         plate.lens[19]=-1;
         plate.unchanged=plate.active=0;
