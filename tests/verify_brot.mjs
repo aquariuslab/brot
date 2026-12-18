@@ -1047,7 +1047,8 @@ export async function liveChecks(ledger, url) {
         depths.some(d=>d.retainedChanges>0 && d.retainedHistoryBytes<272*d.retainedChanges) &&
         depths.every(d=>d.retainedHistoryBytes>=0 && d.retainedHistoryBytes<=272*d.retainedChanges) &&
         keys.size === 1 &&
-        depths.every((d) => sum(d.slabBreakdown) === d.workingSlabBytes) &&
+        depths.every((d) => sum(d.slabBreakdown) === d.workingSlabBytes &&
+          d.slabBreakdown.nativeOrbitAndTables >= 3*d.slabBreakdown.deepRefOrbit) &&
         deep.length >= 1 &&
         depths.some((d) => d.log10Zoom >= 30) &&
         depths.every((d) => d.workingSlabKb===Number((d.workingSlabBytes/1024).toFixed(1)) && d.readout.includes(d.zoomLabel+"×")),

@@ -200,6 +200,9 @@ typedef struct {
     int32_t ea, eb, er, pad;
 } BlaNode; /* exactly 56 bytes */
 
+/* The 60-bit addition cutoff below permits at most a few spare bits
+ * in each mantissa. A 40-bit slack on both sides can discard the larger
+ * operand when the exponents are far apart. */
 static inline CExp cexp_norm(double r, double i, int32_t e) {
     double m = ss_max(ss_fabs(r), ss_fabs(i));
     if (m == 0.0) {
@@ -207,7 +210,7 @@ static inline CExp cexp_norm(double r, double i, int32_t e) {
         return z;
     }
     int32_t de = ss_ilogb_pos(m);
-    if (de > 40 || de < -40) {
+    if (de > 2 || de < -2) {
         r = ss_ldexp(r, -de);
         i = ss_ldexp(i, -de);
         e += de;
@@ -248,7 +251,7 @@ static inline RExp rexp_norm(double m, int32_t e) {
         return z;
     }
     int32_t de = ss_ilogb_pos(m);
-    if (de > 40 || de < -40) {
+    if (de > 2 || de < -2) {
         m = ss_ldexp(m, -de);
         e += de;
     }
@@ -455,6 +458,18 @@ static double big_to_double(const BigFix *a) {
  * Static Interior Working Slabs (flat kilobytes, zero growth across zoom)
  * ========================================================================= */
 
+#ifdef __wasm__
+// Keep the residual of each component for the optical series. Reading
+// a rounded reference 1,600 times can lose the final branch at a cusp.
+static double ref_lo[2*BROT_REF_MAX_LEN];
+static double big_tail(const BigFix *a, double hi) {
+    double top=(double)a->limb[0]+(double)a->limb[1]*0x1p-32;
+    double rest=(top-ss_fabs(hi))+(double)a->limb[2]*0x1p-64;
+    rest+=(double)a->limb[3]*0x1p-96;
+    return a->sign ? -rest : rest;
+}
+#endif
+
 static double   g_uniforms[BROT_UNIFORM_SLOTS];
 static uint32_t g_center_re[BROT_BIG_WORDS];
 static uint32_t g_center_im[BROT_BIG_WORDS];
@@ -574,7 +589,11 @@ BROT_EXPORT uint32_t  ss_brot_metro_last_accepted(void) { return g_metro_last_ac
 
 BROT_EXPORT uint32_t ss_brot_working_slab_bytes(void) {
     return (uint32_t)(sizeof(g_uniforms) + sizeof(g_center_re) + sizeof(g_center_im) +
-                      sizeof(g_ref_orbit) + sizeof(g_bla_nodes));
+                      sizeof(g_ref_orbit) + sizeof(g_bla_nodes)
+#ifdef __wasm__
+                      + sizeof(ref_lo) + 4*BROT_REF_MAX_LEN*sizeof(float)
+#endif
+                      );
 }
 
 /* =========================================================================
@@ -595,7 +614,7 @@ static BlaNode bla_step1(double zr, double zi) {
         n.er = -1000000;
     } else {
         RExp aabs = cexp_abs(A);
-        RExp eps = rexp_norm(1e-12, 0);
+        RExp eps = rexp_norm(1e-17, 0);
         RExp r = rexp_mul(aabs, eps);
         /* Also cap radius so |Z + d| cannot exceed 1.99 */
         RExp cap = rexp_norm(1e-9, 0);
@@ -670,6 +689,10 @@ BROT_EXPORT uint32_t ss_brot_build_ref_bla(int32_t family, int32_t max_iter) {
         double di = big_to_double(&zi);
         g_ref_orbit[n * 2]     = dr;
         g_ref_orbit[n * 2 + 1] = di;
+#ifdef __wasm__
+        ref_lo[2*n]=big_tail(&zr,dr);
+        ref_lo[2*n+1]=big_tail(&zi,di);
+#endif
         ref_len = n + 1;
         if (dr * dr + di * di > 4.0) {
             break;
@@ -704,7 +727,7 @@ BROT_EXPORT uint32_t ss_brot_build_ref_bla(int32_t family, int32_t max_iter) {
     int32_t total_bla = 0;
     if (family == BROT_FAM_MANDELBROT && ref_len >= BROT_BLA_MIN_STEP) {
         RExp dc_bound = rexp_norm(g_uniforms[U_DC_BOUND_MANT], (int32_t)g_uniforms[U_DC_BOUND_EXP]);
-        if (dc_bound.m <= 0.0) dc_bound = rexp_norm(1e-12, 0);
+        if (dc_bound.m <= 0.0) dc_bound = rexp_norm(1e-17, 0);
         rebuild_bla_table_offsets(ref_len);
 
         /* Level 0: compose BROT_BLA_MIN_STEP = 8 consecutive single steps */
@@ -1958,6 +1981,70 @@ BROT_EXPORT uint32_t ss_brot_render_rows(int32_t y0, int32_t y1, uint32_t *rgba_
     return lit_pixels;
 }
 
+// A query very close to a boundary can exhaust even the residual
+// precision of the perturbation. Round the requested coordinate once
+// in the same units as the centre and follow its own reference orbit.
+static BigFix probe_coordinate(const uint32_t *words,double m,int exponent) {
+    BigFix c,d,out;
+    c.sign=words[0];
+    for(int j=0;j<BROT_BIG_LIMBS;j++)c.limb[j]=words[j+1];
+    if(m==0.)return c;
+    big_zero(&d);
+    d.sign=m<0.;
+    const int k=ss_ilogb_pos(ss_fabs(m));
+    uint64_t bits=(uint64_t)ss_ldexp(ss_fabs(m),52-k);
+    int shift=32*(BROT_BIG_LIMBS-1)+k+exponent-52;
+    if(shift<0){
+        if(shift < -53)return c;
+        bits=(bits+(1ULL<<(-shift-1)))>>-shift;
+        shift=0;
+    }
+    for(int i=0;i<53;i++)if((bits>>i)&1){
+        const int j=BROT_BIG_LIMBS-1-((shift+i)>>5);
+        if(j>=0)d.limb[j]|=1u<<((shift+i)&31);
+    }
+    big_add(&out,&c,&d);
+    return out;
+}
+
+static EvalResult probe_boundary(double dx,double dy,double mant,int exponent,int limit) {
+    BigFix cr=probe_coordinate(g_center_re,dx*mant,exponent);
+    BigFix ci=probe_coordinate(g_center_im,dy*mant,exponent);
+    BigFix r,i,rr,ii,ri,tmp;
+    big_zero(&r);big_zero(&i);
+    EvalResult e={limit,0,0,0,0,0,0};
+    const double scale=ss_ldexp(mant,exponent);
+    double wr=0,wi=0;
+    for(int n=0;n<limit;n++){
+        double x=big_to_double(&r),y=big_to_double(&i);
+        if(x*x+y*y>4.){
+            e.escaped=1;e.iter=n;
+            int extra=0;
+            while(extra<64 && x*x+y*y<1e12){
+                const double h=2*(x*wr-y*wi)+scale;
+                wi=2*(x*wi+y*wr);wr=h;
+                const double v=x*x-y*y+big_to_double(&cr);
+                y=2*x*y+big_to_double(&ci);x=v;extra++;
+            }
+            double len=ss_sqrt(x*x+y*y),log_r=ss_log(len);
+            double slope=ss_sqrt(wr*wr+wi*wi);
+            e.smooth=n+extra+1.-ss_log2(log_r);
+            e.d_px=slope>1.e-300 ? len*log_r/slope : 1000.;
+            if(slope>1.e-300){
+                e.nx=(x*wr+y*wi)/(len*slope);
+                e.ny=(y*wr-x*wi)/(len*slope);
+            }
+            return e;
+        }
+        const double h=2*(x*wr-y*wi)+scale;
+        wi=2*(x*wi+y*wr);wr=h;
+        big_mul(&rr,&r,&r);big_mul(&ii,&i,&i);
+        big_mul(&ri,&r,&i);big_shl1(&ri);
+        big_sub(&tmp,&rr,&ii);big_add(&r,&tmp,&cr);big_add(&i,&ri,&ci);
+    }
+    return e;
+}
+
 /* Exact per-pixel probe matching the exact renderer math for independent BigInt differential checks */
 BROT_EXPORT uint32_t ss_brot_probe_pixel(int32_t px, int32_t py) {
     int32_t W = (int32_t)g_uniforms[U_WIDTH];
@@ -2014,6 +2101,8 @@ BROT_EXPORT uint32_t ss_brot_probe_pixel(int32_t px, int32_t py) {
                           g_uniforms[U_PHASE_SHIFT], &e);
     }
 
+    if(family==BROT_FAM_MANDELBROT && use_pert && e.escaped && e.d_px<1.e-6)
+        e=probe_boundary(dx_px,dy_px,ps_mant,ps_exp,max_iter);
     g_probe_out[0] = (double)e.iter;
     g_probe_out[1] = (double)e.escaped;
     g_probe_out[2] = e.smooth;
@@ -2751,6 +2840,24 @@ int main(void) {
 
 #ifdef __wasm__
 #include "plate.h"
+// The shared jump crosses the nearly periodic part of the orbit. Carry
+// the low word of its linear term. Products begin at degree two, so
+// the first term only needs one complex multiply and a translation.
+typedef struct { double hi,lo; } Pair;
+static Pair p_add(Pair a,Pair b) {
+    double z=a.hi+b.hi,t=z-a.hi;
+    double e=((a.hi-(z-t))+(b.hi-t))+(a.lo+b.lo);
+    double h=z+e;
+    return (Pair){h,(z-h)+e};
+}
+static Pair p_mul(Pair a,Pair b) {
+    double t=a.hi*b.hi;
+    double x=134217729.0*a.hi,y=134217729.0*b.hi;
+    double u=x-(x-a.hi),v=y-(y-b.hi),r=a.hi-u,s=b.hi-v;
+    double e=(((u*v-t)+r*v)+u*s)+r*s+(a.lo*b.hi+a.hi*b.lo);
+    double h=t+e;
+    return (Pair){h,(t-h)+e};
+}
 static float optical_orbit[4*BROT_REF_MAX_LEN];
 static int refine_plate;
 BROT_EXPORT void ss_plate_refine(int refine){refine_plate=refine;}
@@ -2776,7 +2883,11 @@ BROT_EXPORT OpticalCommand *ss_plate_prepare(void) {
          * bound is small relative to its linear image. This controls
          * truncation, not roundoff in the subsequent GPU continuation. */
         enum { N=16 };
-        const double r=.5*ss_sqrt(u[U_WIDTH]*u[U_WIDTH]+u[U_HEIGHT]*u[U_HEIGHT]);
+        const int deep=u[U_LOG10_ZOOM]>=24.;
+        double r=.5*ss_sqrt(u[U_WIDTH]*u[U_WIDTH]+u[U_HEIGHT]*u[U_HEIGHT]);
+        // A binary disk makes the exact pixel offset dyadic in the shader.
+        if(deep)r=ss_ldexp(1.,ss_ilogb_pos(r)+1);
+        Pair pr={0,0},pi={0,0};
         double ar[N+1]={0},ai[N+1]={0},mag[N+1]={0},err=0,norm=0;
         double nr[N+1],ni[N+1];
         int k=0;
@@ -2802,11 +2913,18 @@ BROT_EXPORT OpticalCommand *ss_plate_prepare(void) {
                     ni[j]+=ar[t]*ai[j-t]+ai[t]*ar[j-t];
                 }
             }
-            nr[1]+=step*r;
+            Pair nextR={0,0},nextI={0,0};
+            if(deep){
+                Pair twoX={2*x,2*ref_lo[2*k]},twoY={2*y,2*ref_lo[2*k+1]};
+                nextR=p_add(p_add(p_mul(twoX,pr),p_mul(twoY,(Pair){-pi.hi,-pi.lo})),(Pair){step*r,0});
+                nextI=p_add(p_mul(twoX,pi),p_mul(twoY,pr));
+                nr[1]=nextR.hi;ni[1]=nextI.hi;
+            }else nr[1]+=step*r;
             double ne=(2*(zm+norm)+err)*err+tail;
             const double scale=ss_max(ss_fabs(nr[1]),ss_fabs(ni[1]));
             const double linear=scale>0. ? scale*ss_sqrt((nr[1]/scale)*(nr[1]/scale)+(ni[1]/scale)*(ni[1]/scale)) : 0.;
-            if(ne>((refine_plate || u[U_LOG10_ZOOM]<12.)?2e-14:2e-10)*linear || linear>8.)break;
+            if(ne>(deep?2e-18:((refine_plate || u[U_LOG10_ZOOM]<12.)?2e-14:2e-10))*linear || linear>8.)break;
+            pr=nextR;pi=nextI;
             err=ne;norm=0;
             for(int j=1;j<=N;j++) {
                 ar[j]=nr[j]; ai[j]=ni[j];

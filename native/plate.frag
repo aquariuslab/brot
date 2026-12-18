@@ -121,7 +121,26 @@ void main(){
     dz=(cmul(dz,q)+delta)*u[5].x;
     delta=cmul(delta,q);
     int j=start;
-    if(u[22].y>.5 || (u[1].z<12. && last-start>128)){
+    // A long tail or a large derivative amplifies the rounding of a
+    // moving pixel. Replay that pixel from the shared polynomial,
+    // including the low words, before its colour can be displayed.
+    bool refine=u[22].y>.5 || (u[1].z<12. && last-start>128);
+    if(!refine){
+      vec2 slope=dz;
+      z=orbit(j)+delta;
+      for(i=start;i<limit;i++){
+        if(dot(z,z)>4.)break;
+        vec2 ref=orbit(j);
+        if(dot(z,z)<dot(delta,delta)||j>=last){delta=z;j=0;ref=vec2(0);}
+        dz=2.*cmul(z,dz)+vec2(stepPx,0);
+        delta=cmul(2.*ref+delta,delta)+dc;
+        j++;
+        z=orbit(j)+delta;
+      }
+      refine=(i-start>48 || dot(dz,dz)>65536.);
+      if(refine){j=start;dz=slope;}
+    }
+    if(refine){
       vec4 pos2=vec4(pos,0,0);
       vec4 dc2=mul2(pos2,vec4(stepPx,0,u[5].w,0));
       vec4 q2=mul2(pos2,vec4(u[5].x,0,u[22].x,0));
@@ -139,17 +158,6 @@ void main(){
         dz=2.*cmul(z,dz)+vec2(stepPx,0);
         d2=add2(mul2(add2(2.*ref,d2),d2),dc2);
         j++;
-      }
-    }else{
-      z=orbit(j)+delta;
-      for(i=start;i<limit;i++){
-        if(dot(z,z)>4.)break;
-        vec2 ref=orbit(j);
-        if(dot(z,z)<dot(delta,delta)||j>=last){delta=z;j=0;ref=vec2(0);}
-        dz=2.*cmul(z,dz)+vec2(stepPx,0);
-        delta=cmul(2.*ref+delta,delta)+dc;
-        j++;
-        z=orbit(j)+delta;
       }
     }
   }else{

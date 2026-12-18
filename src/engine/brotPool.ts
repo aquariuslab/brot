@@ -340,7 +340,8 @@ export class SoftspaceBrotPool {
     }
   }
 
-  /** Honest literal byte lengths of live interior working Softspace TypedArrays (0 B growth across zoom). */
+  /** Host buffers and the separate native reference workspace. Excludes
+   * browser, display, worker and driver allocations. */
   getSlabBreakdown(): Record<string, number> {
     return {
       brotUniforms: this.uniforms.byteLength,
@@ -348,17 +349,12 @@ export class SoftspaceBrotPool {
       centerImLimbs: this.centerImWords.byteLength,
       deepRefOrbit: this.refOrbit.byteLength,
       deepBlaTable: this.blaBytes.byteLength,
+      nativeOrbitAndTables: this.mainEx?.ss_brot_working_slab_bytes() ?? 0,
     };
   }
 
   get workingSlabBytes(): number {
-    return (
-      this.uniforms.byteLength +
-      this.centerReWords.byteLength +
-      this.centerImWords.byteLength +
-      this.refOrbit.byteLength +
-      this.blaBytes.byteLength
-    );
+    return Object.values(this.getSlabBreakdown()).reduce((sum, bytes) => sum + bytes, 0);
   }
 
   get backend(): BrotBackendKind {
