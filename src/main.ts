@@ -4,7 +4,13 @@ import { mountBrotUi, type BrotUiHandle } from "./ui";
 declare global {
   // The cutaway needs a byte copy only where a compiled module cannot
   // be posted to a worker. A site member stays in its original bank.
-  type ProgramSource = Pick<ArrayBuffer, "byteLength" | "slice">;
+  interface LensLane {
+    postMessage(message:unknown):void;
+    terminate():void;
+  }
+  type ProgramSource = Pick<ArrayBuffer, "byteLength" | "slice"> & {
+    observe?:(lane:number,receive:(data:unknown)=>void)=>LensLane;
+  };
   interface Window {
     __aquariusStage?: {
       memory:WebAssembly.Memory;

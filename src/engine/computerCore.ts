@@ -24,7 +24,7 @@ export class AquariusComputerCore {
   private held = false;
   private lens: Float64Array = new Float64Array(41);
 
-  private workers: Worker[] = [];
+  private workers: LensLane[] = [];
   private workersReady = 0;
   private sharedRgba: SharedArrayBuffer | null = null;
   private sharedBytes: Uint8Array | null = null;
@@ -152,6 +152,10 @@ export class AquariusComputerCore {
     const cores = typeof navigator !== "undefined" && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 4;
     const count = Math.max(2, Math.min(4, cores >= 8 ? 3 : 2));
     for (let i = 0; i < count; i++) {
+      if(bytes.observe){
+        this.workers.push(bytes.observe(i,msg=>this.onWorkerMessage(msg)));
+        continue;
+      }
       const w = new Worker(new URL("space/softspace-vessel12-worker.js", document.baseURI));
       w.onmessage = (ev) => this.onWorkerMessage(ev.data);
       this.workers.push(w);
@@ -308,7 +312,7 @@ export class AquariusComputerCore {
     if (this.workersReady > 0 && this.workers.length > 0) {
       const lanes = this.workers.length;
       // Never post a view backed by the entire vessel to a cutaway worker.
-      const childLens=this.lens.slice();
+      const childLens=this.bytes?.observe ? this.lens : this.lens.slice();
       this.activeFrameId++;
       this.activeW = rw;
       this.activeH = rh;
