@@ -399,15 +399,9 @@ export class BrotComputerApp implements BrotComputerController {
         const [finger]=this.activePointers.values();
         if (!this.dive) {
           const x=(this.tap.x-rect.left)/rect.width, y=(this.tap.y-rect.top)/rect.height;
-          // The eye of the spiral has a finger-sized target. Elsewhere
-          // take the exact point touched. Sample the anchor only once.
-          const s7=CURATED_LANDMARKS.mandelbrot[3];
-          const eye=Math.hypot((x-.5)*rect.width,(y-.5)*rect.height)<=24 &&
-            this.centerReQ===decimalStringToQ736(s7.centerRe) &&
-            this.centerImQ===decimalStringToQ736(s7.centerIm);
-          const u=eye ? .5 : x, v=eye ? .5 : y;
-          this.dive={anchor:this.pointAt(u,v),x:u,y:v,targetX:u,
-            originPx:eye ? rect.left+rect.width/2 : this.tap.x,
+          const {anchor,u,v}=this.flightTarget(x,y,rect);
+          this.dive={anchor,x:u,y:v,targetX:u,
+            originPx:rect.left+u*rect.width,
             previousLog:this.log10Zoom,speed:0,elapsed:0};
         }
         const d=this.dive;
@@ -754,6 +748,22 @@ export class BrotComputerApp implements BrotComputerController {
     const v = doubleExpToQ736((y - 0.5) * this.backingH * mant, exp);
     if (isMetropolisFamily(this.family)) return [v, u];
     return [u, this.family === "burning_ship" ? v : -v];
+  }
+
+  // A sideways steer moves the eye away from the canvas centre. Project
+  // the exact root again after each release, pan, resize or rewind. Subtract
+  // in Q32.736 first. Only the ratios used for hit testing are floating point.
+  private flightTarget(x:number, y:number, rect:DOMRect) {
+    const s7=CURATED_LANDMARKS.mandelbrot[3];
+    const re=decimalStringToQ736(s7.centerRe), im=decimalStringToQ736(s7.centerIm);
+    const [halfW,halfH]=this.offsetAt(1,1,this.log10Zoom);
+    const u=.5+.5*Number(re-this.centerReQ)/Number(halfW);
+    const v=.5+.5*Number(im-this.centerImQ)/Number(halfH);
+    if (u>=0 && u<=1 && v>=0 && v<=1 &&
+        Math.hypot((x-u)*rect.width,(y-v)*rect.height)<=24) {
+      return {anchor:{re,im,log:this.log10Zoom},u,v};
+    }
+    return {anchor:this.pointAt(x,y),u:x,v:y};
   }
 
   private pointAt(x: number, y: number) {
