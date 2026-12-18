@@ -39,7 +39,9 @@ vec4 referenceAt(int j){j=addressOf(j);return texelFetch(plane0,ivec2(j&255,j>>8
 // so a camera move reveals the same light at a new scale.
 vec3 star(vec2 chart,vec2 span,float order,float width){
   vec2 cell=floor(chart);
-  uvec3 h=uvec3(ivec3(cell,order))^materialKey;
+  uvec3 seed=uvec3(ivec3(cell,order));
+  if(u[29].x>0.)seed.z+=uint(u[28].x)+(uint(u[28].y)<<16u);
+  uvec3 h=seed^materialKey;
   h=((h>>16u)^h)*uvec3(2246822519u,3266489917u,668265263u);
   h=(h^h.yzx^h.zxy)*uvec3(3266489917u,2246822519u,668265263u);
   h=((h>>15u)^h)*uvec3(668265263u,2246822519u,3266489917u);
@@ -66,8 +68,8 @@ vec3 lightCloud(vec2 z,float n,float lm,float d,float w,vec2 normal){
   vec2 spacing=s*vec2(.69314718,6.2831853/lm);
   vec2 c=vec2(r,a);
   float slope=dot(normal,vec2(.588,.809));
-  float shine=.5+.5*cos(1.274*(n-r)+.7*normal.y);
-  float heat=.5+.5*cos(2.511*(n-r)+.46*slope);
+  float shine=.5+.5*cos(1.274*(n-r)+.7*normal.y+(u[29].x>0.?u[28].z:0.));
+  float heat=.5+.5*cos(2.511*(n-r)+.46*slope+(u[29].x>0.?u[28].w:0.));
   float gas=1./(1.+.065*d+.0035*d*d);
   vec3 cloud=mix(vec3(.003,.015,.074),vec3(.046,.18,.67),shine);
   vec3 haze=mix(vec3(.025,.115,.55),vec3(.34,.61,1.08),heat*heat);
@@ -199,7 +201,8 @@ void main(){
     dz=vec2(0);
     int start=int(u[5].z),last=int(u[4].w)-1;
     vec2 dc=stepPx*pos;
-    vec2 q=pos*u[5].x;
+    bool nested=family==0 && u[29].x>0.;
+    vec2 q=(nested?pos+u[29].zw:pos)*u[5].x;
     vec2 delta=vec2(0.);
     for(int m=13;m>=6;--m){
       vec4 pair=u[m];
@@ -232,6 +235,7 @@ void main(){
     }
     if(refine){
       vec4 pos2=vec4(pos,0,0);
+      if(nested)pos2=add2(pos2,vec4(u[29].zw,u[27].zw));
       vec4 dc2=julia?vec4(0):mul2(pos2,vec4(stepPx,0,u[5].w,0));
       vec4 q2=mul2(pos2,vec4(u[5].x,0,u[22].x,0));
       vec4 d2=vec4(0);

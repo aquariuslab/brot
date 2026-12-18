@@ -1337,11 +1337,74 @@ static EvalResult eval_mandelbrot_double(double cr, double ci, double pixel_scal
     return res;
 }
 
+typedef struct { double hi,lo; } Pair;
+static Pair p_add(Pair a,Pair b) {
+    double z=a.hi+b.hi,t=z-a.hi;
+    double e=((a.hi-(z-t))+(b.hi-t))+(a.lo+b.lo);
+    double h=z+e;
+    return (Pair){h,(z-h)+e};
+}
+static Pair p_mul(Pair a,Pair b) {
+    double t=a.hi*b.hi;
+    double x=134217729.0*a.hi,y=134217729.0*b.hi;
+    double u=x-(x-a.hi),v=y-(y-b.hi),r=a.hi-u,s=b.hi-v;
+    double e=(((u*v-t)+r*v)+u*s)+r*s+(a.lo*b.hi+a.hi*b.lo);
+    double h=t+e;
+    return (Pair){h,(t-h)+e};
+}
+// Exact two-cycle of the selected algebraic root, addressed by parity.
+// The transported displacement and its derivative have already crossed
+// the indicated number of complete returns. Keep the local escape clock
+// separate from the absolute order to retain the whole final budget.
+static EvalResult eval_return(double a,double b,int32_t limit){
+    const double *u=g_uniforms;
+    double x=a+u[61],y=b+u[62];
+    EvalResult res={limit,0,0.,0.,0.,0.,0};
+    if(x==0. && y==0.)return res;
+    Pair wr={u[56],u[58]},wi={u[57],u[59]};
+    Pair dx=p_add(p_mul(wr,(Pair){x,0}),p_mul(wi,(Pair){-y,0}));
+    Pair dy=p_add(p_mul(wi,(Pair){x,0}),p_mul(wr,(Pair){y,0}));
+    double pr=wr.hi,pi=wi.hi;
+    for(int k=7;k<limit;k++){
+        int q=2*(7+((k-7)&1));
+        Pair a0={g_ref_orbit[q],0},b0={g_ref_orbit[q+1],0};
+#ifdef __wasm__
+        if(!lane_addr){a0.lo=ref_lo[q];b0.lo=ref_lo[q+1];}
+#endif
+        double zr=a0.hi+dx.hi,zi=b0.hi+dy.hi;
+        if(zr*zr+zi*zi>4.){
+            res.iter=k;res.escaped=1;
+            int extra=0;
+            while(extra<64 && zr*zr+zi*zi<1.e12){
+                double npr=2.*(zr*pr-zi*pi);
+                pi=2.*(zr*pi+zi*pr);pr=npr;
+                double nr=zr*zr-zi*zi+u[U_CENTER_RE];
+                zi=2.*zr*zi+u[U_CENTER_IM];zr=nr;extra++;
+            }
+            double r2=zr*zr+zi*zi,l=.5*ss_log(ss_max(r2,1.0000001));
+            res.smooth=(double)(k+extra)+1.-ss_log2(ss_max(1.e-6,l));
+            double mag=ss_sqrt(pr*pr+pi*pi);
+            res.d_px=mag>1.e-300?ss_sqrt(r2)*l/mag:1000.;
+            double nr=zr*pr+zi*pi,ni=zi*pr-zr*pi;
+            double norm=ss_sqrt(nr*nr+ni*ni);
+            if(norm>1.e-300){res.nx=nr/norm;res.ny=ni/norm;}
+            return res;
+        }
+        double npr=2.*(zr*pr-zi*pi);
+        pi=2.*(zr*pi+zi*pr);pr=npr;
+        Pair p=p_add(p_add(a0,a0),dx),q0=p_add(p_add(b0,b0),dy);
+        Pair nr=p_add(p_mul(p,dx),p_mul(q0,(Pair){-dy.hi,-dy.lo}));
+        dy=p_add(p_mul(p,dy),p_mul(q0,dx));dx=nr;
+    }
+    return res;
+}
+
 /* Deep-zoom perturbation + BLA + Zhuoran rebasing (both pure f64 up to 1e115 and CExp past 1e115) */
 static EvalResult eval_mandelbrot_perturb(
     double dx_m, double dy_m, double ps_mant, int32_t ps_exp, int32_t max_iter, int32_t use_floatexp
 ) {
     EvalResult res = {max_iter, 0, 0.0, 0.0, 0.0, 0.0, 0};
+    if(g_uniforms[63] && g_ref_len>=9)return eval_return(dx_m,dy_m,max_iter);
     int32_t ref_len = g_ref_len;
     if (ref_len <= 0) return res;
 
@@ -2463,14 +2526,15 @@ static uint32_t observe_pixel(int32_t px,int32_t py,int independent) {
                           g_uniforms[U_PHASE_SHIFT], &e);
     }
 
-    if(family==BROT_FAM_MANDELBROT && use_pert && e.escaped && e.d_px<1.e-6)
+    if(family==BROT_FAM_MANDELBROT && use_pert && !g_uniforms[63] && e.escaped && e.d_px<1.e-6)
         e=probe_boundary(dx_px,dy_px,ps_mant,ps_exp,max_iter);
-    g_probe_out[0] = (double)e.iter;
+    const double skip=independent&&g_uniforms[63]?g_uniforms[60]:0.;
+    g_probe_out[0] = (double)e.iter+skip;
     g_probe_out[1] = (double)e.escaped;
-    g_probe_out[2] = e.smooth;
+    g_probe_out[2] = e.escaped?e.smooth+skip:e.smooth;
     g_probe_out[3] = e.d_px;
     g_probe_out[4] = (double)e.rebases;
-    return (uint32_t)e.iter;
+    return g_probe_out[0]>=4294967295.?UINT32_MAX:(uint32_t)g_probe_out[0];
 }
 
 /* =========================================================================
@@ -3714,21 +3778,7 @@ int main(void) {
 // The shared jump crosses the nearly periodic part of the orbit. Carry
 // the low word of its linear term. Products begin at degree two, so
 // the first term only needs one complex multiply and a translation.
-typedef struct { double hi,lo; } Pair;
-static Pair p_add(Pair a,Pair b) {
-    double z=a.hi+b.hi,t=z-a.hi;
-    double e=((a.hi-(z-t))+(b.hi-t))+(a.lo+b.lo);
-    double h=z+e;
-    return (Pair){h,(z-h)+e};
-}
-static Pair p_mul(Pair a,Pair b) {
-    double t=a.hi*b.hi;
-    double x=134217729.0*a.hi,y=134217729.0*b.hi;
-    double u=x-(x-a.hi),v=y-(y-b.hi),r=a.hi-u,s=b.hi-v;
-    double e=(((u*v-t)+r*v)+u*s)+r*s+(a.lo*b.hi+a.hi*b.lo);
-    double h=t+e;
-    return (Pair){h,(t-h)+e};
-}
+
 // Only the suffix starting at the common jump can be read by Julia.
 // An exact optical repeat is sufficient for this transport alone.
 // The underlying Q orbit keeps its own stronger equality condition.
@@ -3796,6 +3846,7 @@ BROT_EXPORT OpticalCommand *ss_plate_prepare(void) {
     double step=ss_ldexp(u[U_PSCALE_MANT],(int)u[U_PSCALE_EXP]);
     plate.lens[18]=(float)step;
     plate.lens[19]=0;
+    plate.lens[116]=0;
     plate.lens[89]=0;
     plate.lens[92]=0;
     plate.lens[93]=plate.lens[94]=0;
@@ -3826,10 +3877,24 @@ BROT_EXPORT OpticalCommand *ss_plate_prepare(void) {
         double ar[N+1]={0},ai[N+1]={0},mag[N+1]={0},err=0,norm=0;
         // z0 = centre + r*step*q for Julia. Subsequent recurrences
         // have no translation. Mandelbrot translates at every step.
+        int nested=!julia && u[63]!=0.;
+        if(nested){
+            r=ss_ldexp(1.,ss_ilogb_pos(r+ss_fabs(u[61])+ss_fabs(u[62]))+1);
+            step=0.;
+        }
         const double translation=julia?0.:step*r;
         if(julia)pr.hi=ar[1]=mag[1]=norm=step*r;
         double nr[N+1],ni[N+1];
         int k=0;
+        if(nested){
+            k=7;
+            pr=(Pair){u[56]*r,u[58]*r};pi=(Pair){u[57]*r,u[59]*r};
+            ar[1]=pr.hi;ai[1]=pi.hi;
+            norm=mag[1]=ss_sqrt(pr.hi*pr.hi+pi.hi*pi.hi);
+            // The first omitted order at transport is quadratic.
+            // Carry a conservative relative allowance through the disk.
+            err=norm*0x1p-75;
+        }
         const int share=deep && !julia && visit_role>0 && !lane_addr && translation>0.;
         int extent=share?1:N;
         BrPrefix *p=share && DISK.length>=24?br_prefix(translation,0):0;
@@ -3852,8 +3917,9 @@ BROT_EXPORT OpticalCommand *ss_plate_prepare(void) {
                 if(b&3)extent=j;
             }
         }
-        for (;k<g_ref_len-1;k++){
-            double x=g_ref_orbit[2*k], y=g_ref_orbit[2*k+1];
+        for (;k<(nested?1024:g_ref_len-1);k++){
+            int slot=nested?7+((k-7)&1):k;
+            double x=g_ref_orbit[2*slot], y=g_ref_orbit[2*slot+1];
             double zm=ss_sqrt(x*x+y*y);
             if(zm+norm+err>=2.)break;
             // At a critical point a tiny displacement squares. Keep its
@@ -3883,7 +3949,7 @@ BROT_EXPORT OpticalCommand *ss_plate_prepare(void) {
             }
             Pair nextR={0,0},nextI={0,0};
             if(deep){
-                Pair twoX={2*x,2*ref_lo[2*k]},twoY={2*y,2*ref_lo[2*k+1]};
+                Pair twoX={2*x,2*ref_lo[2*slot]},twoY={2*y,2*ref_lo[2*slot+1]};
                 nextR=p_add(p_add(p_mul(twoX,pr),p_mul(twoY,(Pair){-pi.hi,-pi.lo})),(Pair){translation,0});
                 nextI=p_add(p_mul(twoX,pi),p_mul(twoY,pr));
                 nr[1]=nextR.hi;ni[1]=nextI.hi;
@@ -3947,6 +4013,23 @@ BROT_EXPORT OpticalCommand *ss_plate_prepare(void) {
             plate.lens[25+2*(j-1)]=(float)ai[j];
             plate.lens[56+2*(j-1)]=(float)(ar[j]-(float)ar[j]);
             plate.lens[57+2*(j-1)]=(float)(ai[j]-(float)ai[j]);
+        }
+        if(nested){
+            // Keep the absolute order exactly while the float can carry
+            // it. Larger orders carry the periodic phase and material
+            // address in separate words, with a short local clock.
+            double s=u[60]-u[55];
+            plate.lens[8]=(float)(s+u[8]);
+            plate.lens[16]=(float)(s+g_frame_nu0);
+            plate.lens[19]=plate.lens[94]=2097152.f;
+            plate.lens[22]=(float)(s+k);
+            plate.lens[89]=1;
+            for(int i=0;i<4;i++)plate.lens[112+i]=(float)u[51+i];
+            plate.lens[116]=1;
+            for(int j=0;j<2;j++){
+                float hi=(float)u[61+j];
+                plate.lens[118+j]=hi;plate.lens[110+j]=(float)(u[61+j]-hi);
+            }
         }
         if(julia && (enclosed || lens_suffix(k))){
             plate.unchanged=plate.active=0;

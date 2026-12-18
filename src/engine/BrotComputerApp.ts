@@ -1,3 +1,4 @@
+import {readCoordinate,returnEntry,atRoot,chart,coordinate,rootR,rootI,onset,rechart,shift} from "./returnMap";
 // Eight-family explorer with Q32.736 gesture anchors and 68-word XOR history.
 // The D12 reference orbit feeds the optical pass and the cutaway reads its state.
 
@@ -27,7 +28,6 @@ import {
   formatZoomLabel,
   isMetropolisFamily,
   paletteIndexOf,
-  q736ToDecimalString,
   q736ToWords,
   wordsToQ736,
   type FractalFamilyId,
@@ -234,7 +234,7 @@ function admitVisit(v:Uint32Array, r:Uint32Array):boolean {
   if(!exact(start)||!exact(tip)||!exact(at)||tip<start||at>tip||!exact(tip-start))return false;
   const view=new DataView(r.buffer,r.byteOffset,r.byteLength);
   const zoom=view.getFloat64(200,true);
-  if(!(zoom>=-1 && zoom<=256)||r[53]>=FAMILY_ORDER.length||r[54]>=PALETTE_ORDER.length||r[52]>100000)return false;
+  if(!(zoom>=-1 && zoom<2**50 && (zoom<=256 || (r[53]===0 && chart(wordsToQ736(r,0),wordsToQ736(r,BIG_WORDS),zoom))))||r[53]>=FAMILY_ORDER.length||r[54]>=PALETTE_ORDER.length||r[52]>100000)return false;
   for(const pos of [56,58,60,64])if(!Number.isFinite(view.getFloat64(4*pos,true)))return false;
   const pins=new Set<number>(),ends=new Map<number,number>(),fixes=new Map<number,number>();
   for(let i=v[7];i;i=v[i]){
@@ -526,7 +526,26 @@ export class BrotComputerApp implements BrotComputerController {
   private dive: { anchor: {re: bigint; im: bigint; log: number};
     x: number; y: number; originPx: number; targetX: number; previousLog: number;
     speed: number; elapsed: number; resident?: boolean; follow:boolean; nextFocus:number } | null = null;
-  private precisionLimit(): number {
+  private nested():boolean {
+    return this.family==="mandelbrot" && chart(this.centerReQ,this.centerImQ,this.log10Zoom);
+  }
+  private reportedBudget():number {
+    if(!this.nested())return this.maxIter;
+    const z=this.log10Zoom;
+    const {mant,exp}=computePixelScaleExp(this.family,this.cssW,this.cssH,this.backingH,z);
+    const {count}=returnEntry(mant,exp,z,this.backingW,this.backingH,this.centerReQ,this.centerImQ);
+    return Math.max(this.maxIter,2*count+2048);
+  }
+  private precisionLimit(anchor?:{re:bigint,im:bigint,log:number}): number {
+    const a=anchor?.re??this.centerReQ,b=anchor?.im??this.centerImQ;
+    if(this.family==="mandelbrot"){
+      if(atRoot(a,b))return Number.POSITIVE_INFINITY;
+      const z=anchor?.log??this.log10Zoom;
+      if(chart(a,b,onset+1)){
+        const bits=Math.log2(Math.max(Math.abs(Number(a-rootR)),Math.abs(Number(b-rootI))));
+        return Math.max(onset,z,(640+114+shift(z)-bits)/Math.LOG2E/Math.LN10);
+      }
+    }
     const p=computePixelScaleExp(this.family,this.cssW,this.cssH,this.backingH,0);
     return (Math.log2(p.mant)+p.exp+FRAC_BITS-PIXEL_GUARD_BITS)*Math.LOG10E*Math.LN2;
   }
@@ -707,10 +726,11 @@ export class BrotComputerApp implements BrotComputerController {
         const targetPx=finger.x+(d.originPx-this.tap.x);
         const x=d.targetX=Math.max(0,Math.min(1,(targetPx-rect.left)/rect.width));
         d.previousLog=this.log10Zoom;
-        const log=Math.min(this.precisionLimit(),Math.max(MIN_LOG10_ZOOM,this.log10Zoom+d.speed/60));
+        const log=Math.min(this.precisionLimit(d.anchor),Math.max(MIN_LOG10_ZOOM,this.log10Zoom+d.speed/60));
         this.interactionActiveUntilMs=performance.now()+80;
         this.timeDirection=1;
-        this.placePoint(d.anchor,x,d.y,10**(log-d.anchor.log),drive);
+        const direct=Math.abs(log-d.anchor.log)>280;
+        this.placePoint(d.anchor,x,d.y,direct?1:10**(log-d.anchor.log),drive,direct?log:undefined);
         continue;
       }
       if (this.paused) continue;
@@ -983,14 +1003,31 @@ export class BrotComputerApp implements BrotComputerController {
     exposure?: number;
   }): void {
     if (this.machineHeld || !this.computer.isCoreReady || !this.canAppend()) return;
-    if (typeof params.centerRe === "string") {
-      this.centerReQ = decimalStringToQ736(params.centerRe);
-    }
-    if (typeof params.centerIm === "string") {
-      this.centerImQ = decimalStringToQ736(params.centerIm);
-    }
-    if (typeof params.log10Zoom === "number" && Number.isFinite(params.log10Zoom)) {
-      this.log10Zoom = Math.max(MIN_LOG10_ZOOM, Math.min(this.precisionLimit(), params.log10Zoom));
+    if(params.centerRe!==undefined||params.centerIm!==undefined||Number.isFinite(params.log10Zoom)){
+      const z=Number.isFinite(params.log10Zoom)?Math.max(MIN_LOG10_ZOOM,params.log10Zoom!):this.log10Zoom;
+      const symbolic=params.centerRe?.startsWith("s7.")||params.centerIm?.startsWith("s7.");
+      if(symbolic && !(params.centerRe?.startsWith("s7.")&&params.centerIm?.startsWith("s7.")))
+        throw RangeError("an s7 address needs both axes");
+      let re=params.centerRe===undefined?this.centerReQ:readCoordinate(true,params.centerRe,z);
+      let im=params.centerIm===undefined?this.centerImQ:readCoordinate(false,params.centerIm,z);
+      const moving=this.nested() && !symbolic;
+      if(moving && (params.centerRe!==undefined)!==(params.centerIm!==undefined))
+        throw RangeError("a change of chart needs both axes");
+      const prior=moving&&params.centerRe===undefined?this.log10Zoom:0;
+      const local=this.family==="mandelbrot" && chart(re,im,onset+1);
+      if(symbolic&&!local)throw RangeError("outside the s7 chart");
+      const next=symbolic?z:Math.min(z,this.precisionLimit({re,im,log:prior}));
+      if(local&&!symbolic){
+        re=rechart(re,rootR,prior,next);
+        im=rechart(im,rootI,prior,next);
+      }
+      if(local&&next>onset){
+        const {mant,exp}=computePixelScaleExp(this.family,this.cssW,this.cssH,this.backingH,next);
+        returnEntry(mant,exp,next,this.backingW,this.backingH,re,im);
+      }
+      this.centerReQ=re;
+      this.centerImQ=im;
+      this.log10Zoom=next;
     }
     if (typeof params.maxIter === "number" && Number.isFinite(params.maxIter)) {
       this.maxIter = Math.max(32, Math.min(100_000, Math.round(params.maxIter)));
@@ -1012,10 +1049,10 @@ export class BrotComputerApp implements BrotComputerController {
   // Express both endpoints on the same Q32.736 lattice. Never subtract two
   // deep absolute coordinates as JavaScript numbers. A moving pinch midpoint
   // is a translation too, even when the distance between fingers is constant.
-  private offsetAt(x: number, y: number, log: number): [bigint, bigint] {
+  private offsetAt(x: number, y: number, log: number, nested=this.nested()): [bigint, bigint] {
     const { mant, exp } = computePixelScaleExp(this.family, this.cssW, this.cssH, this.backingH, log, this.family==="mandelbrot"?this.visit?.ex.br_visit_fraction:undefined);
-    const u = doubleExpToQ736((x - 0.5) * this.backingW * mant, exp);
-    const v = doubleExpToQ736((y - 0.5) * this.backingH * mant, exp);
+    const u = doubleExpToQ736((x - 0.5) * this.backingW * mant, exp+(nested?shift(log):0));
+    const v = doubleExpToQ736((y - 0.5) * this.backingH * mant, exp+(nested?shift(log):0));
     if (isMetropolisFamily(this.family)) return [v, u];
     return [u, this.family === "burning_ship" ? v : -v];
   }
@@ -1054,13 +1091,15 @@ export class BrotComputerApp implements BrotComputerController {
     this.placePoint(this.pointAt(cx, cy), cx, cy, factor);
   }
 
-  private placePoint(anchor: { re: bigint; im: bigint; log: number }, x: number, y: number, scale: number, drive?: number) {
+  private placePoint(anchor: { re: bigint; im: bigint; log: number }, x: number, y: number, scale: number, drive?: number, destination?:number) {
     if (this.machineHeld || !this.computer.isCoreReady || !this.canAppend()) return;
-    const nextZoom = Math.max(MIN_LOG10_ZOOM, Math.min(this.precisionLimit(), anchor.log + Math.log10(scale)));
+    const nextZoom = Math.max(MIN_LOG10_ZOOM, Math.min(this.precisionLimit(anchor), destination??(anchor.log + Math.log10(scale))));
     // An exact centered flight changes only zoom, the iteration ceiling
     // and signed time. Leave both 736-bit coordinates in the parent.
     const d=this.dive;
-    if (drive!==undefined && d && x===.5 && y===.5 && this.family==="mandelbrot" &&
+    const root=this.family==="mandelbrot"&&atRoot(anchor.re,anchor.im);
+    const relative=this.family==="mandelbrot"&&chart(anchor.re,anchor.im,onset+1);
+    if (drive!==undefined && (root||!relative||Math.max(this.log10Zoom,nextZoom)<=onset) && d && x===.5 && y===.5 && this.family==="mandelbrot" &&
         this.centerReQ===anchor.re && this.centerImQ===anchor.im && !this.inNegBijection &&
         !this.ringRedo && nextZoom!==this.log10Zoom) {
       const v=this.reserveVisit();
@@ -1075,7 +1114,7 @@ export class BrotComputerApp implements BrotComputerController {
         return;
       }
     }
-    if (drive!==undefined && d && d.anchor===anchor && (x!==.5 || y!==.5) &&
+    if (drive!==undefined && (root||Math.max(this.log10Zoom,nextZoom)<=onset) && d && d.anchor===anchor && (x!==.5 || y!==.5) &&
         this.family==="mandelbrot" && !this.inNegBijection && !this.ringRedo &&
         nextZoom!==this.log10Zoom) {
       const v=this.reserveVisit();
@@ -1087,10 +1126,10 @@ export class BrotComputerApp implements BrotComputerController {
       const px=(x-.5)*this.backingW,py=(.5-y)*this.backingH;
       const base=Math.log2(2*computeBaseHalfHeight(this.family,this.cssW,this.cssH)/Math.max(1,this.backingH));
       const {mant,exp}=computePixelScaleExp(this.family,this.cssW,this.cssH,this.backingH,nextZoom,v.ex.br_visit_fraction);
-      if(v.ex.br_visit_steer(v.base,v.reg,v.capacity,d.elapsed,d.speed,drive,px,py,base,nextZoom,mant,exp,anchor.log)){
+      if(v.ex.br_visit_steer(v.base,v.reg,v.capacity,d.elapsed,d.speed,drive,px,py,base,nextZoom,mant,exp+(root?shift(nextZoom):0),anchor.log)){
         // Preserve the original optical coordinates for the current aperture.
-        this.centerReQ=anchor.re-doubleExpToQ736(px*mant,exp);
-        this.centerImQ=anchor.im-doubleExpToQ736(py*mant,exp);
+        this.centerReQ=anchor.re-doubleExpToQ736(px*mant,exp+(root?shift(nextZoom):0));
+        this.centerImQ=anchor.im-doubleExpToQ736(py*mant,exp+(root?shift(nextZoom):0));
         this.interactionActiveUntilMs=performance.now()+120;
         this.log10Zoom=nextZoom;
         this.maxIter=this.curState[52];
@@ -1101,8 +1140,9 @@ export class BrotComputerApp implements BrotComputerController {
         return;
       }
     }
-    const [dx, dy] = this.offsetAt(x, y, nextZoom);
-    const re = anchor.re - dx, im = anchor.im - dy;
+    const [dx,dy]=this.offsetAt(x,y,nextZoom,relative);
+    const re=(relative?rechart(anchor.re,rootR,anchor.log,nextZoom):anchor.re)-dx;
+    const im=(relative?rechart(anchor.im,rootI,anchor.log,nextZoom):anchor.im)-dy;
     if (re === this.centerReQ && im === this.centerImQ && nextZoom === this.log10Zoom) return;
     this.interactionActiveUntilMs = performance.now()+120;
     this.centerReQ = re;
@@ -1123,6 +1163,7 @@ export class BrotComputerApp implements BrotComputerController {
     if (this.machineHeld || !this.computer.isCoreReady || !this.canAppend()) return;
     if (!Number.isFinite(dnx) || !Number.isFinite(dny)) return;
     const ps = computePixelScaleExp(this.family, this.cssW, this.cssH, this.backingH, this.log10Zoom);
+    if(this.nested())ps.exp+=shift(this.log10Zoom);
     if (isMetropolisFamily(this.family)) {
       this.centerReQ -= doubleExpToQ736(dny * this.backingH * ps.mant, ps.exp);
       this.centerImQ -= doubleExpToQ736(dnx * this.backingW * ps.mant, ps.exp);
@@ -1319,7 +1360,7 @@ export class BrotComputerApp implements BrotComputerController {
       family: this.family, landmarkId: lm.id, landmarkLabel: lm.label,
       palette: this.palette, log10Zoom: zoom, diving: this.dive !== null,
       get zoomLabel() { return formatZoomLabel(zoom); },
-      maxIter: this.maxIter, precisionMode: this.readPrecision(),
+      maxIter: this.reportedBudget(), precisionMode: this.readPrecision(),
       metropolisSamples: this.pool.metropolisSamples,
       simStep: this.simStep, timeDirection: this.timeDirection, paused: this.paused,
       computerVisible: this.computer.visible, plateWidth: this.pool.plateWidth,
@@ -1330,7 +1371,7 @@ export class BrotComputerApp implements BrotComputerController {
   getSnapshot(): BrotComputerSnapshot {
     // Capture the exact values for this observation. The required decimal
     // precision changes with depth even when the anchor stays fixed.
-    const {centerReQ,centerImQ,log10Zoom}=this;
+    const {centerReQ,centerImQ,log10Zoom}=this,nested=this.nested();
     const digits=Math.max(24,Math.ceil(Math.max(0,log10Zoom))+30);
     const lmList = CURATED_LANDMARKS[this.family];
     const lm = lmList[this.landmarkIndex] ?? lmList[0];
@@ -1360,12 +1401,12 @@ export class BrotComputerApp implements BrotComputerController {
       palette: this.palette,
       paletteIndex: paletteIndexOf(this.palette),
 
-      get centerRe(){return q736ToDecimalString(centerReQ,digits);},
-      get centerIm(){return q736ToDecimalString(centerImQ,digits);},
+      get centerRe(){return coordinate(true,centerReQ,log10Zoom,digits,nested);},
+      get centerIm(){return coordinate(false,centerImQ,log10Zoom,digits,nested);},
       log10Zoom: this.log10Zoom,
       diving: this.dive!==null,
       zoomLabel: formatZoomLabel(this.log10Zoom),
-      maxIter: this.maxIter,
+      maxIter: this.reportedBudget(),
       precisionMode,
       refOrbitLen: this.pool.refOrbitLen,
       blaNodes: this.pool.blaNodes,
@@ -1421,7 +1462,7 @@ export class BrotComputerApp implements BrotComputerController {
   /** Evaluate the actual complex coordinate at display time between
    * two committed machine steps. The shader receives a new orbit and
    * pixel scale, never a stretched copy of the previous image. */
-  private displayInput(isInteractive: boolean, isAnimating: boolean): BrotFrameInput {
+  private displayInput(isInteractive: boolean, isAnimating: boolean, releaseX?: number): BrotFrameInput {
     const input=this.buildFrameInput(isInteractive,isAnimating);
     const v=this.visit;
     if(v && this.family==="julia" && !this.paused && !this.machineHeld && !this.pointerDown &&
@@ -1439,11 +1480,22 @@ export class BrotComputerApp implements BrotComputerController {
       }
     }
     const d=this.dive;
-    if (!d || this.family!=="mandelbrot" || d.previousLog===this.log10Zoom) return input;
+    if (!d || this.family!=="mandelbrot") return input;
+    let target=d.targetX;
+    // A lift can arrive between two clocks. Apply its final horizontal
+    // displacement at the display time, without another simulation step.
+    if(releaseX!==undefined && this.tap){
+      const box=this.brotCanvas.getBoundingClientRect();
+      const x=releaseX+(d.originPx-this.tap.x);
+      if(box.width>0)target=Math.max(0,Math.min(1,(x-box.left)/box.width));
+    }
+    if(d.previousLog===this.log10Zoom&&target===d.targetX)return input;
     const remaining=Math.min(1,Math.max(0,this.computer.untilNextTick()*.06));
     const log=this.log10Zoom+(d.previousLog-this.log10Zoom)*remaining;
-    const [dx,dy]=this.offsetAt(d.targetX,d.y,log);
-    const re=d.anchor.re-dx, im=d.anchor.im-dy;
+    const a=d.anchor,relative=chart(a.re,a.im,onset+1);
+    const [dx,dy]=this.offsetAt(target,d.y,log,relative);
+    const re=(relative?rechart(a.re,rootR,a.log,log):a.re)-dx;
+    const im=(relative?rechart(a.im,rootI,a.log,log):a.im)-dy;
     return {...input, centerReQ:re,centerImQ:im,log10Zoom:log};
   }
 
@@ -1478,10 +1530,10 @@ export class BrotComputerApp implements BrotComputerController {
   // A dive may be partway between two ticks at the instant a finger
   // lifts or a second finger lands. Store that pose as one reversible
   // camera change. The clock and the iteration budget stay untouched.
-  private finishDive(): void {
+  private finishDive(releaseX?:number): void {
     if (!this.dive) return;
     if(!this.canAppend()){this.dive=null;return;}
-    const pose=this.displayInput(true,false);
+    const pose=this.displayInput(true,false,releaseX);
     this.dive=null;
     if (pose.log10Zoom===this.log10Zoom && pose.centerReQ===this.centerReQ &&
         pose.centerImQ===this.centerImQ) return;
@@ -1507,7 +1559,7 @@ export class BrotComputerApp implements BrotComputerController {
   private readonly onPointerDown = (e: PointerEvent): void => {
     if (e.button !== 0 || this.activePointers.size >= 2 || this.machineHeld || !this.computer.isCoreReady || !this.canAppend()) return;
     if (this.activePointers.has(e.pointerId)) return;
-    if (this.activePointers.size === 1) this.finishDive();
+    if (this.activePointers.size === 1) this.finishDive(this.activePointers.values().next().value?.x);
     this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
     this.pointerDown = true;
     this.pointerLastX = e.clientX;
@@ -1579,7 +1631,7 @@ export class BrotComputerApp implements BrotComputerController {
         this.zoomAt((e.clientX - box.left) / box.width, (e.clientY - box.top) / box.height, 4);
       }
     }
-    this.finishDive();
+    this.finishDive(e.type==="pointerup"?e.clientX:undefined);
     this.pinch = null;
     this.tap = null;
     const [remaining] = this.activePointers.values();

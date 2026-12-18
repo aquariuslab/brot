@@ -17,17 +17,18 @@ try {
  for(const [depth,remaining,lift,x,down] of [
    [35.5,.25,false,195,false],[119.5,.87,true,198,false],
    [154.5,.47,false,203,true],[191,.65,false,195,false],
-   [197,.31,true,191,true],[209,.5,false,195,false]
+   [197,.31,true,191,true],[209,.5,false,195,false],
+   [256,.5,false,198,false],[1249,.3,true,197,false]
  ]){
   await p.evaluate(([d,x,down])=>{
-   a.zoomAt(.5,.5,10**(d-a.getSnapshot().log10Zoom))
+   d>300?a.setView({log10Zoom:d,maxIter:100000}):a.zoomAt(.5,.5,10**(d-a.getSnapshot().log10Zoom))
    touch('down',1,195,422)
    window.nextMove=[x,down?686:215]
   },[depth,x,down])
   await p.waitForFunction(()=>a.dive!==null)
   await p.evaluate(()=>touch('move',1,...nextMove))
   await p.waitForFunction(([d,down])=>a.dive&&(d===209?
-    a.log10Zoom===a.precisionLimit()&&a.dive.previousLog===a.log10Zoom:
+    a.log10Zoom>d+1&&a.dive.previousLog<a.log10Zoom:
     down?a.dive.speed<-3.9:a.dive.speed>8.8),[depth,down])
   const out=await p.evaluate(([d,remaining,lift])=>{
    const [x,y]=nextMove, qx=(x+327)*.5/390,qy=(y+228)*.5/844
@@ -62,8 +63,28 @@ try {
    return {correct,anchor,stable,rawClock,undo,redo,cold,initial:first[1]===a.stateDigest(),changes}
   },[depth,remaining,lift])
   console.log(depth,lift?'lift':'pinch',JSON.stringify(out))
-  assert.equal(out.changes,depth===209?0:1)
+  assert.equal(out.changes,1)
   assert.ok(Object.values(out).slice(0,-1).every(Boolean))
+ }
+ // Move and lift in the very same event loop turn, before another tick.
+ for(const depth of [35.5,207.95,256,1249]){
+   await p.evaluate(z=>{
+     a.setLandmark('mandelbrot_deep_1e35')
+     a.setView({log10Zoom:z,maxIter:100000})
+     touch('down',1,195,422)
+   },depth)
+   await p.waitForFunction(()=>a.dive && a.dive.speed>1)
+   const out=await p.evaluate(()=>{
+     const before=a.stateDigest(),tick=a.simStep,clock=a.computer.tickCount
+     const anchor=a.dive.anchor
+     touch('move',1,198,330);touch('up',1,198,330)
+     const end=a.stateDigest(),sameClock=a.computer.tickCount===clock
+     const hit=a.pointAt(198/390,.5),delta=a.simStep-tick
+     a.stepExact(-delta);const back=a.stateDigest()
+     a.stepExact(delta)
+     return [hit.re===anchor.re&&hit.im===anchor.im,delta,sameClock,before===back,end===a.stateDigest()]
+   })
+   assert.deepEqual(out,[true,1,true,true,true],String(depth))
  }
  console.log('PASS exact catches, stationary pinch, releases and full replay')
 } finally {await b.close()}

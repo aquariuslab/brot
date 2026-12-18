@@ -105,6 +105,7 @@ static inline double br_velocity(double t,double v,double drive){
     return v+(target-v)*0.18;
 }
 static inline BWord br_budget(double z,BWord iter){
+    if(z>=1244.)return 100000;
     BWord b=(BWord)__builtin_ceil((512.+(z>0.?z:0.)*80.)/256.)*256u;
     if(b>100000)b=100000;
     return b>iter?b:iter;
@@ -273,8 +274,10 @@ static inline int br_axis(BWord *out,const BWord *a,double val,int exponent,int 
 }
 static inline int br_project(BWord *out,const BWord *a,const BWord *e,double log,int mode,int correction){
     double z=br_read(e+B_BASE)-log*0x1.71547652b82fep+0*0x1.26bb1bbb55516p+1;
-    int exp=(int)__builtin_floor(z);
-    double scale=-br_fraction(z-exp,correction);
+    double k=__builtin_floor(z);
+    double scale=-br_fraction(z-k,correction);
+    if(log>208.)k+=__builtin_floor(log*0x1.71547652b82fep+0*0x1.26bb1bbb55516p+1)-640.;
+    int exp=(int)k;
     return br_axis(out,a,br_read(e+B_X)*scale,exp,mode) &&
            br_axis(out+25,a+25,br_read(e+B_Y)*scale,exp,mode);
 }
@@ -502,7 +505,7 @@ SS_EXPORT int br_visit_commit(BWord *v,BWord *r,BWord capacity){
    Select a law only when it matches the actual observed bits. */
 static inline int br_zoom(const BWord *v,double t,double raw,double anchor,double observed){
     BrBits a={.d=raw},b={.d=observed};
-    if(t>=.75 && anchor>=-1. && anchor<=256.){
+    if(t>=.75 && anchor>=-1. && anchor<0x1p50){
         BrBits c={.d=anchor+(raw-anchor)};
         if(c.u==b.u && (a.u!=b.u || (v[B_HEAD] && (v[v[B_HEAD]+B_MASK+2]&BR_REL))))return BR_REL;
     }
@@ -520,7 +523,7 @@ SS_EXPORT int br_visit_flight(BWord *v,BWord *r,BWord capacity,
     if(capacity<br_visit_need(v) || v[B_REDO] || br_at(v,r)!=br_tip(v) ||
        br_at(v,r)>=BR_LIMIT || r[53]!=0 || !(t>0.) ||
        !(drive>=-9. && drive<=9.) || !(speed>=-9. && speed<=9.) ||
-       !(observed>=-1. && observed<=256.))return 0;
+       !(observed>=-1. && observed<0x1p50))return 0;
     BrPhase x={.d=observed};
     int law=br_zoom(v,t,br_read(r+50)+speed/60.,anchor,observed);
     if(law<0 || observed==br_read(r+50))return 0;
@@ -552,14 +555,16 @@ SS_EXPORT int br_visit_steer(BWord *v,BWord *r,BWord capacity,
        br_at(v,r)>=BR_LIMIT || r[53]!=0 || !(t>0.) ||
        !(drive>=-9. && drive<=9.) || !(speed>=-9. && speed<=9.) ||
        !(base>=-64. && base<=32.) || !(x>=-65536. && x<=65536.) ||
-       !(y>=-65536. && y<=65536.) || !(observed>=-1. && observed<=256.))return 0;
+       !(y>=-65536. && y<=65536.) || !(observed>=-1. && observed<0x1p50))return 0;
     double old=br_read(r+50);
     BrBits z={.d=observed};
     int law=br_zoom(v,t,old+speed/60.,anchor,observed);
-    if(!(old>=-1. && old<=256.) || law<0 || z.d==old)return 0;
+    if(!(old>=-1. && old<0x1p50) || law<0 || z.d==old)return 0;
     double power=base-z.d*0x1.71547652b82fep+0*0x1.26bb1bbb55516p+1;
-    if(__builtin_floor(power)!=(double)exponent)return 0;
-    BrBits bend={.d=br_fraction(power-exponent,0)},exact={.d=mant};
+    double p0=__builtin_floor(power);
+    double scale=z.d>208.?__builtin_floor(z.d*0x1.71547652b82fep+0*0x1.26bb1bbb55516p+1)-640.:0.;
+    if(p0+scale!=(double)exponent)return 0;
+    BrBits bend={.d=br_fraction(power-p0,0)},exact={.d=mant};
     int correction=0;
     if(bend.u!=exact.u){
         if(bend.u+1==exact.u)correction=1;

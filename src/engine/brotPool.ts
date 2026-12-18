@@ -1,3 +1,4 @@
+import {returnMap,coordinate,shift,rootR,rootI,chart} from "./returnMap";
 // Build the high-precision reference once per view, then submit the native optical pass.
 // SIMD workers handle CPU fallback and the two Metropolis families.
 
@@ -12,7 +13,6 @@ import {
   familyIndexOf,
   isMetropolisFamily,
   paletteIndexOf,
-  q736ToDecimalString,
   q736ToDouble,
   q736ToWords,
   type FractalFamilyId,
@@ -653,6 +653,8 @@ export class SoftspaceBrotPool {
     const usePert = this.shouldUsePerturbation(input.family, input.log10Zoom);
     const baseHalfH = computeBaseHalfHeight(input.family, input.cssWidth, input.cssHeight);
     const ps = computePixelScaleExp(input.family, input.cssWidth, input.cssHeight, rh, input.log10Zoom);
+    const nested=input.family==="mandelbrot" && chart(input.centerReQ,input.centerImQ,input.log10Zoom);
+    const re=nested?rootR:input.centerReQ, im=nested?rootI:input.centerImQ;
 
     u[U_FAMILY] = famIdx;
     u[U_PALETTE] = palIdx;
@@ -681,6 +683,7 @@ export class SoftspaceBrotPool {
     u[U_DC_BOUND_MANT] = dcMant;
     u[U_DC_BOUND_EXP] = dcExp;
 
+    if(nested)returnMap(u,input.centerReQ,input.centerImQ);
     let refChanged = false;
     if (usePert && this.mainEx) {
       // One orbit serves every pixel in a centered flight. A wider
@@ -690,27 +693,27 @@ export class SoftspaceBrotPool {
       // In the dynamical plane the pixel moves z0. The orbit depends on
       // both components of C at this exact instant, independent of scale.
       const julia=input.family==="julia";
-      const bound=julia?0:8*Math.ceil(dcLog2/8);
+      const bound=nested?-704:julia?0:8*Math.ceil(dcLog2/8);
       const jr=julia?input.juliaRe:0, ji=julia?input.juliaIm:0;
       const prior=this.refCacheKey;
-      const key=prior && prior[0]===famIdx && prior[1]===input.centerReQ &&
-        prior[2]===input.centerImQ && prior[3]===bound && prior[4]===jr && prior[5]===ji ? prior :
-        [famIdx,input.centerReQ,input.centerImQ,bound,jr,ji] as const;
-      const needed=Math.min(REF_MAX_LEN,u[U_MAX_ITER]);
+      const key=prior && prior[0]===famIdx && prior[1]===re &&
+        prior[2]===im && prior[3]===bound && prior[4]===jr && prior[5]===ji ? prior :
+        [famIdx,re,im,bound,jr,ji] as const;
+      const needed=nested?9:Math.min(REF_MAX_LEN,u[U_MAX_ITER]);
       // A rewind can restore a lower iteration limit inside the same
       // octave. A longer reference must not start that frame past its limit.
       if (key !== this.refCacheKey || needed < this.refOrbitLenVal ||
           (!this.refEscaped && needed > this.refOrbitLenVal)) {
         u[U_DC_BOUND_MANT]=1;
         u[U_DC_BOUND_EXP]=bound;
-        q736ToWords(input.centerReQ, this.centerReWords, 0);
-        q736ToWords(input.centerImQ, this.centerImWords, 0);
+        q736ToWords(re, this.centerReWords, 0);
+        q736ToWords(im, this.centerImWords, 0);
         const mem = this.mainEx.memory.buffer;
         new Float64Array(mem, this.mainEx.ss_brot_uniforms_ptr(), UNIFORM_SLOTS).set(u);
         new Uint32Array(mem, this.mainEx.ss_brot_center_re_ptr(), BIG_WORDS).set(this.centerReWords);
         new Uint32Array(mem, this.mainEx.ss_brot_center_im_ptr(), BIG_WORDS).set(this.centerImWords);
 
-        const refLimit = Math.min(REF_MAX_LEN, u[U_MAX_ITER]);
+        const refLimit=needed;
         this.refOrbitLenVal = this.mainEx.ss_v12_reference(famIdx, refLimit) >>> 0;
         const freshU = new Float64Array(this.mainEx.memory.buffer, this.mainEx.ss_brot_uniforms_ptr(), UNIFORM_SLOTS);
         this.blaNodesVal = Math.round(freshU[U_BLA_NODES]);
@@ -756,13 +759,15 @@ export class SoftspaceBrotPool {
     const dxPx = px + 0.5 - 0.5 * W;
     const dyPx = input.family === "burning_ship" ? py + 0.5 - 0.5 * H : 0.5 * H - (py + 0.5);
 
-    const dcReQ = doubleExpToQ736(dxPx * ps.mant, ps.exp);
-    const dcImQ = doubleExpToQ736(dyPx * ps.mant, ps.exp);
+    const nested=input.family==="mandelbrot" && chart(input.centerReQ,input.centerImQ,input.log10Zoom);
+    const exp=ps.exp+(nested?shift(input.log10Zoom):0);
+    const dcReQ=doubleExpToQ736(dxPx*ps.mant,exp);
+    const dcImQ=doubleExpToQ736(dyPx*ps.mant,exp);
     const cReQ = input.centerReQ + dcReQ;
     const cImQ = input.centerImQ + dcImQ;
     const fracDigits = Math.max(45, Math.ceil(Math.max(0, input.log10Zoom)) + 28);
-    const re = q736ToDecimalString(cReQ, fracDigits);
-    const im = q736ToDecimalString(cImQ, fracDigits);
+    const re = coordinate(true,cReQ,input.log10Zoom,fracDigits,nested);
+    const im = coordinate(false,cImQ,input.log10Zoom,fracDigits,nested);
 
     if (!this.mainEx) {
       return { re, im, iter: 0, escaped: false, smooth: 0 };
