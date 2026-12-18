@@ -117,12 +117,13 @@ export function computePixelScaleExp(
   cssH: number,
   backingH: number,
   log10Zoom: number,
+  fraction?: (f:number)=>number,
 ): { mant: number; exp: number } {
   const baseHalfH = computeBaseHalfHeight(family, cssW, cssH);
   const basePx = (2.0 * baseHalfH) / Math.max(1, backingH);
   const log2Val = Math.log2(basePx) - log10Zoom * Math.LOG2E * Math.LN10;
   const exp = Math.floor(log2Val);
-  const mant = Math.pow(2, log2Val - exp);
+  const mant = fraction ? fraction(log2Val-exp) : Math.pow(2, log2Val - exp);
   return { mant, exp };
 }
 

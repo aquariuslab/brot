@@ -71,6 +71,7 @@ export interface BrotWasmExports extends PlateMachine {
   br_visit_init(base:number,reg:number): void;
   br_visit_need(base:number): number;
   br_visit_commit(base:number,reg:number,capacity:number): number;
+  br_visit_fraction(f:number):number;
   br_visit_steer(base:number,reg:number,capacity:number,t:number,speed:number,drive:number,x:number,y:number,log2Base:number,log:number,mant:number,exp:number,anchor:number): number;
   br_visit_flight(base:number,reg:number,capacity:number,t:number,speed:number,drive:number,observed:number,anchor:number): number;
   br_visit_pin(base:number,reg:number,capacity:number): number;
@@ -87,6 +88,7 @@ export interface BrotWasmExports extends PlateMachine {
   ss_brot_prepare_scene(): void;
   ss_brot_render_rows(y0: number, y1: number, rgbaPtr: number): number;
   ss_brot_last_glitch_rebases(): number;
+  br_aim(x:number,y:number): number;
   ss_brot_probe_pixel(px: number, py: number): number;
 }
 
@@ -571,7 +573,7 @@ export class SoftspaceBrotPool {
         this.transferRing.ensureLanes(numWorkers);
 
         for (let i = 0; i < numWorkers; i++) {
-          const w = new Worker(workerUrl);
+          const w = new Worker(window.__aquariusStage?.worker?.(workerUrl)??workerUrl);
           w.onmessage = (ev) => {
             if(ev.data.type!=="folded")this.handleWorkerMessage(ev.data as WorkerMessage);
           };
@@ -732,6 +734,17 @@ export class SoftspaceBrotPool {
   }
 
   /** Exact synchronous per-pixel probe matching WASM perturbation+BLA+rebasing math to the exact device pixel. */
+  aim(nx:number,ny:number,input:BrotFrameInput) {
+    const ex=this.mainEx;
+    if(!ex || input.family!=="mandelbrot")return null;
+    const {nativeW:w,nativeH:h}=this.computeTargetDims(input.cssWidth,input.cssHeight,input.dpr,2);
+    this.packUniformsAndRef(w,h,input);
+    new Float64Array(ex.memory.buffer,ex.ss_brot_uniforms_ptr(),UNIFORM_SLOTS).set(this.uniforms);
+    if(!ex.br_aim((nx-.5)*w,(.5-ny)*h))return null;
+    const q=new Float64Array(ex.memory.buffer,ex.ss_brot_probe_out_ptr(),8);
+    return {u:.5+q[5]/w,v:.5-q[6]/h,distance:q[7]};
+  }
+
   probePixel(nx: number, ny: number, input: BrotFrameInput): PixelProbeResult {
     const { nativeW: W, nativeH: H } = this.computeTargetDims(input.cssWidth, input.cssHeight, input.dpr, 2);
     const cx = Math.max(0, Math.min(1, Number.isFinite(nx) ? nx : 0.5));

@@ -205,6 +205,10 @@ static inline double br_fraction(double f,int correction){
     BrBits result={.d=h};result.u+=(uint64_t)(int64_t)correction;
     return result.d;
 }
+// Use the identical mantissa for steering and for the inverse. Browser
+// pow implementations may round the last bit differently. Historical
+// glides retain their original corrections across reloads.
+SS_EXPORT double br_visit_fraction(double f){return br_fraction(f,0);}
 /* Only a nonzero, observed one-ulp residual occupies an extra word.
    Record its signed direction at this ordinal, in increasing order.
    Prefix tickets share the sealed tail by relative word displacement. */

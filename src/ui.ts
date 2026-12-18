@@ -110,19 +110,20 @@ export function mountBrotUi(controller: BrotComputerController, mount: BrotUiMou
     for(const e of ["pointerdown","wheel","keydown"]) window.removeEventListener(e,dismissEye,e!=="pointerdown");
   };
   for(const e of ["pointerdown","wheel","keydown"]) window.addEventListener(e,dismissEye,e!=="pointerdown");
+  let firstPlate=0;
   let lastRead=-Infinity,details=false;
   function render(s: BrotDockSnapshot): void {
     if(eye.isConnected && (s.computerVisible || s.landmarkId!=="mandelbrot_deep_1e35" ||
       s.log10Zoom!==35.5 || s.timeDirection<0)) dismissEye();
     const now=performance.now();
-    if(s.paused||now-lastRead>180||details!==s.computerVisible){
-      lastRead=now;details=s.computerVisible;
+    if(s.paused||firstPlate!==s.plateWidth||now-lastRead>180||details!==s.computerVisible){
+      firstPlate=s.plateWidth;lastRead=now;details=s.computerVisible;
       const line=s.metropolisSamples && s.precisionMode==="metropolis" ? `${s.metropolisSamples.toLocaleString("en-US")} samples` : `${s.zoomLabel}×   ·   ${s.maxIter.toLocaleString("en-US")} iter max`;
       const t=s.simStep;
       const clock=(t<0?"−":"")+Math.abs(t).toLocaleString("en-US")+" steps";
       const raster=s.plateWidth&&s.plateHeight?s.plateWidth+" × "+s.plateHeight:"";
       const cadence=s.fps>0 && !s.paused ? "   ·   "+Math.round(s.fps)+" fps":"";
-      const text=line+(s.diving ? "\n↑ faster   ↓ return" : "")+(details?"\n"+raster+cadence:"")+(s.timeDirection<0||t<0?"\n"+clock:"");
+      const text=line+(s.diving ? "\n↑ faster   ↓ return" : "")+(raster?"\n"+raster+cadence:"")+(s.timeDirection<0||t<0?"\n"+clock:"");
       if(reading.textContent!==text)reading.textContent=text;
     }
     setAttr("computer", "aria-pressed", String(s.computerVisible));

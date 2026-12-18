@@ -2,6 +2,7 @@
 precision highp float;
 precision highp int;
 uniform vec4 u[32];
+uniform highp uvec3 materialKey;
 uniform highp sampler2D plane0;
 out vec4 pixel;
 vec2 cmul(vec2 a,vec2 b){return vec2(a.x*b.x-a.y*b.y,a.x*b.y+a.y*b.x);}
@@ -33,6 +34,61 @@ vec4 mul2(vec4 x,vec4 y){
   return add2(vec4(p.xz,e.xz),vec4(p.yw,e.yw));
 }
 vec4 referenceAt(int j){j=addressOf(j);return texelFetch(plane0,ivec2(j&255,j>>8),0);}
+// Address the inverse images of points in the log-potential plane. A cell
+// has one persistent, stratified sample. The sample lives in orbit space,
+// so a camera move reveals the same light at a new scale.
+vec3 star(vec2 chart,vec2 span,float order,float width){
+  vec2 cell=floor(chart);
+  uvec3 h=uvec3(ivec3(cell,order))^materialKey;
+  h=((h>>16u)^h)*uvec3(2246822519u,3266489917u,668265263u);
+  h=(h^h.yzx^h.zxy)*uvec3(3266489917u,2246822519u,668265263u);
+  h=((h>>15u)^h)*uvec3(668265263u,2246822519u,3266489917u);
+  vec3 samplePoint=vec3(h>>8u)*(1./16777216.);
+  float power=samplePoint.z*samplePoint.z;
+  power*=power;power*=power;
+  // Project a finite stellar footprint. The old 1-cell evaluator cut
+  // through the centre of a glow at the edge of the chart. Leave a
+  // complete kernel around each source and taper light outside its halo.
+  vec2 pos=fract(chart);
+  vec2 inset=clamp(.88*width/span,vec2(.055),vec2(.29));
+  vec2 delta=(pos-mix(inset,1.-inset,samplePoint.xy))*span;
+  float d2=dot(delta,delta)/(width*width*(.35+1.3*power));
+  vec2 edge=min(pos,1.-pos)*span;
+  float coverage=smoothstep(0.,.84*width,min(edge.x,edge.y));
+  float glow=(exp2(-1.60*d2)+.045*exp2(-.16*d2))*coverage;
+  float value=(.08+1.7*power)*glow;
+  return mix(vec3(.075,.28,1.04),mix(vec3(.36,.66,1.),vec3(1.35,.89,.56),samplePoint.x),power)*value;
+}
+vec3 lightCloud(vec2 z,float n,float lm,float d,float w,vec2 normal){
+  float a=atan(z.y,z.x)/6.28318530718+.5;
+  float r=log2(lm);
+  float s=max(.01,d/.94);
+  vec2 spacing=s*vec2(.69314718,6.2831853/lm);
+  vec2 c=vec2(r,a);
+  float slope=dot(normal,vec2(.588,.809));
+  float shine=.5+.5*cos(1.274*(n-r)+.7*normal.y);
+  float heat=.5+.5*cos(2.511*(n-r)+.46*slope);
+  float gas=1./(1.+.065*d+.0035*d*d);
+  vec3 cloud=mix(vec3(.003,.015,.074),vec3(.046,.18,.67),shine);
+  vec3 haze=mix(vec3(.025,.115,.55),vec3(.34,.61,1.08),heat*heat);
+  vec3 core=mix(vec3(.36,.68,1.36),vec3(1.68,1.24,1.02),shine*shine);
+  vec3 light=cloud*gas*(.36+.27*slope+.16*heat);
+  light+=haze*(.52+.39*slope)/(1.+.087*d*d);
+  light+=core*(.45+.33*w)/(1.+4.*d*d);
+  // Orbit order advances when |z| reaches 1e6. The same quadratic
+  // potential continues across this seam. Fade only the finite sources
+  // on its two sides. Keep the analytic surface continuous.
+  float ring=fract(log2(lm/13.81551056));
+  float seam=smoothstep(0.,.067,min(ring,1.-ring));
+  vec2 chart=vec2(c.x,c.y+.138*r+.097*sin(6.2831853*c.y));
+  float k=smoothstep(7.,28.,d);
+  if(k>0.)light+=star(chart*vec2(4.,3.),spacing/vec2(4.,3.),n,1.26)*k*.95*seam;
+  float f=smoothstep(20.,85.,d);
+  if(f>0.)light+=star(vec2(c.x,c.y-.09*r)*vec2(13.,11.),spacing/vec2(13.,11.),n+241.,.90)*f*.48*seam;
+  float l=smoothstep(3.,14.,d)*(1.-smoothstep(55.,215.,d));
+  if(l>0.)light+=star(c*vec2(2.,1.),spacing/vec2(2.,1.),n+113.,1.04)*l*seam;
+  return light;
+}
 vec3 silver(vec2 z,vec2 deriv,float n,float gain){
   float lm=log(max(1.00001,length(z)));
   float d=.94*lm*length(z)/max(1.e-32,length(deriv)*gain);
@@ -102,6 +158,20 @@ vec3 silver(vec2 z,vec2 deriv,float n,float gain){
     field+=steel*cut*(.018+.14*spec)*(.32+.68*shear);
     field+=metal*(.045+.055*side)*rim*rim*shallow;
     rgb=field+core;
+    if(u[0].x==0. && u[0].y==1.){
+      // The same orbit gives both the resolved particle population and
+      // the continuous highlight. Express its width in physical pixels.
+      float nearField=1./(1.+.00093*d*d);
+      float roll=.33+.67*nearField;
+      vec3 starlight=lightCloud(z,n,lm,d,w,normal);
+      vec3 crystal=field*vec3(.64,.80,1.12)*roll;
+      vec3 lamp=mix(vec3(.20,.53,1.24),vec3(1.26,.66,.24),
+                     smoothstep(.21,.97,light)*(.43+.57*fringe));
+      float thread=1./(1.+3.24*d*d);
+      crystal+=lamp*(.54*glow+.56*wire)*hot+vec3(1.19,1.21,1.32)*thread;
+      crystal+=lamp*shallow*shallow*(.03+.48*spec)*hot;
+      rgb=crystal+starlight*vec3(1.03,.92,.76);
+    }
   }else rgb*=.63+.84*light2+.25*pow(max(0.,1.-abs(facing-.61)*1.35),6.);
   vec3 radiance=max(vec3(0.),rgb)*energy*1.64;
   vec3 c=radiance*(1.+.55*radiance)/(1.+radiance*(1.+.55*radiance));

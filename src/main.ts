@@ -14,6 +14,11 @@ declare global {
   };
   interface Window {
     __aquariusStage?: {
+      material?:Uint32Array;
+      worker?:(uri:string)=>string;
+      machine?:(root:HTMLElement,shrink:()=>void)=>Promise<{
+        open:boolean;show(on:boolean):void;read(lens:Float64Array):void;close():void;
+      }>;
       memory:WebAssembly.Memory;
       acquire():Promise<{mod:WebAssembly.Module,bytes:ProgramSource,instance:WebAssembly.Instance}>;
       register(name:string, boot:()=>MountedStage):void;

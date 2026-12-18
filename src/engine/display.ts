@@ -12,4 +12,14 @@ export function sizePage(canvas: HTMLCanvasElement): void {
   const height = panel ? h + "px" : "";
   if (stage.style.getPropertyValue("--screen-height") !== height)
     stage.style.setProperty("--screen-height", height);
+  // Safari places document y=0 below its status bar. Lay the entire native
+  // plane behind it. Standalone, split and desktop views have no such offset.
+  if (!stage.isConnected) return;
+  let top=0;
+  if(panel && h>width && h>innerHeight && CSS.supports("-webkit-touch-callout","none") &&
+     !matchMedia("(display-mode: standalone)").matches){
+    const large=Number.parseFloat(getComputedStyle(stage).minHeight);
+    if(large>0)top=Math.max(0,Math.min(64,h-large-58));
+  }
+  if(Math.abs(scrollY-top)>.5)window.scrollTo(0,top);
 }

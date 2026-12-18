@@ -289,6 +289,12 @@ export class AquariusComputerCore {
   }
 
   private dispatchFrame(): void {
+    if(this.whole && this.coreEx && this.visibleVal){
+      const ptr=this.coreEx.ss_v12_read();
+      const q=new Float64Array(this.coreEx.memory.buffer,ptr,41);
+      this.room!.read(q);
+      return;
+    }
     if (this.frameInFlight || !this.coreEx || !this.visibleVal ||
         !this.workers.length || this.workersReady !== this.workers.length) return;
     const rect = this.canvas.getBoundingClientRect();
@@ -344,10 +350,31 @@ export class AquariusComputerCore {
 
   noteInput(): void { this.mutationSeq++; }
 
+  private room?: { open:boolean; show(on:boolean):void; read(lens:Float64Array):void; close():void };
+  private expanded=false;
+  get whole():boolean { return !!this.room?.open; }
+
+  async expand():Promise<void> {
+    const parent=window.__aquariusStage;
+    if(!parent?.machine || this.disposed)return;
+    if(!this.room){
+      this.room=await parent.machine(this.canvas.parentElement!,()=>{
+        this.expanded=false;
+        this.room?.show(false);
+        void this.setVisible(true);
+      });
+      if(this.disposed){this.room.close();return;}
+    }
+    this.expanded=true;
+  }
+
   async setVisible(visible: boolean): Promise<void> {
     if (this.disposed) return;
     this.visibleVal = visible;
-    this.canvas.hidden = !visible;
+    if(!visible)this.expanded=false;
+    this.room?.show(visible && this.expanded);
+    this.canvas.hidden = !visible || this.whole;
+    if(this.whole){this.dispatchFrame();return;}
     if (!visible) delete this.canvas.dataset.ready;
     if (!visible) return;
     void this.canvas.getBoundingClientRect();
@@ -392,6 +419,7 @@ export class AquariusComputerCore {
   }
 
   dispose(): void {
+    this.room?.close();
     this.disposed = true;
     for (const w of this.workers) {
       try { w.terminate(); } catch {}

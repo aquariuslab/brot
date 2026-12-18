@@ -112,6 +112,9 @@ export class NativePlate {
       throw Error(error || "optical program link failed");
     }
     gl.useProgram(program);
+    // Only the position within an orbit cell is material-dependent.
+    const material=globalThis.window?.__aquariusStage?.material;
+    if(material)gl.uniform3ui(gl.getUniformLocation(program,"materialKey"),material[4096],material[4097],material[4098]);
     this.program = program;
     this.params = gl.getUniformLocation(program,"u[0]");
     gl.disable(gl.DITHER);

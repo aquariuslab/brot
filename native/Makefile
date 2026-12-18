@@ -16,7 +16,7 @@ all: wasm selftest
 
 wasm: $(WASM_OUT)
 
-$(OBJ): softspace_brot.c softspace_brot.h plate.h plate.frag
+$(OBJ): softspace_brot.c softspace_brot.h plate.h plate.frag aim.h
 	$(CLANG) $(WASM_CFLAGS) -c softspace_brot.c -o $(OBJ)
 
 vessel.o: softspace_vessel12_wasm.c machine.h brot_visit.h

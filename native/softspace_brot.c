@@ -2399,6 +2399,8 @@ static EvalResult probe_boundary(double dx,double dy,double mant,int exponent,in
 }
 
 /* Exact per-pixel probe matching the exact renderer math for independent BigInt differential checks */
+#include "aim.h"
+
 BROT_EXPORT uint32_t ss_brot_probe_pixel(int32_t px, int32_t py) {
     return observe_pixel(px,py,1);
 }

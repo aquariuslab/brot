@@ -40,6 +40,7 @@ html { background: #060b16; }
 #stage {
   position: relative;
   height: 100vh;
+  min-height: 100lvh;
   height: max(100lvh, var(--screen-height, 0px));
 }
 #brot-viewport, #computer-viewport {
@@ -55,6 +56,7 @@ canvas:active { cursor: grabbing; }
 /* The live D12 lens never resizes the world or changes the point under
    a finger. A slow or failed optical worker cannot open an empty panel. */
 #computer-viewport {
+  position: fixed;
   --diameter: min(46vmin, 440px);
   z-index: 2;
   width: var(--diameter);
@@ -289,4 +291,18 @@ canvas:active { cursor: grabbing; }
 @media (prefers-reduced-motion: no-preference) {
   #spiral-eye { animation: find-eye 1.2s ease-out both; }
   @keyframes find-eye { 0%, 38% { opacity: 0; } 100% { opacity: 1; } }
+}
+
+#stage:has(#machine-viewport:not([hidden])) #reading {color: #dde9f5;text-shadow: 0 1px 4px #000;}
+#stage:has(#machine-viewport:not([hidden])) #spiral-eye {display:none}
+
+/* Keep the instrument inside the visible window, independent of the
+   full panel and of the current address-bar position. */
+#reading, #shore-gesture, #water-gesture, #fluid-gesture {
+  inset-inline-start: max(16px, calc(env(safe-area-inset-left) + 10px));
+  max-width: calc(100vw - max(32px, env(safe-area-inset-left) + env(safe-area-inset-right) + 20px));
+}
+#reading {overflow-wrap:anywhere}
+#stage:has(#computer-viewport[data-ready="true"]:not([hidden])) #reading {
+  max-width: calc(100vw - min(46vmin, max(111px, 100vw - 226px), 440px) - 36px);
 }

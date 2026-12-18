@@ -525,7 +525,7 @@ export class BrotComputerApp implements BrotComputerController {
   private tap: { x: number; y: number; t: number; hint: boolean } | null = null;
   private dive: { anchor: {re: bigint; im: bigint; log: number};
     x: number; y: number; originPx: number; targetX: number; previousLog: number;
-    speed: number; elapsed: number; resident?: boolean } | null = null;
+    speed: number; elapsed: number; resident?: boolean; follow:boolean; nextFocus:number } | null = null;
   private precisionLimit(): number {
     const p=computePixelScaleExp(this.family,this.cssW,this.cssH,this.backingH,0);
     return (Math.log2(p.mant)+p.exp+FRAC_BITS-PIXEL_GUARD_BITS)*Math.LOG10E*Math.LN2;
@@ -537,6 +537,7 @@ export class BrotComputerApp implements BrotComputerController {
   private disposed = false;
   private lastFrameMs = 0;
   private lastRendered = 0;
+  private samplingMotion = false;
   private machineHeld = false;
   private apertureHeld = false;
   private droppedTicksVal = 0;
@@ -677,12 +678,22 @@ export class BrotComputerApp implements BrotComputerController {
         const [finger]=this.activePointers.values();
         if (!this.dive) {
           const x=(this.tap.x-rect.left)/rect.width, y=(this.tap.y-rect.top)/rect.height;
-          const {anchor,u,v}=this.flightTarget(x,y,rect,this.tap.hint);
-          this.dive={anchor,x:u,y:v,targetX:u,
+          const {anchor,u,v,follow}=this.flightTarget(x,y,rect,this.tap.hint);
+          this.dive={anchor,x:u,y:v,targetX:u,follow,nextFocus:this.log10Zoom+1.25,
             originPx:rect.left+u*rect.width,
             previousLog:this.log10Zoom,speed:0,elapsed:0};
         }
         const d=this.dive;
+        if(d.follow && this.log10Zoom>=d.nextFocus && d.speed>0){
+          // After magnification resolve the next subpixel branch on the
+          // same local ray. Translate by the measured correction only.
+          const a=this.pool.aim(d.targetX,d.y,this.buildFrameInput(true));
+          if(a){
+            const pt=this.pointAt(a.u,a.v);
+            d.anchor=pt;d.resident=false;
+          }
+          d.nextFocus=this.log10Zoom+(a?1.25:.25);
+        }
         d.elapsed+=1/60;
         const downRoom=Math.min(rect.bottom,window.visualViewport?.height ?? innerHeight)-this.tap.y;
         const travel=Math.max(90,rect.height*.22);
@@ -876,6 +887,7 @@ export class BrotComputerApp implements BrotComputerController {
 
   async toggleComputerVisible(): Promise<boolean> {
     const next = !this.computer.visible;
+    if(next)await this.computer.expand();
     await this.setComputerVisible(next);
     return next;
   }
@@ -1002,7 +1014,7 @@ export class BrotComputerApp implements BrotComputerController {
   // deep absolute coordinates as JavaScript numbers. A moving pinch midpoint
   // is a translation too, even when the distance between fingers is constant.
   private offsetAt(x: number, y: number, log: number): [bigint, bigint] {
-    const { mant, exp } = computePixelScaleExp(this.family, this.cssW, this.cssH, this.backingH, log);
+    const { mant, exp } = computePixelScaleExp(this.family, this.cssW, this.cssH, this.backingH, log, this.family==="mandelbrot"?this.visit?.ex.br_visit_fraction:undefined);
     const u = doubleExpToQ736((x - 0.5) * this.backingW * mant, exp);
     const v = doubleExpToQ736((y - 0.5) * this.backingH * mant, exp);
     if (isMetropolisFamily(this.family)) return [v, u];
@@ -1013,16 +1025,22 @@ export class BrotComputerApp implements BrotComputerController {
   // the exact root again after each release, pan, resize or rewind. Subtract
   // in Q32.736 first. Only the ratios used for hit testing are floating point.
   private flightTarget(x:number, y:number, rect:DOMRect, hint=false) {
-    const s7=CURATED_LANDMARKS.mandelbrot[3];
-    const re=decimalStringToQ736(s7.centerRe), im=decimalStringToQ736(s7.centerIm);
     const [halfW,halfH]=this.offsetAt(1,1,this.log10Zoom);
-    const u=.5+.5*Number(re-this.centerReQ)/Number(halfW);
-    const v=.5+.5*Number(im-this.centerImQ)/Number(halfH);
-    if (u>=0 && u<=1 && v>=0 && v<=1 &&
-        (hint || Math.hypot((x-u)*rect.width,(y-v)*rect.height)<=24)) {
-      return {anchor:{re,im,log:this.log10Zoom},u,v};
+    // A named spiral is exact only on its own small eye or label. Every
+    // other touch searches the local orbit under that fingertip.
+    for(const index of [3,2,4]){
+      const spec=CURATED_LANDMARKS.mandelbrot[index];
+      const re=decimalStringToQ736(spec.centerRe), im=decimalStringToQ736(spec.centerIm);
+      const u=.5+.5*Number(re-this.centerReQ)/Number(halfW);
+      const v=.5+.5*Number(im-this.centerImQ)/Number(halfH);
+      if(u>=0&&u<=1&&v>=0&&v<=1&&((hint&&index===3)||
+          Math.hypot((x-u)*rect.width,(y-v)*rect.height)<=9)){
+        return {anchor:{re,im,log:this.log10Zoom},u,v,follow:false};
+      }
     }
-    return {anchor:this.pointAt(x,y),u:x,v:y};
+    const a=this.pool.aim(x,y,this.buildFrameInput(true));
+    const u=a?.u??x,v=a?.v??y;
+    return {anchor:this.pointAt(u,v),u,v,follow:true};
   }
 
   private pointAt(x: number, y: number) {
@@ -1069,7 +1087,7 @@ export class BrotComputerApp implements BrotComputerController {
       }
       const px=(x-.5)*this.backingW,py=(.5-y)*this.backingH;
       const base=Math.log2(2*computeBaseHalfHeight(this.family,this.cssW,this.cssH)/Math.max(1,this.backingH));
-      const {mant,exp}=computePixelScaleExp(this.family,this.cssW,this.cssH,this.backingH,nextZoom);
+      const {mant,exp}=computePixelScaleExp(this.family,this.cssW,this.cssH,this.backingH,nextZoom,v.ex.br_visit_fraction);
       if(v.ex.br_visit_steer(v.base,v.reg,v.capacity,d.elapsed,d.speed,drive,px,py,base,nextZoom,mant,exp,anchor.log)){
         // Preserve the original optical coordinates for the current aperture.
         this.centerReQ=anchor.re-doubleExpToQ736(px*mant,exp);
@@ -1623,13 +1641,22 @@ export class BrotComputerApp implements BrotComputerController {
     // already-due work before sampling an active flight.
     if (this.dive || (this.family==="julia" && !this.paused)) this.advanceDue();
     this.computer.present();
-    if (nowMs - this.lastFrameMs >= 500) {
+    // A parked reference can live on screen for hours. Start the
+    // measurement clock on motion and count fresh submissions only.
+    const moving=!!this.dive || this.pointerDown || (!this.paused &&
+      (this.family==="julia" || (this.timeDirection<0 && this.ringLen>0)));
+    if (!moving || !this.samplingMotion) {
+      this.samplingMotion=moving;
+      this.lastFrameMs=nowMs;
+      this.lastRendered=this.pool.framesRendered;
+      this.measuredFps=0;
+    } else if (nowMs - this.lastFrameMs >= 500) {
       const frames = this.pool.framesRendered;
       this.measuredFps = 1000 * (frames - this.lastRendered) / (nowMs - this.lastFrameMs);
       this.lastFrameMs = nowMs;
       this.lastRendered = frames;
     }
-    if (this.apertureHeld) return;
+    if (this.apertureHeld || this.computer.whole) return;
 
     // Keep fractal worker pool live simultaneously beside the 12-vessel WebGPU computer
     {
