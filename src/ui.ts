@@ -1,6 +1,6 @@
 import type {
   BrotComputerController,
-  BrotComputerSnapshot,
+  BrotDockSnapshot,
   FractalFamilyId,
   PaletteId,
 } from "./engine/BrotComputerApp";
@@ -12,7 +12,7 @@ export interface BrotUiMount {
 
 export interface BrotUiHandle {
   hitsDiveHint(x: number, y: number): boolean;
-  render(snapshot: BrotComputerSnapshot): void;
+  render(snapshot: BrotDockSnapshot): void;
   dispose(): void;
 }
 
@@ -47,7 +47,7 @@ export function depthTier(log10Zoom: number): 0 | 1 | 2 | 3 {
   return 3;
 }
 
-function labelFor(spec: DockButtonSpec, s: BrotComputerSnapshot | null): string {
+function labelFor(spec: DockButtonSpec, s: BrotDockSnapshot | null): string {
   switch (spec.action) {
     case "family":
       return s ? `${spec.label}: ${FAMILY_NAMES[s.family] ?? s.family} (F)` : `${spec.label} (F)`;
@@ -111,7 +111,7 @@ export function mountBrotUi(controller: BrotComputerController, mount: BrotUiMou
   };
   for(const e of ["pointerdown","wheel","keydown"]) window.addEventListener(e,dismissEye,e!=="pointerdown");
   let lastRead=-Infinity,details=false;
-  function render(s: BrotComputerSnapshot): void {
+  function render(s: BrotDockSnapshot): void {
     if(eye.isConnected && (s.computerVisible || s.landmarkId!=="mandelbrot_deep_1e35" ||
       s.log10Zoom!==35.5 || s.timeDirection<0)) dismissEye();
     const now=performance.now();

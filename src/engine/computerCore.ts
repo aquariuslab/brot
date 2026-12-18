@@ -48,14 +48,23 @@ export class AquariusComputerCore {
   private lastPx = 0;
   private lastPy = 0;
 
+  // The parent stays live in Wasm. Materialize its 41-word lens only
+  // for Julia, an explicit observation or a visible cutaway.
+  private lensDirty = false;
+  private syncLens(): void {
+    if (this.lensDirty) this.refresh();
+  }
   private simUnitsVal = 0;
   private tickCount = 0;
   private mutationSeq = 0;
   private disposed = false;
 
-  readonly vesselQ = new Float64Array(12);
-  readonly vesselFlux = new Float64Array(12);
-  readonly vesselMeterNorm = new Float32Array(12);
+  private readonly vesselQVal = new Float64Array(12);
+  get vesselQ(): Float64Array { this.syncLens(); return this.vesselQVal; }
+  private readonly vesselFluxVal = new Float64Array(12);
+  get vesselFlux(): Float64Array { this.syncLens(); return this.vesselFluxVal; }
+  private readonly vesselMeterNormVal = new Float32Array(12);
+  get vesselMeterNorm(): Float32Array { this.syncLens(); return this.vesselMeterNormVal; }
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -93,7 +102,7 @@ export class AquariusComputerCore {
   get isVisible(): boolean { return this.visibleVal; }
   get backend(): ComputerBackendKind { return this.backendVal; }
   get activeBackend(): ComputerBackendKind { return this.backendVal; }
-  get simUnits(): number { return this.simUnitsVal; }
+  get simUnits(): number { this.syncLens(); return this.simUnitsVal; }
   get ticks(): number { return this.tickCount; }
   get stateMutationSeq(): number { return this.mutationSeq; }
   get machine() { return this.coreEx; }
@@ -205,7 +214,7 @@ export class AquariusComputerCore {
   advance(): boolean {
     if (!this.coreEx?.ss_v12_advance()) return false;
     this.tickCount++;
-    this.refresh();
+    this.lensDirty = true;
     return true;
   }
 
@@ -224,11 +233,12 @@ export class AquariusComputerCore {
     const offset=ex.ss_v12_read();
     if(this.lens.buffer!==ex.memory.buffer || this.lens.byteOffset!==offset)
       this.lens=new Float64Array(ex.memory.buffer,offset,41);
+    this.lensDirty = false;
     this.simUnitsVal = this.lens[0];
     for (let i = 0; i < 12; i++) {
-      this.vesselQ[i] = this.lens[5+i];
-      this.vesselFlux[i] = this.lens[17+i];
-      this.vesselMeterNorm[i] = Math.min(1, Math.abs(this.vesselFlux[i]) / .2218);
+      this.vesselQVal[i] = this.lens[5+i];
+      this.vesselFluxVal[i] = this.lens[17+i];
+      this.vesselMeterNormVal[i] = Math.min(1, Math.abs(this.vesselFluxVal[i]) / .2218);
     }
   }
 

@@ -1109,6 +1109,37 @@ export async function liveChecks(ledger, url) {
     }
     await page.eval(`window.__aquariusBrot.resetView()`);
     await page.waitFor(EXPR.nativePlate, { timeout: 45000 });
+    // The dock may read the view. It must leave the hidden parent in Wasm
+    // and any previously observed parent must remain at its original tick.
+    const observer = await page.eval(`(async () => {
+      const app = window.__aquariusBrot, core = app.computer;
+      const before = app.getSnapshot();
+      const keys = ['vesselQ','vesselFlux','vesselMeterNorm'];
+      const values = o => keys.flatMap(k => Array.from(o[k]));
+      const reference = values(before);
+      const refresh = core.refresh, full = app.getSnapshot, dock = app.onDock;
+      let reads = 0, reports = 0, views = 0;
+      try {
+        core.refresh = function(...args) { reads++; return refresh.apply(this, args); };
+        app.getSnapshot = function(...args) { reports++; return full.apply(this, args); };
+        app.onDock = function(s) { views++; return dock.call(this, s); };
+        await new Promise(resolve => setTimeout(resolve, 600));
+      } finally {
+        core.refresh = refresh;
+        app.getSnapshot = full;
+        app.onDock = dock;
+      }
+      const now = app.getSnapshot();
+      return {
+        ticks: now.computerTicks - before.computerTicks, reads, reports, views,
+        separate: keys.every(k => before[k].buffer !== now[k].buffer),
+        stable: values(before).every((x,i) => Object.is(x,reference[i])),
+        live: values(now).some((x,i) => !Object.is(x,reference[i]))
+      };
+    })()`);
+    ledger.record("live:parent-observation", observer.ticks > 0 && observer.views > 0 &&
+      observer.reads === 0 && observer.reports === 0 && observer.separate &&
+      observer.stable && observer.live, observer);
     const hidden1 = await rate(3000);
     const solver1 = await page.eval(solverCheck);
     // Independent timebase: the verifier's own wall clock over 6 s against the tick count. Ticks may

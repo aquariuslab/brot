@@ -110,11 +110,19 @@ export interface BrotComputerSnapshot {
   readonly isSettled: boolean;
 }
 
+/** Display fields only. Reading the toolbar never observes the parent vessel. */
+export type BrotDockSnapshot = Pick<BrotComputerSnapshot,
+  "family" | "landmarkId" | "landmarkLabel" | "palette" | "log10Zoom" |
+  "diving" | "zoomLabel" | "maxIter" | "precisionMode" | "metropolisSamples" |
+  "simStep" | "timeDirection" | "paused" | "computerVisible" | "plateWidth" |
+  "plateHeight" | "fps">;
+
 export interface BrotComputerMount {
   readonly brotCanvas: HTMLCanvasElement;
   readonly computerCanvas: HTMLCanvasElement;
   readonly hitsDiveHint?: (x: number, y: number) => boolean;
   readonly onSnapshot?: (snapshot: BrotComputerSnapshot) => void;
+  readonly onDock?: (snapshot: BrotDockSnapshot) => void;
 }
 
 export interface BrotComputerController {
@@ -221,6 +229,7 @@ export class BrotComputerApp implements BrotComputerController {
   private readonly computerCanvas: HTMLCanvasElement;
   private readonly hitsDiveHint?: BrotComputerMount["hitsDiveHint"];
   private readonly onSnapshot?: (snapshot: BrotComputerSnapshot) => void;
+  private readonly onDock?: (snapshot: BrotDockSnapshot) => void;
 
   private readonly pool = new SoftspaceBrotPool();
   private readonly computer: AquariusComputerCore;
@@ -367,6 +376,7 @@ export class BrotComputerApp implements BrotComputerController {
     this.computerCanvas = mount.computerCanvas;
     this.hitsDiveHint = mount.hitsDiveHint;
     this.onSnapshot = mount.onSnapshot;
+    this.onDock = mount.onDock;
 
     this.brotCtx = this.pool.optics.attach(this.brotCanvas);
     this.computer = new AquariusComputerCore(this.computerCanvas);
@@ -1070,6 +1080,30 @@ export class BrotComputerApp implements BrotComputerController {
     return this.pool.waitForPlateReady(timeoutMs, targetStage);
   }
 
+  private readPrecision(): BrotComputerSnapshot["precisionMode"] {
+    return isMetropolisFamily(this.family)
+      ? "metropolis"
+      : (this.family === "mandelbrot" || this.family === "burning_ship") && this.log10Zoom > (this.family==="mandelbrot"?1.75:12.5)
+        ? "perturbation_bla"
+        : "double";
+  }
+
+  private dockSnapshot(): BrotDockSnapshot {
+    const list = CURATED_LANDMARKS[this.family];
+    const lm = list[this.landmarkIndex] ?? list[0];
+    const zoom = this.log10Zoom;
+    return {
+      family: this.family, landmarkId: lm.id, landmarkLabel: lm.label,
+      palette: this.palette, log10Zoom: zoom, diving: this.dive !== null,
+      get zoomLabel() { return formatZoomLabel(zoom); },
+      maxIter: this.maxIter, precisionMode: this.readPrecision(),
+      metropolisSamples: this.pool.metropolisSamples,
+      simStep: this.simStep, timeDirection: this.timeDirection, paused: this.paused,
+      computerVisible: this.computer.visible, plateWidth: this.pool.plateWidth,
+      plateHeight: this.pool.plateHeight, fps: Number(this.measuredFps.toFixed(1)),
+    };
+  }
+
   getSnapshot(): BrotComputerSnapshot {
     // Capture the exact values for this observation. The required decimal
     // precision changes with depth even when the anchor stays fixed.
@@ -1091,11 +1125,7 @@ export class BrotComputerApp implements BrotComputerController {
     let workingSlabBytes = 0;
     for (const v of Object.values(slabBreakdown)) workingSlabBytes += v;
 
-    const precisionMode: "double" | "perturbation_bla" | "metropolis" = isMetropolisFamily(this.family)
-      ? "metropolis"
-      : (this.family === "mandelbrot" || this.family === "burning_ship") && this.log10Zoom > (this.family==="mandelbrot"?1.75:12.5)
-        ? "perturbation_bla"
-        : "double";
+    const precisionMode = this.readPrecision();
 
     return {
       family: this.family,
@@ -1142,9 +1172,9 @@ export class BrotComputerApp implements BrotComputerController {
       computerTicks: this.computer.ticks,
       droppedTicks: this.droppedTicksVal,
       simUnits: this.computer.simUnits,
-      vesselQ: this.computer.vesselQ,
-      vesselFlux: this.computer.vesselFlux,
-      vesselMeterNorm: this.computer.vesselMeterNorm,
+      vesselQ: this.computer.vesselQ.slice(),
+      vesselFlux: this.computer.vesselFlux.slice(),
+      vesselMeterNorm: this.computer.vesselMeterNorm.slice(),
       stateMutationSeq: this.computer.stateMutationSeq,
 
       brotBackend: this.pool.backend,
@@ -1159,6 +1189,7 @@ export class BrotComputerApp implements BrotComputerController {
   }
 
   private emitSnapshot(): void {
+    this.onDock?.(this.dockSnapshot());
     if (this.onSnapshot) {
       this.onSnapshot(this.getSnapshot());
     }

@@ -21,7 +21,7 @@ function boot(): void {
     brotCanvas,
     computerCanvas,
     hitsDiveHint: (x,y) => ui?.hitsDiveHint(x,y) ?? false,
-    onSnapshot(snapshot) {
+    onDock(snapshot) {
       ui?.render(snapshot);
     },
   });
