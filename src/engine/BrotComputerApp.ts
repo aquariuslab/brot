@@ -428,10 +428,21 @@ export class BrotComputerApp implements BrotComputerController {
     this.worldTimer=window.setTimeout(this.runMachine, Math.max(0, delay));
   };
 
+  // The public exact counter, absolute time and rewind distance must
+  // all stay representable. Keep the independent parent clock issuing
+  // its ticks at either endpoint, including while the user reverses.
+  private canAppend(): boolean {
+    return this.simStep<Number.MAX_SAFE_INTEGER && this.ringLen<Number.MAX_SAFE_INTEGER;
+  }
+
   private advanceDue(): void {
     const pending = this.machineHeld ? 0 : this.computer.due();
     for (let i=0; i<pending; i++) {
       if (!this.computer.advance()) break;
+      if(!this.canAppend()){
+        if(!this.paused && this.timeDirection<0)this.rewindSteps(1);
+        continue;
+      }
       // A deliberate hold flies into the precise point under a single finger.
       // The second pointer inherits that same view and takes over immediately.
       if (this.family==="mandelbrot" && this.tap && !this.pointerShift && this.activePointers.size===1 &&
@@ -649,7 +660,7 @@ export class BrotComputerApp implements BrotComputerController {
   }
 
   setFamily(family: FractalFamilyId): FractalFamilyId {
-    if (this.machineHeld || !this.computer.isCoreReady) return this.family;
+    if (this.machineHeld || !this.computer.isCoreReady || !this.canAppend()) return this.family;
     const list = CURATED_LANDMARKS[family] ?? CURATED_LANDMARKS.mandelbrot;
     this.timeDirection = 1;
     this.applyLandmarkFields(list[0], 0);
@@ -670,7 +681,7 @@ export class BrotComputerApp implements BrotComputerController {
   }
 
   setLandmark(indexOrId: number | string): LandmarkSpec {
-    if (this.machineHeld || !this.computer.isCoreReady) return CURATED_LANDMARKS[this.family][this.landmarkIndex];
+    if (this.machineHeld || !this.computer.isCoreReady || !this.canAppend()) return CURATED_LANDMARKS[this.family][this.landmarkIndex];
     let targetFam = this.family;
     let list = CURATED_LANDMARKS[targetFam];
     let idx = 0;
@@ -712,7 +723,7 @@ export class BrotComputerApp implements BrotComputerController {
   }
 
   setPalette(palette: PaletteId): PaletteId {
-    if (this.machineHeld || !this.computer.isCoreReady) return this.palette;
+    if (this.machineHeld || !this.computer.isCoreReady || !this.canAppend()) return this.palette;
     this.palette = palette;
     this.commitStateOp(true, true);
     this.computer.noteInput();
@@ -735,7 +746,7 @@ export class BrotComputerApp implements BrotComputerController {
     juliaIm?: number;
     exposure?: number;
   }): void {
-    if (this.machineHeld || !this.computer.isCoreReady) return;
+    if (this.machineHeld || !this.computer.isCoreReady || !this.canAppend()) return;
     if (typeof params.centerRe === "string") {
       this.centerReQ = decimalStringToQ736(params.centerRe);
     }
@@ -802,7 +813,7 @@ export class BrotComputerApp implements BrotComputerController {
   }
 
   private placePoint(anchor: { re: bigint; im: bigint; log: number }, x: number, y: number, scale: number, drive?: number) {
-    if (this.machineHeld || !this.computer.isCoreReady) return;
+    if (this.machineHeld || !this.computer.isCoreReady || !this.canAppend()) return;
     const nextZoom = Math.max(MIN_LOG10_ZOOM, Math.min(this.precisionLimit(), anchor.log + Math.log10(scale)));
     // An exact centered flight changes only zoom, the iteration ceiling
     // and signed time. Leave both 736-bit coordinates in the parent.
@@ -867,7 +878,7 @@ export class BrotComputerApp implements BrotComputerController {
   }
 
   panBy(dnx: number, dny: number): void {
-    if (this.machineHeld || !this.computer.isCoreReady) return;
+    if (this.machineHeld || !this.computer.isCoreReady || !this.canAppend()) return;
     if (!Number.isFinite(dnx) || !Number.isFinite(dny)) return;
     const ps = computePixelScaleExp(this.family, this.cssW, this.cssH, this.backingH, this.log10Zoom);
     if (isMetropolisFamily(this.family)) {
@@ -884,7 +895,7 @@ export class BrotComputerApp implements BrotComputerController {
   }
 
   resetView(): void {
-    if (this.machineHeld || !this.computer.isCoreReady) return;
+    if (this.machineHeld || !this.computer.isCoreReady || !this.canAppend()) return;
     const list = CURATED_LANDMARKS[this.family];
     this.timeDirection = 1;
     this.applyLandmarkFields(list[0], 0);
@@ -1200,6 +1211,7 @@ export class BrotComputerApp implements BrotComputerController {
   // camera change. The clock and the iteration budget stay untouched.
   private finishDive(): void {
     if (!this.dive) return;
+    if(!this.canAppend()){this.dive=null;return;}
     const pose=this.displayInput(true,false);
     this.dive=null;
     if (pose.log10Zoom===this.log10Zoom && pose.centerReQ===this.centerReQ &&
@@ -1224,7 +1236,7 @@ export class BrotComputerApp implements BrotComputerController {
   }
 
   private readonly onPointerDown = (e: PointerEvent): void => {
-    if (e.button !== 0 || this.activePointers.size >= 2 || this.machineHeld || !this.computer.isCoreReady) return;
+    if (e.button !== 0 || this.activePointers.size >= 2 || this.machineHeld || !this.computer.isCoreReady || !this.canAppend()) return;
     if (this.activePointers.has(e.pointerId)) return;
     if (this.activePointers.size === 1) this.finishDive();
     this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
@@ -1268,6 +1280,7 @@ export class BrotComputerApp implements BrotComputerController {
     if (Math.abs(dnx) < 1e-5 && Math.abs(dny) < 1e-5) return;
 
     this.interactionActiveUntilMs = performance.now() + 160;
+    if(!this.canAppend())return;
     if (this.pointerShift || e.shiftKey) {
       if (this.family === "julia") {
         this.juliaRe = Math.max(-1.6, Math.min(1.6, this.juliaRe + dnx * 1.4));
