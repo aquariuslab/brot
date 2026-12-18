@@ -67,7 +67,10 @@ enum {
     U_METRO_NORM_B    = 31,
     U_METRO_MONO      = 32,
     U_VESSEL_HARMONIC = 33,
-    U_SSAA_GRID       = 34  /* 1 = single sample, 2 = 2x2, 3 = 3x3 linear-averaged SSAA */
+    U_SSAA_GRID       = 34, /* 1 = single sample, 2 = 2x2, 3 = 3x3 linear-averaged SSAA */
+    U_OUTPUT_X        = 35,
+    U_OUTPUT_Y        = 36,
+    U_OUTPUT_WIDTH    = 37  /* zero retains the full native row */
 };
 
 /* Exported WASM / C11 ABI */

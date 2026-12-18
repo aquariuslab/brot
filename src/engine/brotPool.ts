@@ -672,6 +672,19 @@ export class SoftspaceBrotPool {
     return true;
   }
 
+  private x=0;
+  private y=0;
+  private width=0;
+  private height=0;
+  project(x:number,y:number,w:number,h:number):void {
+    if(this.x===x && this.y===y && this.width===w && this.height===h)return;
+    this.x=x;this.y=y;this.width=w;this.height=h;
+    this.readyPlate=null;
+    // The full camera can stay still while browser magnification pans.
+    // A new output window needs the same trajectories and exposure.
+    this.invalidateScene(true);
+    if(this.fold && this.ensurePresentCanvas(w,h))this.fold.project(x,y,w,h);
+  }
   private output?:{cssW:number;cssH:number;dpr:number;w:number;h:number};
   drawable(cssW:number,cssH:number,dpr:number,w:number,h:number):void {
     this.output={cssW,cssH,dpr,w,h};
@@ -689,7 +702,8 @@ export class SoftspaceBrotPool {
     const measured=out && out.cssW===cssW && out.cssH===cssH && out.dpr===dpr;
     const nativeW = measured ? out.w : Math.max(1, Math.round(cssW * dpr));
     const nativeH = measured ? out.h : Math.max(1, Math.round(cssH * dpr));
-    return { rw: nativeW, rh: nativeH, nativeW, nativeH };
+    return { rw: measured && this.width ? this.width : nativeW,
+             rh: measured && this.height ? this.height : nativeH, nativeW, nativeH };
   }
 
   private shouldUsePerturbation(family: FractalFamilyId, log10Zoom: number): boolean {
@@ -1038,7 +1052,7 @@ export class SoftspaceBrotPool {
       this.strip=null;
       this.sharedRgba=this.sharedRgbaView=null;
       this.hasCompletedFrame=false;
-      if(!this.ensurePresentCanvas(nativeW,nativeH)||!this.presentCtx)return;
+      if(!this.ensurePresentCanvas(this.width||nativeW,this.height||nativeH)||!this.presentCtx)return;
       this.uniforms[U_METRO_MONO]=input.family==="buddhabrot"?1:0;
       const session=this.metroSessionId;
       this.fold=new ParentDensity(this.workers,this.mainEx!.memory,this.work,this.work+280000*4,
@@ -1057,6 +1071,7 @@ export class SoftspaceBrotPool {
         },
         failure:e=>{this.failed=true;console.error("Brot observation failed",e)}
       });
+      this.fold.project(this.x,this.y,this.width||nativeW,this.height||nativeH);
       this.fold.start();
       return;
     }
@@ -1181,7 +1196,7 @@ export class SoftspaceBrotPool {
     input: BrotFrameInput,
     view?:BrotDisplayView,
   ): boolean {
-    ctx.aperture(view);
+    ctx.aperture(view,this.x,this.y);
     ctx.checkDispatch();
     // No surface can consume a frame while WebGL is lost. Keep the
     // physical clock and any existing workers. Never open a second
@@ -1189,13 +1204,13 @@ export class SoftspaceBrotPool {
     if (this.optics.interrupted) return false;
     if (!this.isWasmReady) return false;
 
-    const { nativeW, nativeH } = this.computeTargetDims(input.cssWidth, input.cssHeight, input.dpr, 2);
+    const { rw,rh,nativeW, nativeH } = this.computeTargetDims(input.cssWidth, input.cssHeight, input.dpr, 2);
 
     const useLanes = isMetropolisFamily(input.family) || !this.optics.available || input.family === "newton" ||
       (input.family !== "mandelbrot" && input.family !== "julia" && input.log10Zoom > 2.25);
     if (useLanes && !this.workers.length) this.startLanes?.();
     if (useLanes && (!this.workers.length || this.readyCount !== this.workers.length)) return false;
-    if(useLanes)this.consumePlate(ctx,backingW,backingH,input);
+    if(useLanes)this.consumePlate(ctx,rw,rh,input);
     if (isMetropolisFamily(input.family)) {
       const geoKey = [
         input.family,
@@ -1272,15 +1287,15 @@ export class SoftspaceBrotPool {
       const m=this.mainEx;
       m.ss_plate_refine(Number(refine));
       new Float64Array(m.memory.buffer,m.ss_brot_uniforms_ptr(),UNIFORM_SLOTS).set(this.uniforms);
-      if(this.optics.draw(m,nativeW,nativeH,this.refEpoch)){
+      if(this.optics.draw(m,backingW,backingH,this.refEpoch)){
         // The orbit has its own native image. The completed visit and
         // its seeds suffice to reconstruct the other families on return.
         if(this.workers.length)this.releaseLanes();
         this.lastContentKey=contentKey;
         this.activeFrameId=++this.frameSeq;
         this.frameInFlight=false;
-        this.presentedWVal=nativeW;
-        this.presentedHVal=nativeH;
+        this.presentedWVal=rw;
+        this.presentedHVal=rh;
         this.completedFrames++;
         this.presentedStageVal=2;
         this.hasCompletedFrame=true;
@@ -1318,8 +1333,8 @@ export class SoftspaceBrotPool {
         const alreadyNativeAndFresh =
           this.hasCompletedFrame &&
           this.presentedStageVal === 2 &&
-          this.presentW === nativeW &&
-          this.presentH === nativeH &&
+          this.presentW === rw &&
+          this.presentH === rh &&
           this.presentedSceneGen === this.sceneGen &&
           this.settledVal &&
           !poseChanged;
@@ -1327,7 +1342,7 @@ export class SoftspaceBrotPool {
         if (!alreadyNativeAndFresh) {
           const cssDims = this.computeTargetDims(input.cssWidth, input.cssHeight, input.dpr, 1);
           const nextStage: 1 | 2 =
-            this.restStageDispatched === 0 && nativeW > cssDims.rw ? 1 : 2;
+            this.restStageDispatched === 0 && rw > cssDims.rw ? 1 : 2;
           this.restStageDispatched = nextStage;
           this.dispatchEscapeFrame(input, nextStage);
         }
@@ -1341,8 +1356,11 @@ export class SoftspaceBrotPool {
     const nWorkers = this.workers.length;
     if (nWorkers === 0) return;
 
-    const { rw, rh } = this.computeTargetDims(input.cssWidth, input.cssHeight, input.dpr, stage);
-    const { refChanged } = this.packUniformsAndRef(rw, rh, input);
+    const { rw,rh,nativeW,nativeH } = this.computeTargetDims(input.cssWidth, input.cssHeight, input.dpr, stage);
+    const { refChanged } = this.packUniformsAndRef(nativeW, nativeH, input);
+    this.uniforms[35]=this.x;
+    this.uniforms[36]=this.y;
+    this.uniforms[37]=rw;
     // Final-stage linear-light SSAA: 3x3 on Burning Ship, 2x2 on Tricorn & Multibrot (1x on interactive/Stage 0-1)
     if (stage === 2) {
       if (input.family === "burning_ship") this.uniforms[U_SSAA_GRID] = 3;

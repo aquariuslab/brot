@@ -2210,7 +2210,10 @@ BROT_EXPORT uint32_t ss_brot_render_rows(int32_t y0, int32_t y1, uint32_t *rgba_
     int32_t H = (int32_t)g_uniforms[U_HEIGHT];
     if (W <= 0 || H <= 0 || y1 <= y0 || !rgba_out) return 0;
     if (y0 < 0) y0 = 0;
-    if (y1 > H) y1 = H;
+    const int32_t left=(int32_t)g_uniforms[U_OUTPUT_X], top=(int32_t)g_uniforms[U_OUTPUT_Y];
+    const int32_t span=g_uniforms[U_OUTPUT_WIDTH] ? (int32_t)g_uniforms[U_OUTPUT_WIDTH] : W;
+    if(left<0 || top<0 || top>=H || span<=0 || span>W-left)return 0;
+    if(y1>H-top)y1=H-top;
 
     int32_t family   = (int32_t)g_uniforms[U_FAMILY];
     int32_t palette  = (int32_t)g_uniforms[U_PALETTE];
@@ -2236,13 +2239,13 @@ BROT_EXPORT uint32_t ss_brot_render_rows(int32_t y0, int32_t y1, uint32_t *rgba_
     if (ssaa < 1) ssaa = 1;
     if (ssaa > 3) ssaa = 3;
 
-    double half_w = 0.5 * (double)W;
-    double half_h = 0.5 * (double)H;
+    double half_w = 0.5 * (double)W - left;
+    double half_h = 0.5 * (double)H - top;
     uint32_t lit_pixels = 0;
     uint32_t rebases = 0;
 
     for (int32_t py = y0; py < y1; ++py) {
-        uint32_t *row = rgba_out + (size_t)(py - y0) * (size_t)W;
+        uint32_t *row = rgba_out + (size_t)(py - y0) * (size_t)span;
         /* Upright Burning Ship flips Im so -Im masts rise upward and hull rests on bottom */
         double dy_px = (family == BROT_FAM_BURNING_SHIP)
                      ? (((double)py + 0.5) - half_h)
@@ -2251,15 +2254,19 @@ BROT_EXPORT uint32_t ss_brot_render_rows(int32_t y0, int32_t y1, uint32_t *rgba_
 
         if (family == BROT_FAM_MANDELBROT && !use_pert) {
 #ifdef __wasm_simd128__
-            int32_t px = 0;
-            for (; px + 1 < W; px += 2) {
+            // Keep each pixel's original SIMD partner. Either adjacent
+            // lane may be beyond the visible edge. Never store it there.
+            int32_t px = -(left & 1);
+            uint32_t outside;
+            for (; px < span && left + px + 1 < W; px += 2) {
                 double cr0 = center_re + (((double)px + 0.5) - half_w) * pscale;
                 double cr1 = center_re + (((double)(px + 1) + 0.5) - half_w) * pscale;
-                render_mandelbrot_pair_simd(cr0, cr1, ci, pscale, max_iter, palette, exposure, phase, &row[px], &row[px + 1]);
-                if (row[px] != 0xFF000000U) lit_pixels++;
-                if (row[px + 1] != 0xFF000000U) lit_pixels++;
+                render_mandelbrot_pair_simd(cr0, cr1, ci, pscale, max_iter, palette, exposure, phase,
+                    px<0 ? &outside : &row[px], px+1>=span ? &outside : &row[px+1]);
+                if (px>=0 && row[px] != 0xFF000000U) lit_pixels++;
+                if (px+1<span && row[px + 1] != 0xFF000000U) lit_pixels++;
             }
-            for (; px < W; ++px) {
+            for (; px < span; ++px) {
                 double cr = center_re + (((double)px + 0.5) - half_w) * pscale;
                 EvalResult e = eval_mandelbrot_double(cr, ci, pscale, max_iter);
                 uint32_t col = e.escaped ? shade_escape_pixel(palette, e.d_px, e.smooth, e.nx, e.ny, exposure, phase) : 0xFF000000U;
@@ -2270,7 +2277,7 @@ BROT_EXPORT uint32_t ss_brot_render_rows(int32_t y0, int32_t y1, uint32_t *rgba_
 #endif
         }
 
-        for (int32_t px = 0; px < W; ++px) {
+        for (int32_t px = 0; px < span; ++px) {
             double dx_px = ((double)px + 0.5) - half_w;
             double cr = center_re + dx_px * pscale;
             uint32_t col = 0xFF000000U;
@@ -3335,11 +3342,15 @@ static uint32_t tonemap_planar_region(
     int32_t palette = (int32_t)g_uniforms[U_PALETTE];
     double exposure = ss_max(0.25, g_uniforms[U_EXPOSURE]);
     uint32_t lit = 0;
+    // Exposure and all stencil samples still address the complete field.
+    const int32_t left=(int32_t)g_uniforms[U_OUTPUT_X];
+    const int32_t span=g_uniforms[U_OUTPUT_WIDTH] ? (int32_t)g_uniforms[U_OUTPUT_WIDTH] : W;
+    if(left<0 || span<=0 || span>W-left)return 0;
 
     static const double W5[5] = {1.0, 4.0, 6.0, 4.0, 1.0};
 
     for (int32_t py = y0; py < y1; ++py) {
-        uint32_t *row = rgba_out + (size_t)(py - y0) * (size_t)W;
+        uint32_t *row = rgba_out + (size_t)(py - y0) * (size_t)span;
         int32_t ly = py - src_y0;
         int32_t ry[5];
         for (int k = 0; k < 5; ++k) {
@@ -3355,7 +3366,7 @@ static uint32_t tonemap_planar_region(
              if(py==y0 || k==4){
                for(int z=0;z<3;z++){
                   float *p=(float*)ch0+(z*5+r%5)*W;
-                  for(int j=0;j<W;j++){
+                  for(int j=left>2?left-2:0;j<W && j<left+span+2;j++){
                      uint32_t a=r*W+j;
                      p[j]=pair_read(z*2,a,W)+pair_read(z*2+1,a,W);
                   }
@@ -3372,7 +3383,7 @@ static uint32_t tonemap_planar_region(
         size_t ro4 = (size_t)ry[4] * (size_t)W;
         size_t ro[5] = {ro0, ro1, ro2, ro3, ro4};
 
-        for (int32_t px = 0; px < W; ++px) {
+        for (int32_t px = left; px < left+span; ++px) {
             int32_t cx[5];
             for (int k = 0; k < 5; ++k) {
                 int32_t c = px + k - 2;
@@ -3440,7 +3451,7 @@ static uint32_t tonemap_planar_region(
             u2 = (u2 * u2) / (u2 + f2);
 
             if (u0 + u1 + u2 <= 1e-5) {
-                row[px] = 0xFF000000U;
+                row[px-left] = 0xFF000000U;
                 continue;
             }
 
@@ -3488,7 +3499,7 @@ static uint32_t tonemap_planar_region(
             double tg = (1.0 - ss_exp(-1.12 * g)) * 0.90;
             double tb = (1.0 - ss_exp(-1.12 * b)) * 0.92;
             uint32_t col = pack_rgba(srgb_oetf(tr), srgb_oetf(tg), srgb_oetf(tb));
-            row[px] = col;
+            row[px-left] = col;
             if (col != 0xFF000000U) lit++;
         }
     }

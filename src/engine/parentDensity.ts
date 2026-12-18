@@ -36,7 +36,11 @@ export class ParentDensity {
   private ledger:Uint32Array
   private sort:Float32Array
   private table:Float32Array[]
-  private strip:ImageData
+  private strip?:ImageData
+  private x=0
+  private y=0
+  private width=0
+  private height=0
   private generation:number
   constructor(
     private workers:Worker[],private memory:WebAssembly.Memory,
@@ -55,7 +59,7 @@ export class ParentDensity {
     const rows=this.sample?Math.floor((stride-this.sample)/w)-4:h
     if(rows<1||w>65536||this.count>0xffffffff||![3,6].includes(workers.length))
       throw Error("Invalid density window")
-    this.strip=new ImageData(w,Math.min(h,Math.floor(65536/w)))
+    this.width=w;this.height=h
     for(let y=0;y<h;y+=rows){
       const from=Math.max(0,y-2), y1=Math.min(h,y+rows)
       this.windows.push({from,rows:Math.min(h,y1+2)-from,y0:y,y1})
@@ -63,6 +67,12 @@ export class ParentDensity {
     this.table=Array.from({length:6},(_,i)=>new Float32Array(memory.buffer,fields+4*stride*i,stride))
     this.ledger=new Uint32Array(memory.buffer,receipt,288)
     this.sort=new Float32Array(memory.buffer,work,Math.ceil(this.count/this.step))
+  }
+  project(x:number,y:number,w:number,h:number){
+    if(x===this.x && y===this.y && w===this.width && h===this.height)return
+    this.x=x;this.y=y;this.width=w;this.height=h
+    this.revision++
+    if(this.wave)this.start()
   }
   stop(){this.stopped=true}
   recolour(u:Float64Array){
@@ -218,33 +228,43 @@ export class ParentDensity {
     let writing=false
     uniforms.set(this.norms,29)
     const w=this.w,m=this.workers.length,rows=Math.floor(65536/w)
-    const dir=this.current===0?1:-1
-    // Continue from the last completed window. Only the intervening
-    // windows are regenerated, and the new samples stay untouched.
+    const left=this.x,top=this.y,span=this.width,bottom=top+this.height
+    uniforms[35]=left;uniforms[37]=span
+    if(!this.strip || this.strip.width!==span || this.strip.height!==Math.min(this.height,rows))
+      this.strip=new ImageData(span,Math.min(this.height,rows))
+    // The full exposure sample remains resident. Reconstruct only the
+    // windows containing visible rows, preserving each window's halo.
     const views=this.paired?[{from:0,rows:this.count/w,y0:0,y1:this.count/w}]:this.windows
-    for(let t=0;t<views.length;t++){
-      if(t)this.current+=dir
-      const {from,rows:height,y0,y1}=views[this.current]
-      if(t){
+    const first=Math.floor(top/views[0].y1),last=Math.floor((bottom-1)/views[0].y1)
+    const dir=this.current===last?-1:1
+    for(let t=0;t<=last-first;t++){
+      const index=dir>0?first+t:last-t
+      const v=views[index],from=v.from,height=v.rows
+      const y0=Math.max(top,v.y0),y1=Math.min(bottom,v.y1)
+      if(index!==this.current){
+        this.current=index
         for(const plane of this.table)plane.fill(0,0,height*w)
         for(let j=0;j<this.wave;j++){
           await this.advance(j,false)
           if(this.stopped)return
         }
       }
+      // Do not interrupt reconstruction inside a prefix. Once it is
+      // complete a newer window can safely take over the same field.
+      if(rev!==this.revision)return
       for(let base=y0;base<y1;base+=m*rows){
         const result=await this.all(i=>{
           const y=base+i*rows
           return y>=y1?null:{op:'light',from,height,paired:this.paired,y,end:Math.min(y1,y+rows),uniforms:base===y0?uniforms:null}
         })
-        if(this.stopped)return
+        if(this.stopped || rev!==this.revision)return
         for(let i=0;i<m;i++){
           const q=result[i]
           if(!q)continue
           const y=base+i*rows, h=Math.min(y1-y,rows)
-          this.strip.data.set(new Uint8Array(this.memory.buffer,q.ptr,w*h*4))
+          this.strip.data.set(new Uint8Array(this.memory.buffer,q.ptr,span*h*4))
           if(!writing){this.observe.writing?.();writing=true}
-          this.ctx.putImageData(this.strip,0,y,0,0,w,h)
+          this.ctx.putImageData(this.strip,0,y-top,0,0,span,h)
         }
       }
     }

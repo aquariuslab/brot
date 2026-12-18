@@ -14,15 +14,19 @@ export class NativePlate {
   private fbo: WebGLFramebuffer | null = null;
   // Keep the camera on the complete lattice. The visible intersection
   // is in top-left pixels. WebGL alone uses bottom-left coordinates.
+  private origin:WebGLUniformLocation|null=null;
+  private ox=0;
+  private oy=0;
   private x=0;
   private y=0;
   private vw=0;
   private vh=0;
   exposed=true;
-  aperture(view?:BrotDisplayView):void {
-    const x=view?.x??0,y=view?.y??0;
+  aperture(view?:BrotDisplayView,ox=0,oy=0):void {
+    const x=(view?.x??0)-ox,y=(view?.y??0)-oy;
     const w=view?.visibleWidth??this.surface.width,h=view?.visibleHeight??this.surface.height;
-    if(x===this.x && y===this.y && w===this.vw && h===this.vh)return;
+    if(x===this.x && y===this.y && w===this.vw && h===this.vh && ox===this.ox && oy===this.oy)return;
+    this.ox=ox;this.oy=oy;
     this.x=x;this.y=y;this.vw=w;this.vh=h;
     this.exposed=true;
   }
@@ -147,13 +151,16 @@ export class NativePlate {
     if(material)gl.uniform3ui(gl.getUniformLocation(program,"materialKey"),material[4096],material[4097],material[4098]);
     this.program = program;
     this.params = gl.getUniformLocation(program,"u[0]");
+    this.origin = gl.getUniformLocation(program,"pixelOrigin");
     gl.disable(gl.DITHER);
     gl.disable(gl.DEPTH_TEST);
     for(let i=0;i<4;i++) gl.uniform1i(gl.getUniformLocation(program,"plane"+i),i);
   }
 
   private orbitEpoch = -1;
-  draw(ex: PlateMachine, w: number, h: number, orbitEpoch: number): boolean {
+  draw(ex: PlateMachine, fullW: number, fullH: number, orbitEpoch: number): boolean {
+    const {width:w,height:h}=this.surface;
+    if(w+this.ox>fullW || h+this.oy>fullH)return false;
     if (this.unavailable || this.lost) return false;
     try {
       if (!this.program) this.init(ex);
@@ -161,6 +168,7 @@ export class NativePlate {
       if (gl.isContextLost()) return false;
       if(gl.drawingBufferWidth!==w || gl.drawingBufferHeight!==h) throw Error("native raster unavailable");
       gl.viewport(0,0,w,h);
+      gl.uniform2f(this.origin,this.ox,fullH-this.oy-h);
       const offset = ex.ss_plate_prepare();
       if (!offset) return false;
       const buf = ex.memory.buffer;

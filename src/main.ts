@@ -12,6 +12,10 @@ declare global {
     readonly attached?:boolean;
     observe?:(lane:number,receive:(data:unknown)=>void)=>LensLane;
   };
+  interface BrotWindow {
+    readonly x:number; readonly y:number;
+    readonly width:number; readonly height:number;
+  }
   interface BrotDisplayView {
     readonly width:number; readonly height:number;
     readonly x:number; readonly y:number;
@@ -24,6 +28,8 @@ declare global {
         request(canvas:HTMLCanvasElement,fn:(time:number,view:BrotDisplayView)=>void):number;
         cancel(handle:number):void;
         read(canvas:HTMLCanvasElement):BrotDisplayView;
+        project?(canvas:HTMLCanvasElement,view:BrotDisplayView):BrotWindow;
+        rect?(canvas:HTMLCanvasElement):DOMRect;
       };
       material?:Uint32Array;
       worker?:(uri:string)=>string;

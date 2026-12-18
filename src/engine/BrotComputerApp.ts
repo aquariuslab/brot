@@ -699,7 +699,7 @@ export class BrotComputerApp implements BrotComputerController {
       // The second pointer inherits that same view and takes over immediately.
       if (this.family==="mandelbrot" && this.tap && !this.pointerShift && this.activePointers.size===1 &&
           performance.now()-this.tap.t>380) {
-        const rect=this.brotCanvas.getBoundingClientRect();
+        const rect=this.fullRect();
         const [finger]=this.activePointers.values();
         const ex=this.visit!.ex,reg=this.visit!.reg;
         if (!this.dive) {
@@ -786,9 +786,24 @@ export class BrotComputerApp implements BrotComputerController {
     this.sizeFor(this.display?.read(this.brotCanvas));
   }
 
+  private fullRect():DOMRect {
+    return this.display?.rect?.(this.brotCanvas) ?? this.brotCanvas.getBoundingClientRect();
+  }
+
+  // Projection can move without changing the camera size or the world.
+  // Copy the current bounds. The parent reuses its observation objects.
+  private place(view?:BrotDisplayView):void {
+    if(view && (view.visibleWidth<1 || view.visibleHeight<1))return;
+    const p=view && this.display?.project?.(this.brotCanvas,view);
+    const w=p?.width??this.backingW,h=p?.height??this.backingH;
+    if(this.brotCanvas.width!==w)this.brotCanvas.width=w;
+    if(this.brotCanvas.height!==h)this.brotCanvas.height=h;
+    this.pool.project(p?.x??0,p?.y??0,w,h);
+  }
+
   private sizeFor(view?:BrotDisplayView):void {
     if(view && (view.width<1 || view.height<1))return;
-    const rect = this.brotCanvas.getBoundingClientRect();
+    const rect = this.fullRect();
     const cssW = Math.max(1, rect.width || window.innerWidth);
     const cssH = Math.max(1, rect.height || window.innerHeight);
     const dpr = view?.dpr ?? (window.devicePixelRatio || 1);
@@ -808,14 +823,12 @@ export class BrotComputerApp implements BrotComputerController {
     this.backingW = backingW;
     this.backingH = backingH;
 
-    if (this.brotCanvas.width !== backingW) this.brotCanvas.width = backingW;
-    if (this.brotCanvas.height !== backingH) this.brotCanvas.height = backingH;
     if(view)this.pool.drawable(cssW,cssH,dpr,backingW,backingH);
-
     if (changed) {
       this.pool.invalidateScene();
       this.computer.resize();
     }
+    this.place(view);
   }
 
   // =========================================================================
@@ -1475,7 +1488,7 @@ export class BrotComputerApp implements BrotComputerController {
     // A lift can arrive between two clocks. Apply its final horizontal
     // displacement at the display time, without another simulation step.
     if(releaseX!==undefined && this.tap){
-      const box=this.brotCanvas.getBoundingClientRect();
+      const box=this.fullRect();
       target=v!.ex.br_hold_x(releaseX,box.left,box.width);
     }
     if(d.previousLog===this.log10Zoom&&target===d.targetX)return input;
@@ -1536,7 +1549,7 @@ export class BrotComputerApp implements BrotComputerController {
 
   private pair() {
     const [a, b] = [...this.activePointers.values()];
-    const rect = this.brotCanvas.getBoundingClientRect();
+    const rect = this.fullRect();
     return {
       x: ((a.x + b.x) * .5 - rect.left) / rect.width,
       y: ((a.y + b.y) * .5 - rect.top) / rect.height,
@@ -1581,7 +1594,7 @@ export class BrotComputerApp implements BrotComputerController {
       this.tap = null;
       this.lastClickMs = -Infinity;
     }
-    const rect = this.brotCanvas.getBoundingClientRect();
+    const rect = this.fullRect();
     const dnx = (e.clientX - this.pointerLastX) / Math.max(1, rect.width);
     const dny = (e.clientY - this.pointerLastY) / Math.max(1, rect.height);
     this.pointerLastX = e.clientX;
@@ -1615,7 +1628,7 @@ export class BrotComputerApp implements BrotComputerController {
       this.lastClickX = e.clientX;
       this.lastClickY = e.clientY;
       if (twice) {
-        const box = this.brotCanvas.getBoundingClientRect();
+        const box = this.fullRect();
         this.zoomAt((e.clientX - box.left) / box.width, (e.clientY - box.top) / box.height, 4);
       }
     }
@@ -1635,7 +1648,7 @@ export class BrotComputerApp implements BrotComputerController {
   private readonly onWheel = (e: WheelEvent): void => {
     e.preventDefault();
     if (this.pinch) return;
-    const rect = this.brotCanvas.getBoundingClientRect();
+    const rect = this.fullRect();
     const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? rect.height : 1;
     const dy = Math.max(-300, Math.min(300, e.deltaY * unit));
     this.interactionActiveUntilMs = performance.now() + 120;
@@ -1681,6 +1694,7 @@ export class BrotComputerApp implements BrotComputerController {
     if(view){
       if(view.width!==this.backingW || view.height!==this.backingH || view.dpr!==this.dpr)
         this.sizeFor(view);
+      else this.place(view);
     }else if(this.dpr!==(window.devicePixelRatio||1))this.resize();
 
     // A timer can arrive later than its native deadline. Drain only

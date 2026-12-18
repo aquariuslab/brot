@@ -2,6 +2,7 @@
 precision highp float;
 precision highp int;
 uniform vec4 u[32];
+uniform highp vec2 pixelOrigin;
 uniform highp uvec3 materialKey;
 uniform highp sampler2D plane0;
 out vec4 pixel;
@@ -178,12 +179,12 @@ vec3 silver(vec2 z,vec2 deriv,float n,float gain){
   vec3 radiance=max(vec3(0.),rgb)*energy*1.64;
   vec3 c=radiance*(1.+.55*radiance)/(1.+radiance*(1.+.55*radiance));
   vec3 code=mix(12.92*c,1.055*pow(c,vec3(1./2.4))-.055,step(vec3(.0031308),c));
-  float q=fract(52.982*fract(dot(gl_FragCoord.xy,vec2(.06711056,.00583715))));
+  float q=fract(52.982*fract(dot(fp(gl_FragCoord.xy+pixelOrigin),vec2(.06711056,.00583715))));
   return code+(q-.5)/255.;
 }
 void main(){
   int family=int(u[0].x),limit=int(u[2].x);
-  vec2 pos=gl_FragCoord.xy-.5*u[0].zw;
+  vec2 pos=fp(gl_FragCoord.xy+pixelOrigin)-.5*u[0].zw;
   if(family==3)pos.y=-pos.y;
   float stepPx=u[4].z;
   vec2 c=u[1].xy+pos*stepPx;
