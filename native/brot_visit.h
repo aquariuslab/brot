@@ -9,16 +9,56 @@
 #define SS_EXPORT __attribute__((visibility("default")))
 #endif
 typedef uint32_t BWord;
-enum { B_USED, B_HEAD, B_REDO, B_TIP, B_END, B_START, B_EDGES, B_PIN, B_PINS, B_RESERVED=12 };
+enum { B_USED, B_HEAD, B_REDO, B_TIP, B_END, B_START, B_EDGES, B_PIN, B_PINS, B_HI_START, B_HI_END, B_HI_AT, B_RESERVED=12 };
 enum { B_PARENT, B_FORWARD, B_STEP, B_MASK, B_DATA=B_MASK+3 };
 enum { B_OLDER, B_SAVED_HEAD, B_SAVED_END, B_SAVED_START, B_TICKET_SIZE };
 enum { B_CLOCK=67, B_WORDS=68, B_MAX_EDGE=B_DATA+B_CLOCK,
-       B_MAX_NEW=2*79+B_TICKET_SIZE };
+       B_MAX_NEW=2*79+B_TICKET_SIZE+2 };
+
+/* Keep word 67 compatible. Three spare header words lift the live,
+   initial and final coordinates to signed safe integers. In each edge
+   the top three bits identify its type, the low three remain XOR bits,
+   and 23 middle bits carry the signed end epoch. A phase record already
+   has an unused word for its start epoch. Only wide tickets need extra
+   space. All offsets remain relative to the same memory. */
+typedef int64_t BrTime;
+#define BR_LIMIT INT64_C(9007199254740991)
+#define BR_TAG UINT32_C(0xe0000000)
+#define BR_WIDE UINT32_C(0x80000000)
+static inline BrTime br_join(BWord lo,BWord hi){
+    return (BrTime)(int32_t)hi*INT64_C(4294967296)+lo;
+}
+static inline BWord br_hi(BrTime t){return (BWord)((uint64_t)t>>32);}
+static inline BrTime br_at(const BWord *v,const BWord *r){return br_join(r[B_CLOCK],v[B_HI_AT]);}
+static inline BrTime br_start(const BWord *v){return br_join(v[B_START],v[B_HI_START]);}
+static inline BrTime br_tip(const BWord *v){return br_join(v[B_END],v[B_HI_END]);}
+static inline void br_move(BWord *v,BWord *r,BrTime t){
+    r[B_CLOCK]=(BWord)t;v[B_HI_AT]=br_hi(t);
+}
+static inline void br_publish(BWord *v,const BWord *r){
+    v[B_END]=r[B_CLOCK];v[B_HI_END]=v[B_HI_AT];
+}
+static inline BrTime br_stop(const BWord *e){
+    BWord u=(e[B_MASK+2]>>3)&0x7fffffu;
+    return br_join(e[B_STEP],(u^0x400000u)-0x400000u);
+}
+static inline void br_set_stop(BWord *e,BrTime t){
+    e[B_STEP]=(BWord)t;
+    e[B_MASK+2]=(e[B_MASK+2]&(BR_TAG|7u))|((br_hi(t)&0x7fffffu)<<3);
+}
+static inline BWord br_tag(const BWord *e){return e[B_MASK+2]&BR_TAG;}
+static inline BWord br_saved(const BWord *p){return p[B_SAVED_HEAD]&~BR_WIDE;}
+static inline BrTime br_saved_time(const BWord *p,unsigned start){
+    BWord lo=p[B_SAVED_END+start];
+    return p[B_SAVED_HEAD]&BR_WIDE ? br_join(lo,p[B_TICKET_SIZE+start]):(BrTime)(int32_t)lo;
+}
+static inline int br_count(double d){return d>=0. && d<=(double)BR_LIMIT && __builtin_floor(d)==d;}
 
 SS_EXPORT void br_visit_init(BWord *v,BWord *r){
     for(unsigned i=0;i<B_RESERVED;i++)v[i]=0;
     v[B_USED]=B_RESERVED;
     v[B_END]=v[B_START]=r[B_CLOCK];
+    v[B_HI_AT]=v[B_HI_START]=v[B_HI_END]=br_hi((int32_t)r[B_CLOCK]);
     for(unsigned i=0;i<B_WORDS;i++)r[2*B_WORDS+i]=r[i];
 }
 /* A deterministic phase interval keeps the exact seed and endpoint.
@@ -37,9 +77,9 @@ enum { B_T0=B_RUN_SIZE, B_V0=B_T0+2, B_DRIVE=B_V0+2, B_T1=B_DRIVE+2,
 enum { B_X=B_FLIGHT_SIZE, B_Y=B_X+2, B_BASE=B_Y+2, B_ANCHOR=B_BASE+2,
        B_CORR=B_ANCHOR+50, B_NFIX=B_CORR+1, B_GLIDE_SIZE=B_NFIX+1 };
 _Static_assert(B_MAX_NEW>=2*B_GLIDE_SIZE+B_TICKET_SIZE && B_GLIDE_SIZE>=B_MAX_EDGE,"Brot reservation");
-static inline int br_glide(const BWord *e){return e[B_MASK+2]==BR_GLIDE;}
-static inline int br_flight(const BWord *e){return e[B_MASK+2]==BR_FLIGHT || br_glide(e);}
-static inline int br_run(const BWord *e){return e[B_MASK+2]==BR_RUN || br_flight(e);}
+static inline int br_glide(const BWord *e){return br_tag(e)==BR_GLIDE;}
+static inline int br_flight(const BWord *e){return br_tag(e)==BR_FLIGHT || br_glide(e);}
+static inline int br_run(const BWord *e){return br_tag(e)==BR_RUN || br_flight(e);}
 static inline double br_read(const BWord *p){
     BrPhase x={.w={p[0],p[1]}};
     return x.d;
@@ -72,16 +112,21 @@ static inline uint64_t br_zero_hit(uint64_t x){
     return (a*32768+(x&32767)*BR_INV)%BR_D;
 }
 static inline uint64_t br_turns(uint64_t x,uint64_t hit,uint64_t k,uint64_t *out){
-    /* k*R = hi*(171658*D+9379375621884) + lo*R. Split at 19 bits.
-       After landing on zero a second such event needs 26743285242115
-       turns, beyond every unsigned 32-bit interval. */
-    uint64_t hi=k>>19,lo=k&524287;
-    uint64_t t=lo*BR_R+hi*UINT64_C(9379375621884)+(hit<k)+(BR_D-1-x);
-    uint64_t q=t/BR_D;
-    *out=BR_D-1-(t-q*BR_D);
-    return 251*k+hi*171658+q;
+    /* Divide k*R by D with three base-65536 limbs. k < 2^47 over the
+       entire supported signed interval. After hitting zero the rotation
+       meets zero again in D - inverse(R) turns. Each such visit subtracts
+       one extra lattice unit before the next turn. */
+    uint64_t q=0,t=0;
+    for(int s=32;s>=0;s-=16){
+        t=t*65536+((k>>s)&65535)*BR_R;
+        q=q*65536+t/BR_D;t%=BR_D;
+    }
+    uint64_t extra=k>hit?1+(k-hit-1)/(BR_D-BR_INV):0;
+    t+=extra+(BR_D-1-x);
+    *out=BR_D-1-t%BR_D;
+    return 251*k+q+t/BR_D;
 }
-static inline double br_rotor(double phase,BWord n){
+static inline double br_rotor(double phase,uint64_t n){
     const double turn=0x1.921fb54442d18p+2;
     /* One partial revolution admits an arbitrary valid binary64 seed. */
     while(n){
@@ -100,15 +145,15 @@ static inline double br_rotor(double phase,BWord n){
             if(next<=n){used=next;y=z;}
         }
         phase=(double)y*0x1p-50;
-        n-=(BWord)used;
+        n-=used;
     }
     while(n--){phase+=0.025;if(phase>=turn)phase-=turn;}
     return phase;
 }
-static inline void br_phase(BWord *state,BWord n){
+static inline void br_phase(BWord *state,uint64_t n){
     BrPhase p={.w={state[64],state[65]}};
     p.d=br_rotor(p.d,n);
-    state[64]=p.w[0];state[65]=p.w[1];state[66]+=n;state[67]+=n;
+    state[64]=p.w[0];state[65]=p.w[1];state[66]+=(BWord)n;
 }
 /* Projection in signed Q32.736. A binary64 scale witness from the live
    pixel aperture certifies each accepted sample before it joins the run.
@@ -217,45 +262,84 @@ static inline int br_project(BWord *out,const BWord *a,const BWord *e,double log
     return br_axis(out,a,br_read(e+B_X)*scale,exp,mode) &&
            br_axis(out+25,a+25,br_read(e+B_Y)*scale,exp,mode);
 }
-static inline BWord br_first(const BWord *e){return e[B_MASK];}
-static inline void br_position(BWord *r,const BWord *e,BWord at){
+/* Once velocity is stationary the lift is z <- round64(z + d).
+   Inside a binade that is a fixed integer translation. Take one literal
+   addition before measuring its stride so a half-way case has even
+   parity. Handle sign changes, crossings, and the lower power-of-two
+   endpoint with the original addition. No multiplication of d by n. */
+static inline double br_drift(double z,double d,BWord n){
+    const uint64_t mask=(UINT64_C(1)<<52)-1;
+    while(n){
+        BrBits x={.d=z},a={.d=z+d};
+        z=a.d;n--;
+        if(!n || x.u==a.u)break;
+        if(n<3 || ((x.u^a.u)&~mask))continue;
+        BrBits b={.d=z+d};
+        if((b.u^a.u)&~mask)continue;
+        if(b.u==a.u)break;
+        uint64_t m=a.u&mask;
+        int up=b.u>a.u;
+        uint64_t stride=up?b.u-a.u:a.u-b.u;
+        uint64_t room=up?mask-m:(m?m-1:0);
+        uint64_t steps=room/stride;
+        if(steps>n)steps=n;
+        a.u=up?a.u+stride*steps:a.u-stride*steps;
+        z=a.d;n-=(BWord)steps;
+    }
+    return z;
+}
+static inline BrTime br_first(const BWord *e){
+    return br_tag(e)==BR_RUN?br_join(e[B_MASK],e[B_MASK+1]):br_stop(e)-(BWord)(e[B_STEP]-e[B_MASK]);
+}
+static inline void br_position(BWord *vessel,BWord *r,const BWord *e,BrTime at){
     if(br_flight(e)){
         double t=br_read(e+B_T0),v=br_read(e+B_V0),drive=br_read(e+B_DRIVE);
         double log=br_read(e+B_SEED);
         BWord iter=e[B_SEED+2],n=at-br_first(e);
         for(BWord i=0;i<n;i++){
-            if(i){t+=1./60.;v=br_velocity(t,v,drive);}
+            if(i){
+                t+=1./60.;
+                double next=br_velocity(t,v,drive);
+                if(t>=.75 && v==next){
+                    /* Constant velocity is monotone. Peak iteration demand
+                       occurs at one endpoint, including a reverse run. */
+                    log=br_drift(log,v/60.,n-i);
+                    iter=br_budget(log,iter);
+                    break;
+                }
+                v=next;
+            }
             log+=v/60.;
             iter=br_budget(log,iter);
         }
         if(br_glide(e))br_project(r,e+B_ANCHOR,e,log,BR_WRITE,br_correction(e,n));
-        br_write(r+50,log);r[52]=iter;r[B_CLOCK]=at;
+        br_write(r+50,log);r[52]=iter;br_move(vessel,r,at);
         return;
     }
     for(unsigned i=0;i<3;i++)r[64+i]=e[B_SEED+i];
-    r[B_CLOCK]=br_first(e);
+    br_move(vessel,r,at);
     br_phase(r,at-br_first(e));
 }
-static inline int br_interior(const BWord *e,BWord at){
-    return br_run(e) && at-br_first(e)>0 && at-br_first(e)<e[B_STEP]-br_first(e);
+static inline int br_interior(const BWord *e,BrTime at){
+    return br_run(e) && at>br_first(e) && at<br_stop(e);
 }
-static inline void br_end(BWord *e,const BWord *r){
+static inline void br_end(BWord *e,const BWord *r,const BWord *v){
     unsigned j=br_flight(e)?50:64;
-    e[B_STEP]=r[B_CLOCK];e[B_STOP]=r[j];e[B_STOP+1]=r[j+1];
+    br_set_stop(e,br_at(v,r));e[B_STOP]=r[j];e[B_STOP+1]=r[j+1];
     if(j==50)e[B_ITER]=r[52];
 }
 static inline BWord br_prefix(BWord *v,const BWord *r){
     BWord next=v[B_REDO];
-    if(!next || !br_interior(v+next,r[B_CLOCK]))return v[B_HEAD];
+    if(!next || !br_interior(v+next,br_at(v,r)))return v[B_HEAD];
     /* A bookmark on an unfinished run already owns this exact prefix.
        Reuse it on a second pin or a fork. Ignore active redo scratch. */
     const BWord *src=v+next;
     for(BWord q=v[B_PIN];q;q=v[q+B_OLDER]){
-        if(v[q+B_SAVED_END]!=r[B_CLOCK] || v[q+B_SAVED_START]!=v[B_START])continue;
-        BWord saved=v[q+B_SAVED_HEAD];
+        if(br_saved_time(v+q,0)!=br_at(v,r) || br_saved_time(v+q,1)!=br_start(v))continue;
+        BWord saved=br_saved(v+q);
         if(!saved)continue;
         const BWord *old=v+saved;
-        if(old[B_MASK+2]!=src[B_MASK+2])continue;
+        if(br_tag(old)!=br_tag(src))continue;
         unsigned j=br_flight(src)?50:64;
         if(j==50){
             if(old[B_ITER]!=r[52])continue;
@@ -269,7 +353,7 @@ static inline BWord br_prefix(BWord *v,const BWord *r){
                 if((old[B_NFIX] || src[B_NFIX]) && br_fixes(old)!=br_fixes(src))continue;
             }
         }
-        if(old[B_STEP]==r[B_CLOCK] && old[B_PARENT]==src[B_PARENT] &&
+        if(br_stop(old)==br_at(v,r) && old[B_PARENT]==src[B_PARENT] &&
            br_first(old)==br_first(src) && old[B_SEED]==src[B_SEED] &&
            old[B_SEED+1]==src[B_SEED+1] && old[B_SEED+2]==src[B_SEED+2] &&
            old[B_STOP]==r[j] && old[B_STOP+1]==r[j+1])return saved;
@@ -279,10 +363,10 @@ static inline BWord br_prefix(BWord *v,const BWord *r){
     for(unsigned i=0;i<size;i++)e[i]=src[i];
     if(br_glide(src)){
         e[B_CORR]=(BWord)(br_fixes(src)-e);
-        while(e[B_NFIX] && (br_fixes(e)[e[B_NFIX]-1]>>1)>r[B_CLOCK]-br_first(e))e[B_NFIX]--;
+        while(e[B_NFIX] && (br_fixes(e)[e[B_NFIX]-1]>>1)>br_at(v,r)-br_first(e))e[B_NFIX]--;
     }
     if(br_flight(src))br_write(e+B_T1,-1.); /* sealed prefix */
-    e[B_FORWARD]=0;br_end(e,r);
+    e[B_FORWARD]=0;br_end(e,r,v);
     v[B_USED]+=size;v[B_EDGES]++;
     return off;
 }
@@ -291,7 +375,7 @@ static inline void br_xor(BWord *r,const BWord *edge){
         if(br_glide(edge)){
             br_project(r,edge+B_ANCHOR,edge,br_read(edge+B_SEED),BR_XOR,0);
             br_project(r,edge+B_ANCHOR,edge,br_read(edge+B_STOP),BR_XOR,
-                       br_correction(edge,edge[B_STEP]-br_first(edge)));
+                       br_correction(edge,(BWord)(br_stop(edge)-br_first(edge))));
         }
         r[50]^=edge[B_SEED]^edge[B_STOP];
         r[51]^=edge[B_SEED+1]^edge[B_STOP+1];
@@ -302,12 +386,12 @@ static inline void br_xor(BWord *r,const BWord *edge){
         r[64]^=edge[B_SEED]^edge[B_STOP];
         r[65]^=edge[B_SEED+1]^edge[B_STOP+1];
         BWord t=edge[B_SEED+2];
-        r[66]^=t^(t+(edge[B_STEP]-br_first(edge)));
+        r[66]^=t^(t+((BWord)(br_stop(edge)-br_first(edge))));
         return;
     }
     unsigned pos=B_DATA;
     for(unsigned k=0;k<3;k++){
-        BWord mask=edge[B_MASK+k];
+        BWord mask=edge[B_MASK+k]&(k==2?7u:0xffffffffu);
         while(mask){
             unsigned j=32*k+(unsigned)__builtin_ctz(mask);
             r[j]^=edge[pos++];
@@ -316,7 +400,7 @@ static inline void br_xor(BWord *r,const BWord *edge){
     }
 }
 /* Only actual differences occupy a child slot. No clock or image history. */
-static inline unsigned br_edge(BWord *v,const BWord *before,const BWord *after){
+static inline unsigned br_edge(BWord *v,const BWord *before,const BWord *after,BrTime when){
     BWord off=v[B_USED],*e=v+off;
     unsigned n=B_DATA;
     e[B_MASK]=e[B_MASK+1]=e[B_MASK+2]=0;
@@ -328,45 +412,52 @@ static inline unsigned br_edge(BWord *v,const BWord *before,const BWord *after){
         }
     }
     if(n==B_DATA)return 0;
-    e[B_STEP]=after[B_CLOCK];e[B_PARENT]=v[B_HEAD];e[B_FORWARD]=0;
+    br_set_stop(e,when);e[B_PARENT]=v[B_HEAD];e[B_FORWARD]=0;
     v[B_HEAD]=off;v[B_USED]+=n;v[B_EDGES]++;
     return off;
 }
-static inline BWord br_save(BWord *v,BWord tip,BWord end,BWord start){
+static inline BWord br_save(BWord *v,BWord tip,BrTime end,BrTime start){
     /* Returning to a named future is allocation-free. */
     for(BWord q=v[B_PIN];q;q=v[q+B_OLDER]){
         const BWord *t=v+q;
-        if(t[B_SAVED_HEAD]==tip && t[B_SAVED_END]==end && t[B_SAVED_START]==start)return q;
+        if(br_saved(t)==tip && br_saved_time(t,0)==end && br_saved_time(t,1)==start)return q;
     }
     BWord off=v[B_USED],*p=v+off;
     p[B_OLDER]=v[B_PIN];p[B_SAVED_HEAD]=tip;
     p[B_SAVED_END]=end;p[B_SAVED_START]=start;
+    if(end!=(int32_t)end || start!=(int32_t)start){
+        p[B_SAVED_HEAD]|=BR_WIDE;
+        p[B_TICKET_SIZE]=br_hi(end);p[B_TICKET_SIZE+1]=br_hi(start);
+        v[B_USED]+=2;
+    }
     v[B_PIN]=off;v[B_PINS]++;v[B_USED]+=B_TICKET_SIZE;
     return off;
 }
 /* A checked capacity preflight happens before any mutation. */
 SS_EXPORT BWord br_visit_need(const BWord *v){return v[B_USED]+B_MAX_NEW;}
 SS_EXPORT BWord br_visit_pin(BWord *v,const BWord *r,BWord capacity){
-    if(capacity<br_visit_need(v)||(int32_t)r[B_CLOCK]<(int32_t)v[B_START])return 0;
-    return br_save(v,br_prefix(v,r),r[B_CLOCK],v[B_START]);
+    if(capacity<br_visit_need(v)||br_at(v,r)<br_start(v))return 0;
+    return br_save(v,br_prefix(v,r),br_at(v,r),br_start(v));
 }
 SS_EXPORT int br_visit_commit(BWord *v,BWord *r,BWord capacity){
     if(capacity<br_visit_need(v))return -1;
     if(r[B_WORDS+B_CLOCK]!=r[B_CLOCK]+1u)return -2;
-    const int prior=(int32_t)r[B_CLOCK]<(int32_t)v[B_START];
-    if(prior||r[B_CLOCK]!=v[B_END]||v[B_REDO])
-        br_save(v,v[B_TIP],v[B_END],v[B_START]);
+    BrTime now=br_at(v,r);
+    if(now>=BR_LIMIT)return -2;
+    const int prior=now<br_start(v);
+    if(prior||br_at(v,r)!=br_tip(v)||v[B_REDO])
+        br_save(v,v[B_TIP],br_tip(v),br_start(v));
     if(prior){
         v[B_HEAD]=0;
         /* Bridge the analytic pre-arrival coordinate to the same origin. */
-        br_edge(v,r+2*B_WORDS,r);
-        v[B_START]=r[B_CLOCK];
+        br_edge(v,r+2*B_WORDS,r,now);
+        v[B_START]=r[B_CLOCK];v[B_HI_START]=v[B_HI_AT];
     }
     if(!prior)v[B_HEAD]=br_prefix(v,r);
-    unsigned delta=br_edge(v,r,r+B_WORDS);
+    unsigned delta=br_edge(v,r,r+B_WORDS,now+1);
     if(delta)br_xor(r,v+delta);
-    r[B_CLOCK]++;
-    v[B_TIP]=v[B_HEAD];v[B_END]=r[B_CLOCK];v[B_REDO]=0;
+    br_move(v,r,br_at(v,r)+1);
+    v[B_TIP]=v[B_HEAD];br_publish(v,r);v[B_REDO]=0;
     return delta!=0;
 }
 /* Called only for an unchanged exact centre and a live one-finger
@@ -375,15 +466,15 @@ SS_EXPORT int br_visit_commit(BWord *v,BWord *r,BWord capacity){
    A zero return leaves every byte of the parent and child untouched. */
 SS_EXPORT int br_visit_flight(BWord *v,BWord *r,BWord capacity,
                                double t,double speed,double drive,double observed){
-    if(capacity<br_visit_need(v) || v[B_REDO] || r[B_CLOCK]!=v[B_END] ||
-       r[B_CLOCK]==0x7fffffffu || r[53]!=0 || !(t>0.) ||
+    if(capacity<br_visit_need(v) || v[B_REDO] || br_at(v,r)!=br_tip(v) ||
+       br_at(v,r)>=BR_LIMIT || r[53]!=0 || !(t>0.) ||
        !(drive>=-9. && drive<=9.) || !(speed>=-9. && speed<=9.) ||
        !(observed>=-1. && observed<=256.))return 0;
     BrPhase x={.d=br_read(r+50)+speed/60.},y={.d=observed};
     if(x.w[0]!=y.w[0] || x.w[1]!=y.w[1] || x.d==br_read(r+50))return 0;
     BWord off=v[B_HEAD],*e=v+off;
-    if(!off || e[B_MASK+2]!=BR_FLIGHT || off+B_FLIGHT_SIZE!=v[B_USED] ||
-       e[B_STEP]!=r[B_CLOCK] || br_read(e+B_DRIVE)!=drive ||
+    if(!off || br_tag(e)!=BR_FLIGHT || off+B_FLIGHT_SIZE!=v[B_USED] ||
+       br_stop(e)!=br_at(v,r) || br_stop(e)-br_first(e)>=0x7fffffff || br_read(e+B_DRIVE)!=drive ||
        br_read(e+B_T1)+1./60.!=t || br_velocity(t,br_read(e+B_V1),drive)!=speed){
         off=v[B_USED];e=v+off;
         e[B_PARENT]=v[B_HEAD];e[B_FORWARD]=0;
@@ -393,9 +484,9 @@ SS_EXPORT int br_visit_flight(BWord *v,BWord *r,BWord capacity,
         v[B_USED]+=B_FLIGHT_SIZE;v[B_EDGES]++;
     }
     br_write(e+B_T1,t);br_write(e+B_V1,speed);
-    r[50]=x.w[0];r[51]=x.w[1];r[52]=br_budget(x.d,r[52]);r[B_CLOCK]++;
-    br_end(e,r);
-    v[B_TIP]=v[B_HEAD]=off;v[B_END]=r[B_CLOCK];
+    r[50]=x.w[0];r[51]=x.w[1];r[52]=br_budget(x.d,r[52]);br_move(v,r,br_at(v,r)+1);
+    br_end(e,r,v);
+    v[B_TIP]=v[B_HEAD]=off;br_publish(v,r);
     return 1;
 }
 /* Reuse the existing proposal bank as the immutable anchor for this
@@ -405,8 +496,8 @@ SS_EXPORT int br_visit_flight(BWord *v,BWord *r,BWord capacity,
 SS_EXPORT int br_visit_steer(BWord *v,BWord *r,BWord capacity,
         double t,double speed,double drive,double x,double y,double base,
         double observed,double mant,int exponent){
-    if(capacity<br_visit_need(v) || v[B_REDO] || r[B_CLOCK]!=v[B_END] ||
-       r[B_CLOCK]==0x7fffffffu || r[53]!=0 || !(t>0.) ||
+    if(capacity<br_visit_need(v) || v[B_REDO] || br_at(v,r)!=br_tip(v) ||
+       br_at(v,r)>=BR_LIMIT || r[53]!=0 || !(t>0.) ||
        !(drive>=-9. && drive<=9.) || !(speed>=-9. && speed<=9.) ||
        !(base>=-64. && base<=32.) || !(x>=-65536. && x<=65536.) ||
        !(y>=-65536. && y<=65536.) || !(observed>=-1. && observed<=256.))return 0;
@@ -425,11 +516,11 @@ SS_EXPORT int br_visit_steer(BWord *v,BWord *r,BWord capacity,
     BWord off=v[B_HEAD],*e=v+off;
     const BWord *origin=r+B_WORDS;
     int extend=off && br_glide(e) && off+B_GLIDE_SIZE+e[B_NFIX]==v[B_USED] &&
-       e[B_STEP]==r[B_CLOCK] && br_read(e+B_DRIVE)==drive &&
+       br_stop(e)==br_at(v,r) && br_read(e+B_DRIVE)==drive &&
        br_read(e+B_T1)+1./60.==t && br_velocity(t,br_read(e+B_V1),drive)==speed &&
        br_read(e+B_X)==x && br_read(e+B_Y)==y && br_read(e+B_BASE)==base;
     if(extend){
-        if(r[B_CLOCK]-br_first(e)>=0x7fffffffu)return 0;
+        if(br_at(v,r)-br_first(e)>=0x7fffffffu)return 0;
         for(unsigned j=0;j<50;j++)if(origin[j]!=e[B_ANCHOR+j])return 0;
     }else{
         off=v[B_USED];e=v+off;
@@ -451,36 +542,39 @@ SS_EXPORT int br_visit_steer(BWord *v,BWord *r,BWord capacity,
     }
     br_write(e+B_T1,t);br_write(e+B_V1,speed);
     for(unsigned j=0;j<50;j++)r[j]=next[j];
-    br_write(r+50,z.d);r[52]=br_budget(z.d,r[52]);r[B_CLOCK]++;
+    br_write(r+50,z.d);r[52]=br_budget(z.d,r[52]);br_move(v,r,br_at(v,r)+1);
     if(correction){
-        BWord ordinal=r[B_CLOCK]-br_first(e);
+        BWord ordinal=(BWord)(r[B_CLOCK]-e[B_MASK]);
         v[v[B_USED]++]=(ordinal<<1)|(correction>0);
         e[B_NFIX]++;
     }
-    br_end(e,r);
-    v[B_TIP]=v[B_HEAD]=off;v[B_END]=r[B_CLOCK];
+    br_end(e,r,v);
+    v[B_TIP]=v[B_HEAD]=off;br_publish(v,r);
     return 1;
 }
 /* Compose a quiet interval in one integer operation at its exact deadline. */
-SS_EXPORT int br_visit_span(BWord *v,BWord *r,BWord n){
-    if(v[B_REDO]||r[B_CLOCK]!=v[B_END]||n>0x7fffffffu-r[B_CLOCK])return 0;
-    r[B_CLOCK]+=n;v[B_END]=r[B_CLOCK];
+SS_EXPORT int br_visit_span(BWord *v,BWord *r,double ticks){
+    if(!br_count(ticks)||v[B_REDO]||br_at(v,r)!=br_tip(v))return 0;
+    BrTime t=br_at(v,r)+(BrTime)ticks;
+    if(t>BR_LIMIT || t-br_start(v)>BR_LIMIT)return 0;
+    br_move(v,r,t);br_publish(v,r);
     return 1;
 }
-SS_EXPORT int br_visit_phase(BWord *v,BWord *r,BWord n,BWord capacity){
-    if(!n||v[B_REDO]||r[B_CLOCK]!=v[B_END]||capacity<br_visit_need(v)||
-       n>0x7fffffffu-r[B_CLOCK])return 0;
+SS_EXPORT int br_visit_phase(BWord *v,BWord *r,double ticks,BWord capacity){
+    if(!br_count(ticks)||!ticks||v[B_REDO]||br_at(v,r)!=br_tip(v)||capacity<br_visit_need(v))return 0;
+    BrTime n=(BrTime)ticks,t=br_at(v,r)+n;
+    if(t>BR_LIMIT || t-br_start(v)>BR_LIMIT)return 0;
     BWord off=v[B_HEAD],*e=v+off;
     /* A ticket, intervening edit or gap seals the old run. */
-    if(!off || e[B_MASK+2]!=BR_RUN || off+B_RUN_SIZE!=v[B_USED] || e[B_STEP]!=r[B_CLOCK]){
+    if(!off || br_tag(e)!=BR_RUN || off+B_RUN_SIZE!=v[B_USED] || br_stop(e)!=br_at(v,r)){
         off=v[B_USED];e=v+off;
         e[B_PARENT]=v[B_HEAD];e[B_FORWARD]=0;
-        e[B_MASK]=r[B_CLOCK];e[B_MASK+1]=0;e[B_MASK+2]=BR_RUN;
+        e[B_MASK]=r[B_CLOCK];e[B_MASK+1]=v[B_HI_AT];e[B_MASK+2]=BR_RUN;
         for(unsigned i=0;i<3;i++)e[B_SEED+i]=r[64+i];
         v[B_USED]+=B_RUN_SIZE;v[B_EDGES]++;
     }
-    br_phase(r,n);br_end(e,r);
-    v[B_TIP]=v[B_HEAD]=off;v[B_END]=r[B_CLOCK];
+    br_phase(r,n);br_move(v,r,t);br_end(e,r,v);
+    v[B_TIP]=v[B_HEAD]=off;br_publish(v,r);
     return 1;
 }
 static inline void br_back(BWord *v,BWord off){
@@ -491,48 +585,49 @@ static inline void br_forward(BWord *v,BWord off){
 }
 /* Jump over quiet clock spans. Touch only the records intersecting
    the requested interval. The forward link is active-path scratch. */
-SS_EXPORT int br_visit_walk(BWord *v,BWord *r,int dir,BWord n){
-    if(dir!=1&&dir!=-1)return -1;
+SS_EXPORT int br_visit_walk(BWord *v,BWord *r,int dir,double ticks){
+    if((dir!=1&&dir!=-1)||!br_count(ticks))return -1;
+    BrTime n=(BrTime)ticks;
     const int back=dir<0;
-    if(n>(back?r[B_CLOCK]-v[B_START]:v[B_END]-r[B_CLOCK]))return -1;
+    if(n>(back?br_at(v,r)-br_start(v):br_tip(v)-br_at(v,r)))return -1;
     int changed=0;
     while(n){
-        BWord at=r[B_CLOCK],off=v[back?B_HEAD:B_REDO],*e=v+off;
+        BrTime at=br_at(v,r);BWord off=v[back?B_HEAD:B_REDO],*e=v+off;
         if(back&&v[B_REDO]&&br_interior(v+v[B_REDO],at)){
             e=v+v[B_REDO];
-            BWord k=at-br_first(e);if(k>n)k=n;
-            br_position(r,e,at-k);n-=k;changed=1;
+            BrTime k=at-br_first(e);if(k>n)k=n;
+            br_position(v,r,e,at-k);n-=k;changed=1;
             continue;
         }
-        if(!off){r[B_CLOCK]+=(BWord)dir*n;break;}
-        BWord edge=back?e[B_STEP]:(br_run(e)?br_first(e):e[B_STEP]-1);
-        BWord gap=back?at-edge:edge-at;
+        if(!off){br_move(v,r,at+dir*n);break;}
+        BrTime edge=back?br_stop(e):(br_run(e)?br_first(e):br_stop(e)-1);
+        BrTime gap=back?at-edge:edge-at;
         if(!back && br_interior(e,at))gap=0;
         if(gap){
-            BWord k=n<gap?n:gap;
-            r[B_CLOCK]+=(BWord)dir*k;n-=k;
+            BrTime k=n<gap?n:gap;
+            br_move(v,r,at+dir*k);n-=k;
             continue;
         }
         changed=1;
         if(br_run(e)){
-            BWord k=back?at-br_first(e):e[B_STEP]-at;
+            BrTime k=back?at-br_first(e):br_stop(e)-at;
             if(k>n)k=n;
-            if(back){br_back(v,off);br_position(r,e,at-k);}
+            if(back){br_back(v,off);br_position(v,r,e,at-k);}
             else{
                 if(br_flight(e)){
-                    if(at+k==e[B_STEP]){
+                    if(at+k==br_stop(e)){
                         if(br_glide(e))br_project(r,e+B_ANCHOR,e,br_read(e+B_STOP),BR_WRITE,
-                                                   br_correction(e,e[B_STEP]-br_first(e)));
-                        r[50]=e[B_STOP];r[51]=e[B_STOP+1];r[52]=e[B_ITER];r[B_CLOCK]=at+k;
-                    }else br_position(r,e,at+k);
-                }else br_phase(r,k);
-                if(r[B_CLOCK]==e[B_STEP])br_forward(v,off);
+                                                   br_correction(e,(BWord)(br_stop(e)-br_first(e))));
+                        r[50]=e[B_STOP];r[51]=e[B_STOP+1];r[52]=e[B_ITER];br_move(v,r,at+k);
+                    }else br_position(v,r,e,at+k);
+                }else{br_phase(r,k);br_move(v,r,at+k);}
+                if(br_at(v,r)==br_stop(e))br_forward(v,off);
             }
             n-=k;
         }else{
             br_xor(r,e);
             if(back)br_back(v,off);else br_forward(v,off);
-            r[B_CLOCK]+=(BWord)dir;n--;
+            br_move(v,r,at+dir);n--;
         }
     }
     return changed;
@@ -551,13 +646,14 @@ SS_EXPORT int br_visit_open(BWord *v,BWord *r,BWord ticket,BWord capacity){
     while(q&&q!=ticket)q=v[q+B_OLDER];
     if(!q)return 0;
     const BWord *p=v+q;
-    if(v[B_TIP]!=p[B_SAVED_HEAD]||v[B_END]!=p[B_SAVED_END]||v[B_START]!=p[B_SAVED_START])
-        br_save(v,v[B_TIP],v[B_END],v[B_START]);
-    v[B_HEAD]=v[B_TIP]=p[B_SAVED_HEAD];v[B_REDO]=0;
+    if(v[B_TIP]!=br_saved(p)||br_tip(v)!=br_saved_time(p,0)||br_start(v)!=br_saved_time(p,1))
+        br_save(v,v[B_TIP],br_tip(v),br_start(v));
+    v[B_HEAD]=v[B_TIP]=br_saved(p);v[B_REDO]=0;
     v[B_START]=p[B_SAVED_START];v[B_END]=p[B_SAVED_END];
+    v[B_HI_START]=br_hi(br_saved_time(p,1));v[B_HI_END]=br_hi(br_saved_time(p,0));
     for(unsigned j=0;j<B_CLOCK;j++)r[j]=r[2*B_WORDS+j];
     for(BWord at=v[B_HEAD];at;at=v[at+B_PARENT])br_xor(r,v+at);
-    r[B_CLOCK]=v[B_END];
+    br_move(v,r,br_tip(v));
     return 1;
 }
 #endif

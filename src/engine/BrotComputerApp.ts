@@ -297,8 +297,8 @@ export class BrotComputerApp implements BrotComputerController {
     const v=this.reserveVisit();
     if(!v.ex.br_visit_open(v.base,v.reg,ticket,v.capacity))return false;
     this.unpackCurrentState(this.curState);
-    this.historyStart=v.meta[5]|0;
-    this.ringHead=this.ringLen=(this.simStep-this.historyStart)>>>0;
+    this.historyStart=(v.meta[9]|0)*4294967296+v.meta[5];
+    this.ringHead=this.ringLen=this.simStep-this.historyStart;
     this.ringRedo=0;
     this.inNegBijection=false;
     this.interactionActiveUntilMs=0;
@@ -590,7 +590,7 @@ export class BrotComputerApp implements BrotComputerController {
     this.metroSeedBase = src[63] >>> 0;
     this.phaseShift = readF64(src, 64);
     this.juliaThetaSteps = src[66] >>> 0;
-    this.simStep = src[67] | 0;
+    this.simStep = this.visit?(this.visit.meta[11]|0)*4294967296+src[67]:(src[67]|0);
   }
 
   /** Commit current mutated logical fields as one exact N2 XOR ring entry and increment simStep. */
@@ -600,7 +600,7 @@ export class BrotComputerApp implements BrotComputerController {
     this.packCurrentState(this.tmpState);
     if(this.dive)this.dive.resident=false;
     if(v.ex.br_visit_commit(v.base,v.reg,v.capacity)<0)throw Error("Brot visit admission failed");
-    this.historyStart=v.meta[5]|0;
+    this.historyStart=(v.meta[9]|0)*4294967296+v.meta[5];
     this.ringHead++;this.ringLen++;
     this.ringRedo=0;this.inNegBijection=false;
     if(invalidate)this.pool.invalidateScene(keepMetroDensity);
@@ -927,6 +927,7 @@ export class BrotComputerApp implements BrotComputerController {
       }
     }
     this.packCurrentState(this.curState);
+    if(this.visit)this.visit.meta[11]=Math.floor(this.simStep/4294967296);
     return true;
   }
 
@@ -962,6 +963,7 @@ export class BrotComputerApp implements BrotComputerController {
     if(this.machineHeld||!this.computer.isCoreReady)return false;
     const n=Math.trunc(steps);
     if(!Number.isSafeInteger(n)||n<=0)return false;
+    if(!Number.isSafeInteger(this.simStep-n))return false;
     const span=Math.min(this.ringLen,n);
     let change=span>0&&this.crossSpan(-1,span);
     if(n>span){
@@ -992,6 +994,8 @@ export class BrotComputerApp implements BrotComputerController {
     if(!Number.isSafeInteger(count)||!count)return;
     if(!this.pointerDown && !this.activePointers.size)this.interactionActiveUntilMs=0;
     if(count<0){this.rewindSteps(-count);return;}
+    if(!Number.isSafeInteger(this.simStep+count) ||
+       !Number.isSafeInteger(this.simStep+count-this.historyStart))return;
     let change=false;
     if(this.inNegBijection&&this.simStep<this.historyStart){
       const span=Math.min(count,this.historyStart-this.simStep);
@@ -1038,6 +1042,7 @@ export class BrotComputerApp implements BrotComputerController {
     };
 
     for (let i = 0; i < STATE_WORDS; i++) mix(this.curState[i]);
+    if((this.simStep|0)!==this.simStep)mix(Math.floor(this.simStep/4294967296));
     if (isMetropolisFamily(this.family)) {
       mix(this.pool.metropolisSamples);
     }
