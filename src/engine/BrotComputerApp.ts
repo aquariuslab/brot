@@ -1,4 +1,3 @@
-import { sizePage } from "./display";
 // Eight-family explorer with Q32.736 gesture anchors and 68-word XOR history.
 // The D12 reference orbit feeds the optical pass and the cutaway reads its state.
 
@@ -348,6 +347,7 @@ export class BrotComputerApp implements BrotComputerController {
     if(!RESUME_ID || !Number.isFinite(this.entryOrigin))return;
     try{
       const state=history.state;
+      if(state?.aqBrotEntry===this.entryOrigin)return;
       if(state!==null && Object.getPrototypeOf(state)!==Object.prototype)return;
       history.replaceState({...state,aqBrotEntry:this.entryOrigin},'');
     }catch(e){console.warn("Brot visit entry unavailable",e);}
@@ -546,7 +546,6 @@ export class BrotComputerApp implements BrotComputerController {
 
   constructor(mount: BrotComputerMount) {
     this.brotCanvas = mount.brotCanvas;
-    sizePage(this.brotCanvas);
     this.computerCanvas = mount.computerCanvas;
     this.hitsDiveHint = mount.hitsDiveHint;
     this.onSnapshot = mount.onSnapshot;
@@ -584,7 +583,6 @@ export class BrotComputerApp implements BrotComputerController {
   }
 
   private readonly handleWindowResize = (): void => {
-    sizePage(this.brotCanvas);
     this.resize();
   };
 
@@ -595,6 +593,7 @@ export class BrotComputerApp implements BrotComputerController {
   setMachineHeld(held: boolean): void {
     if (this.machineHeld === held) return;
     this.machineHeld = held;
+    if(!held)this.claimEntry();
     this.computer.hold(held);
     if (held) {
       this.dive=null;
