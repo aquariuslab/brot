@@ -198,6 +198,10 @@ export class AquariusComputerCore {
     return this.coreEx?.ss_v12_due(performance.now()) ?? 0;
   }
 
+  untilNextTick(): number {
+    return this.coreEx?.ss_v12_until(performance.now()) ?? 4;
+  }
+
   advance(): boolean {
     if (!this.coreEx?.ss_v12_advance()) return false;
     this.tickCount++;

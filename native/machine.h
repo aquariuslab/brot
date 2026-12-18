@@ -18,6 +18,12 @@ SS_EXPORT uint32_t ss_v12_due(double now){
     /* Yield between small groups. Outstanding time remains due. */
     return goal>issued ? (uint32_t)((goal-issued)>4?4:goal-issued) : 0;
 }
+/* Milliseconds to the next native tick. A delayed observer cannot
+ * discard outstanding ticks or advance the clock by reading this port. */
+SS_EXPORT double ss_v12_until(double now){
+    if(frozen_at>=0 || epoch_ms<0) return 0.;
+    return epoch_ms+(double)issued/.060-now;
+}
 SS_EXPORT uint32_t ss_v12_advance(void) {
     if(frozen_at>=0)return 0;
     if(!g_init_done)ss_v12_init();

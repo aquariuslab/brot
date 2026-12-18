@@ -1,6 +1,7 @@
 // Build the high-precision reference once per view, then submit the native optical pass.
 // SIMD workers handle CPU fallback and the two Metropolis families.
 
+import { compileProgram } from "./worldFiles";
 import { NativePlate, type PlateMachine } from "./nativePlate";
 import {
   BIG_WORDS,
@@ -251,6 +252,8 @@ export class SoftspaceBrotPool {
 
   // Reference orbit & BLA state telemetry
   private refCacheKey = "";
+  private refEpoch = 0;
+  private refEscaped = false;
   private refOrbitLenVal = 0;
   private blaNodesVal = 0;
   private blaLevelsVal = 0;
@@ -432,8 +435,8 @@ export class SoftspaceBrotPool {
     this.frameInFlight = false;
     this.settledVal = false;
     this.presentedStageVal = 0;
-    this.presentedWVal = 0;
-    this.presentedHVal = 0;
+    // The old plate is still on screen until the next submission.
+    // Its generation and stage, rather than its size, signal staleness.
     this.restStageDispatched = 0;
     this.lastContentKey = "";
     this.metroNeedsTonemap = false;
@@ -513,12 +516,8 @@ export class SoftspaceBrotPool {
   private async boot(): Promise<void> {
     try {
       const base = typeof document !== "undefined" ? document.baseURI : window.location.href;
-      const wasmUrl = new URL("space/softspace_brot.wasm", base).href;
       const workerUrl = new URL("space/softspace-brot-worker.js", base).href;
-      const resp = await fetch(wasmUrl, { cache: "default" });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const bytes = await resp.arrayBuffer();
-      const mod = await WebAssembly.compile(bytes);
+      const {mod,bytes} = await compileProgram("space/softspace_brot.wasm");
       if (this.disposed) return;
 
       const mainInst = await WebAssembly.instantiate(mod, {});
@@ -662,8 +661,19 @@ export class SoftspaceBrotPool {
 
     let refChanged = false;
     if (usePert && this.mainEx) {
-      const key = `${famIdx}|${input.centerReQ}|${input.centerImQ}|${u[U_MAX_ITER]}|${Math.round(input.log10Zoom * 4)}`;
-      if (key !== this.refCacheKey) {
+      // One orbit serves every pixel in a centered flight. A wider
+      // enclosing disk also bounds the BLA error on all smaller disks.
+      // Round the radius *out* in binary octaves, never to the nearest
+      // zoom. A change of centre always builds a new reference.
+      const bound=8*Math.ceil(dcLog2/8);
+      const key=`${famIdx}|${input.centerReQ}|${input.centerImQ}|${bound}`;
+      const needed=Math.min(REF_MAX_LEN,u[U_MAX_ITER]);
+      // A rewind can restore a lower iteration limit inside the same
+      // octave. A longer reference must not start that frame past its limit.
+      if (key !== this.refCacheKey || needed < this.refOrbitLenVal ||
+          (!this.refEscaped && needed > this.refOrbitLenVal)) {
+        u[U_DC_BOUND_MANT]=1;
+        u[U_DC_BOUND_EXP]=bound;
         q736ToWords(input.centerReQ, this.centerReWords, 0);
         q736ToWords(input.centerImQ, this.centerImWords, 0);
         const mem = this.mainEx.memory.buffer;
@@ -682,6 +692,8 @@ export class SoftspaceBrotPool {
         this.blaBytes.set(
           new Uint8Array(this.mainEx.memory.buffer, this.mainEx.ss_brot_bla_ptr(), BLA_MAX_NODES * BLA_NODE_BYTES),
         );
+        this.refEscaped=this.refOrbitLenVal<refLimit;
+        this.refEpoch++;
         this.refCacheKey = key;
         refChanged = true;
       }
@@ -689,6 +701,7 @@ export class SoftspaceBrotPool {
       u[U_BLA_NODES] = this.blaNodesVal;
       u[U_BLA_LEVELS] = this.blaLevelsVal;
     } else if (!usePert) {
+      this.refCacheKey="";
       this.refOrbitLenVal = 0;
       this.blaNodesVal = 0;
       this.blaLevelsVal = 0;
@@ -1109,11 +1122,12 @@ export class SoftspaceBrotPool {
     if (this.mainEx && this.optics.available && input.family!=="newton" &&
         (input.family==="mandelbrot" || input.log10Zoom<=2.25)) {
       if (this.lastContentKey===contentKey && this.presentedSceneGen===this.sceneGen && this.settledVal) return true;
+      if (this.optics.compiling) return false;
       this.packUniformsAndRef(nativeW,nativeH,input);
       const m=this.mainEx;
       m.ss_plate_refine(Number(refine));
       new Float64Array(m.memory.buffer,m.ss_brot_uniforms_ptr(),UNIFORM_SLOTS).set(this.uniforms);
-      if(this.optics.draw(m,nativeW,nativeH)){
+      if(this.optics.draw(m,nativeW,nativeH,this.refEpoch)){
         this.lastContentKey=contentKey;
         this.activeFrameId=++this.frameSeq;
         this.frameInFlight=false;

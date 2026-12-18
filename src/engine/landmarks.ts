@@ -127,7 +127,7 @@ export function computePixelScaleExp(
 }
 
 // =========================================================================
-// Exact 205-digit verified Misiurewicz spiral coordinates (Newton residual < 1e-350)
+// Misiurewicz spiral coordinates. S7 is the root z9(c) = z7(c) refined to 244 places.
 // =========================================================================
 
 // Seahorse double-spiral M_{24, 2} (|mult| = 1.0789, arg = -14.87 deg)
@@ -138,9 +138,9 @@ const M24_IM =
 
 // Scepter galaxy vortex M_{7, 2} (|mult| = 1.7620, arg = +126.2 deg, self-similar to infinity!)
 const S7_RE =
-  "-1.260362981978614299292280593149293768667172593891226838836410658740377912570233874907186547551360371909338105140596973258100938318611317511086242534926527438912407591673691234539522607721433461897547820141148";
+  "-1.2603629819786142992922805931492937686671725938912268388364106587403779125702338749071865475513603719093381051405969732581009383186113175110862425349265274389124075916736912345395226077214334618975478201411483202402134528262003323445322776357596";
 const S7_IM =
-  "0.3553264757232394845225749193452434694745135820979494532026197399066210241361529388023197015063259877636710141792032820586739562392714961720798393799817653288140247567947523870751570380113094570482753654804790";
+  "0.3553264757232394845225749193452434694745135820979494532026197399066210241361529388023197015063259877636710141792032820586739562392714961720798393799817653288140247567947523870751570380113094570482753654804790202887490026032562811705948779502987";
 
 // Scepter deep spiral M_{5, 2} (|mult| = 1.9056, arg = +122.4 deg)
 const S5_RE =
@@ -421,7 +421,7 @@ export const CURATED_LANDMARKS: Readonly<Record<FractalFamilyId, readonly Landma
 
 export const BIG_LIMBS = 24;
 export const BIG_WORDS = 25; // [0]=sign (0/1), [1..24]=limbs
-const FRAC_BITS = (BIG_LIMBS - 1) * 32; // 736
+export const FRAC_BITS = (BIG_LIMBS - 1) * 32; // 736
 const ONE_Q736 = 1n << BigInt(FRAC_BITS);
 const MASK32 = 0xffffffffn;
 
@@ -471,7 +471,7 @@ export function q736ToDecimalString(q: bigint, fracDigits = 160): string {
   const mag = neg ? -q : q;
   const intPart = mag >> BigInt(FRAC_BITS);
   const fracMag = mag & (ONE_Q736 - 1n);
-  const d = Math.max(6, Math.min(215, fracDigits));
+  const d = Math.max(6, Math.min(224, fracDigits));
   const scaled = (fracMag * (10n ** BigInt(d)) + (ONE_Q736 >> 1n)) >> BigInt(FRAC_BITS);
   const pow10 = 10n ** BigInt(d);
   let finalInt = intPart;

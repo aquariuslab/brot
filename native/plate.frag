@@ -57,25 +57,40 @@ vec3 silver(vec2 z,vec2 deriv,float n){
     rgb=hot*ink+mix(vec3(.075,.095,.36),vec3(.76,.135,.04),w)*glow*(.23+.20*ridge);
   }
   if(u[0].y==3.)rgb=vec3(.7,.86,1.)*(ink*.75+ridge*exp(-.22*d)*.92+glow*.05);
-  // Shade the escape potential itself. Attenuate fine interference
-  // fringes analytically where the potential changes within one pixel.
-  float band=log2(1.+d);
-  float fringe=.5+.5*cos(1.32*nu+.55*band+phase);
-  float sheet=exp(-.11*band*band);
-  float grazing=pow(max(0.,1.-abs(facing-.61)*1.35),6.);
-  float relief=pow(.5+.5*facing,3.);
-  float narrow=exp(-.24*d);
-  vec3 cool=mix(vec3(.006,.024,.089),vec3(.018,.28,.36),fringe);
-  vec3 metal=mix(vec3(.58,.118,.019),vec3(1.42,.73,.265),.12+.88*relief);
-  vec3 silk=mix(cool*.26,metal,smoothstep(.39,.97,fringe)*.73);
+  // A polished, ridged surface over the continuous escape potential.
+  // The distance estimate is in device pixels. Fade the orders as they
+  // approach the sampling frequency, including during the fast pass.
+  float light2=pow(clamp(.5+.5*facing,0.,1.),3.);
   if(u[0].y==1. || u[0].y==0.){
-    vec3 filament=metal*(.95+1.08*relief)*ink+vec3(.98,.8,.53)*narrow*(.07+.32*grazing);
-    vec3 pearl=vec3(.93,.98,1.)*ink*(.56+.8*relief)+vec3(.42,.81,1.)*narrow*.12;
-    vec3 field=(cool*(.22+.58*relief)+silk*(.065+.19*ridge))*glow;
-    field+=mix(vec3(.001,.004,.012),vec3(.003,.009,.016),relief)*(.3+.7*fringe);
-    field+=sheet*(.04+.24*grazing)*(.42+.58*fringe)*vec3(.23,.58,.71);
-    rgb=field+(u[0].y==1.?filament:pearl);
-  }else rgb*=.63+.84*relief+.25*grazing;
+    float t=1.04719755*nu+.37*phase;
+    float fringe=.5+.5*cos(t);
+    float fine=smoothstep(2.,16.,d);
+    float ridgePhase=3.*t+.28*sin(2.*t);
+    float flute=cos(ridgePhase)*fine;
+    float side=dot(normal,vec2(-key.y,key.x));
+    float light=.5+.5*facing;
+    float shear=.5+.5*side;
+    float rise=(.57+.43*flute)*(.35+.65*light);
+    float sky=.5+.5*cos(.52*t+1.2*side);
+    vec3 enamel=mix(vec3(.0011,.004,.012),vec3(.009,.07,.108),sky*sky);
+    vec3 steel=mix(vec3(.015,.042,.12),vec3(.14,.52,.58),shear);
+    vec3 brass=mix(vec3(.29,.051,.009),vec3(1.65,.77,.22),light);
+    vec3 metal=u[0].y==1.?brass:mix(steel,vec3(1.1,1.3,1.5),light);
+    float rim=pow(.5+.5*cos(ridgePhase-.6),12.)*fine;
+    float spec=pow(max(0.,.84*facing+.54*side),14.);
+    float second=pow(max(0.,-.93*facing+.36*side),8.);
+    float relief=rise*rise;
+    float shallow=1./(1.+.033*d);
+    vec3 field=enamel*(.24+.76*rise);
+    field+=steel*(.012+.14*relief+.075*second)*(.28+.72*fringe);
+    field+=metal*(.065*relief+.63*spec)*rim*(.32+.68*shallow);
+    field+=vec3(.28,.52,.72)*second*(.028+.08*rim);
+    float wire=exp(-.16*d);
+    float hot=(.55+.45*w)*(.73+.27*light);
+    vec3 core=metal*(.47*glow+wire*hot)+vec3(1.,.925,.76)*edge*1.1;
+    core+=metal*shallow*shallow*(.025+.33*spec)*hot;
+    rgb=field+core;
+  }else rgb*=.63+.84*light2+.25*pow(max(0.,1.-abs(facing-.61)*1.35),6.);
   return pow(1.-exp(-1.64*max(vec3(0.),rgb)*energy),vec3(.45454545));
 }
 void main(){

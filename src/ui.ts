@@ -95,17 +95,31 @@ export function mountBrotUi(controller: BrotComputerController, mount: BrotUiMou
   const reading=document.createElement("div");
   reading.id="reading";
   dockEl.before(reading);
+  // Only the opening view has a marked eye. Use the canvas coordinate
+  // system here, even when browser controls shorten the visible viewport.
+  const eye=document.createElement("div");
+  eye.id="spiral-eye";
+  eye.setAttribute("aria-hidden","true");
+  eye.textContent="hold to dive";
+  dockEl.before(eye);
+  const dismissEye=()=>{
+    eye.remove();
+    for(const e of ["pointerdown","wheel","keydown"]) window.removeEventListener(e,dismissEye,true);
+  };
+  for(const e of ["pointerdown","wheel","keydown"]) window.addEventListener(e,dismissEye,true);
   let lastRead=-Infinity,details=false;
   function render(s: BrotComputerSnapshot): void {
+    if(eye.isConnected && (s.computerVisible || s.landmarkId!=="mandelbrot_deep_1e35" ||
+      s.log10Zoom!==35.5 || s.timeDirection<0)) dismissEye();
     const now=performance.now();
-    if(now-lastRead>180||details!==s.computerVisible){
+    if(s.paused||now-lastRead>180||details!==s.computerVisible){
       lastRead=now;details=s.computerVisible;
       const line=s.metropolisSamples && s.precisionMode==="metropolis" ? `${s.metropolisSamples.toLocaleString("en-US")} samples` : `${s.zoomLabel}×   ·   ${s.maxIter.toLocaleString("en-US")} iter max`;
       const t=s.simStep;
       const clock=(t<0?"−":"")+Math.abs(t).toLocaleString("en-US")+" steps";
       const raster=s.plateWidth&&s.plateHeight?s.plateWidth+" × "+s.plateHeight:"";
       const cadence=s.fps>0 && !s.paused ? "   ·   "+Math.round(s.fps)+" fps":"";
-      const text=line+(details?"\n"+raster+cadence:"")+(s.timeDirection<0||t<0?"\n"+clock:"");
+      const text=line+(s.diving ? "\n↑ faster   ↓ return" : "")+(details?"\n"+raster+cadence:"")+(s.timeDirection<0||t<0?"\n"+clock:"");
       if(reading.textContent!==text)reading.textContent=text;
     }
     setAttr("computer", "aria-pressed", String(s.computerVisible));
@@ -185,6 +199,7 @@ export function mountBrotUi(controller: BrotComputerController, mount: BrotUiMou
   return {
     render,
     dispose(): void {
+      dismissEye();
       reading.remove();
       dockEl.removeEventListener("click", onClick);
       window.removeEventListener("keydown", onKey);

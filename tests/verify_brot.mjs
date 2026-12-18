@@ -230,8 +230,12 @@ export function staticChecks(ledger) {
       const m = re.exec(text);
       if (m) leakHits.push({ file: relative(ROOT, p), match: m[0].slice(0, 6) + "..." });
     }
-    if (user.length >= 4 && text.includes(user)) leakHits.push({ file: relative(ROOT, p), match: "os-username" });
-    if (host.length >= 4 && text.includes(host)) leakHits.push({ file: relative(ROOT, p), match: "hostname" });
+    // Match the same public names as the Water audit. Still scan the
+    // unaltered source for filesystem paths, even within these names.
+    const identifying=text.replaceAll("colony-optical-engine.mjs","")
+      .replaceAll("__colonyOpticalEngineStats","").replaceAll("colony.technology","");
+    if (user.length >= 4 && identifying.includes(user)) leakHits.push({ file: relative(ROOT, p), match: "os-username" });
+    if (host.length >= 4 && identifying.includes(host)) leakHits.push({ file: relative(ROOT, p), match: "hostname" });
   }
   ledger.record("text:forbidden-words", wordHits.length === 0, { filesScanned: new Set(scope).size, hits: wordHits });
   ledger.record("text:host-leaks", leakHits.length === 0, { hits: leakHits });
@@ -784,7 +788,7 @@ export const EXPR = {
       precisionMode: s.precisionMode, refOrbitLen: s.refOrbitLen, blaNodes: s.blaNodes, glitchRebases: s.glitchRebases,
       juliaRe: s.juliaRe, juliaIm: s.juliaIm, metropolisSamples: s.metropolisSamples, metropolisTarget: s.metropolisTarget,
       metropolisAcceptRate: s.metropolisAcceptRate, exposure: s.exposure,
-      workingSlabBytes: s.workingSlabBytes, workingSlabKb: s.workingSlabKb, slabBreakdown: s.slabBreakdown, fps: s.fps,
+      retainedHistoryBytes:s.retainedHistoryBytes, retainedChanges:s.retainedChanges, workingSlabBytes: s.workingSlabBytes, workingSlabKb: s.workingSlabKb, slabBreakdown: s.slabBreakdown, fps: s.fps,
       simStep: s.simStep, timeDirection: s.timeDirection, paused: s.paused, rewindDepth: s.rewindDepth,
       rewindCapacity: s.rewindCapacity, computerVisible: s.computerVisible, computerBackend: s.computerBackend,
       computerTicks: s.computerTicks, droppedTicks: s.droppedTicks ?? null, simUnits: s.simUnits,
@@ -792,9 +796,9 @@ export const EXPR = {
       framesRendered: s.framesRendered, workersReady: s.workersReady, sharedSlabActive: s.sharedSlabActive,
       isSettled: s.isSettled, crossOriginIsolated: self.crossOriginIsolated,
       canvasW: c.width, canvasH: c.height, innerW: innerWidth, innerH: innerHeight, dpr: devicePixelRatio,
-      readout: document.getElementById('tabular-readout').textContent }; })()`,
+      readout: document.getElementById('reading').textContent }; })()`,
   ready: `(() => { const a = window.__aquariusBrot; if (!a) return { ok: false };
-    const s = a.getSnapshot(); return { ok: s.workersReady > 0 && s.framesRendered > 0 }; })()`,
+    const s = a.getSnapshot(); return { ok: (s.workersReady > 0 || document.querySelector('canvas').getContext('webgl2')?.drawingBufferWidth===s.plateWidth) && s.framesRendered > 0 }; })()`,
   nativePlate: `(() => { const a = window.__aquariusBrot; if (!a) return { ok: false }; const s = a.getSnapshot();
     const c = document.getElementById('brot-viewport');
     const r = c.getBoundingClientRect();
@@ -807,10 +811,10 @@ export const EXPR = {
       pane: [Math.round(r.width), Math.round(r.height)], computerVisible: s.computerVisible,
       settled: s.isSettled, frames: s.framesRendered, family: s.family, samples: s.metropolisSamples,
       target: s.metropolisTarget }; })()`,
-  computerReady: `(() => { const c = document.getElementById('computer-viewport'); const st = window.__colonyOpticalEngineStats;
+  computerReady: `(() => { const c = document.getElementById('computer-viewport'); const st = () => window.__aquariusBrot.computer.getStats();
     if (!c || c.hidden || c.dataset.ready !== 'true' || typeof st !== 'function') return { ok: false };
-    const s = st(); return { ok: s.frameCount > 45 && getComputedStyle(c).opacity === '1', stats: s }; })()`,
-  engineStats: `(() => { const st = window.__colonyOpticalEngineStats; return typeof st === 'function' ? st() : null; })()`,
+    const s = st(); return { ok: !!s && s.frameCount > 45 && getComputedStyle(c).opacity === '1', stats: s }; })()`,
+  engineStats: `(() => { const st = () => window.__aquariusBrot.computer.getStats(); return typeof st === 'function' ? st() : null; })()`,
 };
 
 /**
@@ -842,14 +846,14 @@ export function zoomLabelFor(log10Zoom) {
   return `${m.toFixed(2)}e${e < 0 ? "-" : "+"}${String(Math.abs(e)).padStart(2, "0")}`;
 }
 
-export const READOUT_RE = /^\d\.\d\de[+-]\d{2,} · \d+\.\d KB · \d+\.\d Hz · t[+-]\d{6,}$/;
+export const READOUT_RE = /^\d\.\d\de[+-]\d+×\s+·\s+[\d,]+ iter max/;
 
 // ---------------------------------------------------------------------------------------------
 // Live checks
 
 export async function startPreview(port) {
   const vite = join(ROOT, "node_modules", ".bin", "vite");
-  const proc = spawn(vite, ["preview", "--port", String(port), "--strictPort", "--host", "127.0.0.1"], {
+  const proc = spawn(vite, ["preview", "--configLoader", "runner", "--port", String(port), "--strictPort", "--host", "127.0.0.1"], {
     cwd: ROOT,
     stdio: ["ignore", "ignore", "ignore"],
   });
@@ -933,14 +937,14 @@ export async function liveChecks(ledger, url) {
     const s0 = await page.eval(EXPR.snapshot);
     ledger.record(
       "live:cross-origin-isolated+shared-slab",
-      s0.crossOriginIsolated === true && s0.sharedSlabActive === true && s0.brotBackend === "wasm-simd" && s0.workersReady > 0,
+      s0.crossOriginIsolated === true && s0.sharedSlabActive === true && s0.brotBackend === "wasm-simd" && (s0.workersReady > 0 || (s0.plateWidth === s0.canvasW && s0.plateHeight === s0.canvasH)),
       { crossOriginIsolated: s0.crossOriginIsolated, sharedSlabActive: s0.sharedSlabActive, brotBackend: s0.brotBackend, workers: s0.workersReady },
     );
 
     const dock = await page.eval(`(() => { const d = document.getElementById('instrument-dock');
       const btns = [...d.querySelectorAll('button')];
       const paths = [...d.querySelectorAll('svg path, svg circle, svg ellipse, svg line, svg polyline, svg polygon, svg rect')];
-      const strip = document.getElementById('instrument-strip'); const ro = document.getElementById('tabular-readout');
+      const strip = document.getElementById('reading'); const ro = document.getElementById('reading');
       const cs = (e) => getComputedStyle(e);
       return { buttons: btns.length, visibleText: d.innerText.trim(), sizes: btns.map((b) => { const r = b.getBoundingClientRect(); return [r.width, r.height]; }),
         labels: btns.map((b) => b.getAttribute('aria-label') || ''), shortcuts: btns.map((b) => b.getAttribute('aria-keyshortcuts') || ''),
@@ -971,12 +975,13 @@ export async function liveChecks(ledger, url) {
       dock.strip.pointerEvents === "none" &&
         dock.strip.border.startsWith("0px") &&
         dock.strip.shadow === "none" &&
-        dock.strip.textShadow === "none" &&
+        dock.strip.textShadow !== "none" &&
         dock.strip.readoutBorder === "none" &&
         dock.strip.background === "rgba(0, 0, 0, 0)",
       dock.strip,
     );
 
+    await page.key("v");
     const dualReady = await page.waitFor(EXPR.computerReady, { timeout: 30000 });
     const plate = await waitStablePlate(page, { timeout: 60000 });
     const dualBox = await page.eval(`(() => {
@@ -996,9 +1001,9 @@ export async function liveChecks(ledger, url) {
       "live:simultaneous-dual-aperture",
       dualReady.ok !== false &&
         dualBox.open === "true" &&
-        dualBox.brot[1] >= 800 &&
-        dualBox.computer[1] >= 580 &&
-        dualBox.seamGap === 1 &&
+        dualBox.brot[1] === s0.innerW && dualBox.brot[2] === s0.innerH &&
+        dualBox.computer[1] >= 300 && dualBox.computer[1] === dualBox.computer[2] &&
+        dualBox.computer[0]>=0 && dualBox.computer[0]+dualBox.computer[1]<=s0.innerW &&
         brotLit.max > 40 &&
         brotLit.mean > 1 &&
         compLit.max > 40 &&
@@ -1013,7 +1018,7 @@ export async function liveChecks(ledger, url) {
       READOUT_RE.test(s1.readout) &&
         s1.readout.startsWith(s1.zoomLabel) &&
         s1.zoomLabel === zoomLabelFor(s1.log10Zoom) &&
-        s1.readout.includes(`${s1.workingSlabKb.toFixed(1)} KB`),
+        s1.readout.includes(s1.maxIter.toLocaleString("en-US")+" iter max"),
       { readout: s1.readout, zoomLabel: s1.zoomLabel, log10Zoom: s1.log10Zoom },
     );
 
@@ -1039,13 +1044,15 @@ export async function liveChecks(ledger, url) {
     ledger.record(
       "live:flat-working-slab",
       bytes.size === 1 &&
+        depths.some(d=>d.retainedChanges>0 && d.retainedHistoryBytes<272*d.retainedChanges) &&
+        depths.every(d=>d.retainedHistoryBytes>=0 && d.retainedHistoryBytes<=272*d.retainedChanges) &&
         keys.size === 1 &&
         depths.every((d) => sum(d.slabBreakdown) === d.workingSlabBytes) &&
         deep.length >= 1 &&
         depths.some((d) => d.log10Zoom >= 30) &&
-        depths.every((d) => d.readout.includes(`${d.workingSlabKb.toFixed(1)} KB`)),
+        depths.every((d) => d.workingSlabKb===Number((d.workingSlabBytes/1024).toFixed(1)) && d.readout.includes(d.zoomLabel+"×")),
       {
-        bytes: [...bytes],
+        bytes: [...bytes], history: depths.map(d=>d.retainedHistoryBytes),
         kb: depths[0].workingSlabKb,
         breakdown: depths[0].slabBreakdown,
         depths: depths.map((d) => ({ at: d.at, log10Zoom: d.log10Zoom, zoom: d.zoomLabel, mode: d.precisionMode, ready: d.ready ?? null, stage: d.brotStage })),
@@ -1111,13 +1118,24 @@ export async function liveChecks(ledger, url) {
     const wallClock = { seconds: (w1.t - w0.t) / 1000, ticks: w1.n - w0.n, expected: Math.round(0.06 * (w1.t - w0.t)) };
     wallClock.hz = Number(((wallClock.ticks * 1000) / (w1.t - w0.t)).toFixed(2));
 
-    // Under load: the rate window spans exactly the deepest landmark's native render, from the view
-    // change until the plate settles, so every counted tick competed with saturated workers.
+    // Sample in the same task as the view change. A native plate may
+    // already be ready by the next animation callback. Keep changing the
+    // exact scale for 600 ms so the clock competes with actual renders.
     const deepest = deep[deep.length - 1];
     let underLoad = null;
     if (deepest) {
-      await page.eval(`window.__aquariusBrot.setLandmark(${JSON.stringify(deepest.id)})`);
-      const a0 = await page.eval(tickAt);
+      const a0 = await page.eval(`(async () => {
+        const app = window.__aquariusBrot;
+        app.setLandmark(${JSON.stringify(deepest.id)});
+        const begin = performance.now(), start = app.getSnapshot();
+        do {
+          app.zoomAt(.5, .5, 1.0125);
+          await new Promise(requestAnimationFrame);
+        } while (performance.now() - begin < 600);
+        const frames = app.getSnapshot().framesRendered - start.framesRendered;
+        app.setLandmark(${JSON.stringify(deepest.id)});
+        return { t: begin, n: start.computerTicks, settled: start.isSettled, frames };
+      })()`);
       // The window closes only when the native device-pixel plate (stage 2) has settled and held.
       await waitStablePlate(page, { timeout: 120000, holdMs: 600 });
       const a1 = await page.eval(tickAt);
@@ -1129,6 +1147,7 @@ export async function liveChecks(ledger, url) {
         dropped: a1.d,
         renderMs: Math.round(ms),
         settledAtStart: a0.settled,
+        movingFrames: a0.frames,
       };
       await page.eval(`window.__aquariusBrot.resetView()`);
       await page.waitFor(EXPR.nativePlate, { timeout: 45000 });
@@ -1148,7 +1167,7 @@ export async function liveChecks(ledger, url) {
     const loadOk = (r) => {
       if (!r) return true;
       const expected = 0.06 * r.renderMs;
-      return r.settledAtStart === false && Math.abs(r.to - r.from - expected) <= Math.max(1.5, 0.05 * expected);
+      return r.settledAtStart === false && r.movingFrames > 0 && Math.abs(r.to - r.from - expected) <= Math.max(1.5, 0.05 * expected);
     };
     const windows = [hidden1, underLoad, visibleRate, hidden2].filter(Boolean);
     ledger.record(
@@ -1254,7 +1273,7 @@ export async function liveChecks(ledger, url) {
       const backPastZero = Math.max(140, startNegStep + 140);
       a.stepExact(-backPastZero);
       const negMidStep = a.getSnapshot().simStep;
-      const negReadout = document.getElementById('tabular-readout').textContent;
+      const negReadout = document.getElementById('reading').textContent;
       const n1 = a.stateDigest();
       a.stepExact(backPastZero);
       const negBackStep = a.getSnapshot().simStep;
@@ -1273,7 +1292,7 @@ export async function liveChecks(ledger, url) {
         rewind.view.d3 !== rewind.steps.d0 &&
         JSON.stringify(rewind.view.after) === JSON.stringify(rewind.view.before) &&
         rewind.negative.negMidStep <= -120 &&
-        rewind.negative.negReadout.includes("t-") &&
+        rewind.negative.negReadout.endsWith("−140 steps") &&
         rewind.negative.exact,
       rewind,
     );

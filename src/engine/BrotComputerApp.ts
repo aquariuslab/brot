@@ -1,3 +1,4 @@
+import { sizePage } from "./display";
 // Eight-family explorer with Q32.736 gesture anchors and 68-word XOR history.
 // The D12 reference orbit feeds the optical pass and the cutaway reads its state.
 
@@ -14,6 +15,7 @@ import {
 } from "./computerCore";
 import {
   BIG_WORDS,
+  FRAC_BITS,
   CURATED_LANDMARKS,
   FAMILY_ORDER,
   PALETTE_ORDER,
@@ -57,6 +59,7 @@ export interface BrotComputerSnapshot {
   readonly centerRe: string;
   readonly centerIm: string;
   readonly log10Zoom: number;
+  readonly diving: boolean;
   readonly zoomLabel: string; // e.g. "1.00e+00", "2.40e+18", "3.16e+35"
   readonly maxIter: number;
   readonly precisionMode: "double" | "perturbation_bla" | "metropolis";
@@ -72,6 +75,9 @@ export interface BrotComputerSnapshot {
 
   /** Honest literal byte sum of live interior working Softspace slabs (0 B growth across zoom). */
   readonly workingSlabBytes: number;
+  /** XOR payload only, excludes the JS Map and allocation headers. */
+  readonly retainedHistoryBytes: number;
+  readonly retainedChanges: number;
   readonly workingSlabKb: number;
   readonly slabBreakdown: Readonly<Record<string, number>>;
   readonly fps: number;
@@ -171,7 +177,8 @@ export interface BrotComputerController {
 const STATE_WORDS = 68;
 
 const MIN_LOG10_ZOOM = -0.6;
-const MAX_LOG10_ZOOM = 155.0;
+// Keep 32 guard bits below the distance between adjacent device pixels.
+const PIXEL_GUARD_BITS = 32;
 
 const F64_PACK_BUF = new ArrayBuffer(8);
 const F64_PACK_VIEW = new Float64Array(F64_PACK_BUF);
@@ -242,9 +249,40 @@ export class BrotComputerApp implements BrotComputerController {
   private readonly tmpState = new Uint32Array(STATE_WORDS);
   private readonly changes=new Map<number,Uint32Array>();
   private readonly delta=new Uint32Array(STATE_WORDS);
+  private retainedHistoryBytes = 0;
+  // One bitmap word per 32 logical words. Dense changes keep the original
+  // layout. Record length makes the formats disjoint, including word 67.
+  private encodeChange(): Uint32Array {
+    const words = this.delta;
+    const masks = (words.length + 31) >>> 5;
+    let count = masks;
+    for (const word of words) if (word) count++;
+    if (count >= words.length) return words.slice();
+    const packed = new Uint32Array(count);
+    let cursor = masks;
+    for (let i = 0; i < words.length; i++) {
+      if (!words[i]) continue;
+      packed[i >>> 5] |= 1 << (i & 31);
+      packed[cursor++] = words[i];
+    }
+    return packed;
+  }
+  private decodeChange(record: Uint32Array): Uint32Array {
+    if (record.length === STATE_WORDS) return record;
+    const masks = (STATE_WORDS + 31) >>> 5;
+    let cursor = masks;
+    this.delta.fill(0);
+    for (let i = 0; i < masks; i++) {
+      for (let mask = record[i]; mask; mask &= mask - 1) {
+        const index = i * 32 + 31 - Math.clz32(mask & -mask);
+        this.delta[index] = record[cursor++];
+      }
+    }
+    return this.delta;
+  }
   private crossChange(dir:1|-1):boolean {
     const change=this.changes.get(this.ringHead);
-    if(change)return this.pool.transition(this.curState,null,change,0);
+    if(change)return this.pool.transition(this.curState,null,this.decodeChange(change),0);
     this.curState[67]=(this.curState[67]+dir)>>>0;
     return false;
   }
@@ -270,6 +308,13 @@ export class BrotComputerApp implements BrotComputerController {
   private interactionActiveUntilMs = 0;
   private pinch: { re: bigint; im: bigint; log: number; distance: number } | null = null;
   private tap: { x: number; y: number; t: number } | null = null;
+  private dive: { anchor: {re: bigint; im: bigint; log: number};
+    x: number; y: number; originPx: number; targetX: number; previousLog: number;
+    speed: number; elapsed: number } | null = null;
+  private precisionLimit(): number {
+    const p=computePixelScaleExp(this.family,this.cssW,this.cssH,this.backingH,0);
+    return (Math.log2(p.mant)+p.exp+FRAC_BITS-PIXEL_GUARD_BITS)*Math.LOG10E*Math.LN2;
+  }
 
   // 60 Hz fixed-timestep loop & FPS metrology
   private rafId = 0;
@@ -285,6 +330,7 @@ export class BrotComputerApp implements BrotComputerController {
 
   constructor(mount: BrotComputerMount) {
     this.brotCanvas = mount.brotCanvas;
+    sizePage(this.brotCanvas);
     this.computerCanvas = mount.computerCanvas;
     this.onSnapshot = mount.onSnapshot;
 
@@ -292,8 +338,9 @@ export class BrotComputerApp implements BrotComputerController {
     this.computer = new AquariusComputerCore(this.computerCanvas);
     this.pool.onMachine = (ex,mod,bytes) => this.computer.bindMachine(ex,mod,bytes);
 
-    // Open inside the double spiral. Reset restores the entire set.
-    this.applyLandmarkFields(CURATED_LANDMARKS.mandelbrot[2], 2);
+    // The two S7 landmarks share a single M(7,2) centre. Begin at the
+    // wider one so holding the spiral can reach the other continuously.
+    this.applyLandmarkFields(CURATED_LANDMARKS.mandelbrot[3], 3);
     this.packCurrentState(this.curState);
     this.ringHead = 0;
     this.ringLen = 0;
@@ -306,9 +353,11 @@ export class BrotComputerApp implements BrotComputerController {
       this.resizeObserver.observe(this.computerCanvas);
     }
     window.addEventListener("resize", this.handleWindowResize, { passive: true });
+    window.visualViewport?.addEventListener("resize", this.handleWindowResize, { passive: true });
   }
 
   private readonly handleWindowResize = (): void => {
+    sizePage(this.brotCanvas);
     this.resize();
   };
 
@@ -321,6 +370,7 @@ export class BrotComputerApp implements BrotComputerController {
     this.machineHeld = held;
     this.computer.hold(held);
     if (held) {
+      this.dive=null;
       this.tap=null;
       this.pinch=null;
       this.activePointers.clear();
@@ -331,6 +381,13 @@ export class BrotComputerApp implements BrotComputerController {
   private worldTimer = 0;
   private readonly runMachine = (): void => {
     if (!this.running || this.disposed) return;
+    this.advanceDue();
+    // The clock owns its next deadline even if the aperture is hidden.
+    const delay=this.machineHeld ? 32 : Math.ceil(this.computer.untilNextTick());
+    this.worldTimer=window.setTimeout(this.runMachine, Math.max(0, delay));
+  };
+
+  private advanceDue(): void {
     const pending = this.machineHeld ? 0 : this.computer.due();
     for (let i=0; i<pending; i++) {
       if (!this.computer.advance()) break;
@@ -339,11 +396,38 @@ export class BrotComputerApp implements BrotComputerController {
       if (this.family==="mandelbrot" && this.tap && !this.pointerShift && this.activePointers.size===1 &&
           performance.now()-this.tap.t>380) {
         const rect=this.brotCanvas.getBoundingClientRect();
-        const x=(this.tap.x-rect.left)/rect.width,y=(this.tap.y-rect.top)/rect.height;
-        const ramp=Math.min(1,(performance.now()-this.tap.t-380)/410);
+        const [finger]=this.activePointers.values();
+        if (!this.dive) {
+          const x=(this.tap.x-rect.left)/rect.width, y=(this.tap.y-rect.top)/rect.height;
+          // The eye of the spiral has a finger-sized target. Elsewhere
+          // take the exact point touched. Sample the anchor only once.
+          const s7=CURATED_LANDMARKS.mandelbrot[3];
+          const eye=Math.hypot((x-.5)*rect.width,(y-.5)*rect.height)<=24 &&
+            this.centerReQ===decimalStringToQ736(s7.centerRe) &&
+            this.centerImQ===decimalStringToQ736(s7.centerIm);
+          const u=eye ? .5 : x, v=eye ? .5 : y;
+          this.dive={anchor:this.pointAt(u,v),x:u,y:v,targetX:u,
+            originPx:eye ? rect.left+rect.width/2 : this.tap.x,
+            previousLog:this.log10Zoom,speed:0,elapsed:0};
+        }
+        const d=this.dive;
+        d.elapsed+=1/60;
+        const downRoom=Math.min(rect.bottom,window.visualViewport?.height ?? innerHeight)-this.tap.y;
+        const travel=Math.max(90,rect.height*.22);
+        const slide=(this.tap.y-finger.y)/(finger.y<=this.tap.y ? travel :
+          Math.max(24,Math.min(travel,downRoom*.62)));
+        const gain=Math.min(1,d.elapsed/.75);
+        const target=Math.min(9,Math.max(-9,3.6+8*slide))*gain;
+        d.speed+=(target-d.speed)*.18;
+        // Translate in CSS pixels before the one normalization used
+        // by picking. Dividing twice gives a different deep coordinate.
+        const targetPx=finger.x+(d.originPx-this.tap.x);
+        const x=d.targetX=Math.max(0,Math.min(1,(targetPx-rect.left)/rect.width));
+        d.previousLog=this.log10Zoom;
+        const log=Math.min(this.precisionLimit(),Math.max(MIN_LOG10_ZOOM,this.log10Zoom+d.speed/60));
         this.interactionActiveUntilMs=performance.now()+80;
         this.timeDirection=1;
-        this.zoomAt(x,y,Math.exp(.024*ramp));
+        this.placePoint(d.anchor,x,d.y,10**(log-d.anchor.log));
         continue;
       }
       if (this.paused) continue;
@@ -365,9 +449,7 @@ export class BrotComputerApp implements BrotComputerController {
         this.commitStateOp(false);
       }
     }
-    // Yield to input between batches. The native clock retains any outstanding work.
-    this.worldTimer = window.setTimeout(this.runMachine, pending === 4 ? 0 : this.machineHeld ? 25 : 4);
-  };
+  }
 
   start(): void {
     if (this.running || this.disposed) return;
@@ -395,6 +477,7 @@ export class BrotComputerApp implements BrotComputerController {
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     window.removeEventListener("resize", this.handleWindowResize);
+    window.visualViewport?.removeEventListener("resize", this.handleWindowResize);
     this.pool.dispose();
     this.computer.dispose();
   }
@@ -485,8 +568,18 @@ export class BrotComputerApp implements BrotComputerController {
   private commitStateOp(invalidate = true, keepMetroDensity = false): void {
     this.simStep += 1;
     this.packCurrentState(this.tmpState);
-    if(this.ringRedo)for(const k of this.changes.keys())if(k>=this.ringHead)this.changes.delete(k);
-    if(this.pool.transition(this.curState,this.tmpState,this.delta,0))this.changes.set(this.ringHead,this.delta.slice());
+    if (this.ringRedo) {
+      for (const [step, record] of this.changes) {
+        if (step < this.ringHead) continue;
+        this.retainedHistoryBytes -= record.byteLength;
+        this.changes.delete(step);
+      }
+    }
+    if (this.pool.transition(this.curState, this.tmpState, this.delta, 0)) {
+      const record = this.encodeChange();
+      this.changes.set(this.ringHead, record);
+      this.retainedHistoryBytes += record.byteLength;
+    }
     this.ringHead++;
     this.ringLen++;
     this.ringRedo = 0;
@@ -632,7 +725,7 @@ export class BrotComputerApp implements BrotComputerController {
       this.centerImQ = decimalStringToQ736(params.centerIm);
     }
     if (typeof params.log10Zoom === "number" && Number.isFinite(params.log10Zoom)) {
-      this.log10Zoom = Math.max(MIN_LOG10_ZOOM, Math.min(MAX_LOG10_ZOOM, params.log10Zoom));
+      this.log10Zoom = Math.max(MIN_LOG10_ZOOM, Math.min(this.precisionLimit(), params.log10Zoom));
     }
     if (typeof params.maxIter === "number" && Number.isFinite(params.maxIter)) {
       this.maxIter = Math.max(32, Math.min(100_000, Math.round(params.maxIter)));
@@ -677,7 +770,7 @@ export class BrotComputerApp implements BrotComputerController {
 
   private placePoint(anchor: { re: bigint; im: bigint; log: number }, x: number, y: number, scale: number) {
     if (this.machineHeld || !this.computer.isCoreReady) return;
-    const nextZoom = Math.max(MIN_LOG10_ZOOM, Math.min(MAX_LOG10_ZOOM, anchor.log + Math.log10(scale)));
+    const nextZoom = Math.max(MIN_LOG10_ZOOM, Math.min(this.precisionLimit(), anchor.log + Math.log10(scale)));
     const [dx, dy] = this.offsetAt(x, y, nextZoom);
     const re = anchor.re - dx, im = anchor.im - dy;
     if (re === this.centerReQ && im === this.centerImQ && nextZoom === this.log10Zoom) return;
@@ -687,7 +780,8 @@ export class BrotComputerApp implements BrotComputerController {
     this.log10Zoom = nextZoom;
     if (!isMetropolisFamily(this.family) && this.family !== "newton") {
       // Smoothly scale iteration ceiling with zoom depth so filaments stay rich at deep zoom
-      const adaptiveIter = Math.min(100_000, Math.max(512, Math.round(512 + Math.max(0, nextZoom) * 80)));
+      const adaptiveIter = Math.min(100_000, Math.max(512,
+        256*Math.ceil((512+Math.max(0,nextZoom)*80)/256)));
       if (adaptiveIter > this.maxIter) this.maxIter = adaptiveIter;
     }
     this.canonicalCenterStrings();
@@ -896,7 +990,8 @@ export class BrotComputerApp implements BrotComputerController {
       ...compSlab,
       ...poolSlab,
       n2CurrentState: this.curState.byteLength,
-      n2XorRing: (1+this.changes.size)*this.delta.byteLength,
+      n2NextState: this.tmpState.byteLength,
+      n2XorScratch: this.delta.byteLength,
     };
     let workingSlabBytes = 0;
     for (const v of Object.values(slabBreakdown)) workingSlabBytes += v;
@@ -920,6 +1015,7 @@ export class BrotComputerApp implements BrotComputerController {
       centerRe: this.centerReStr,
       centerIm: this.centerImStr,
       log10Zoom: this.log10Zoom,
+      diving: this.dive!==null,
       zoomLabel: formatZoomLabel(this.log10Zoom),
       maxIter: this.maxIter,
       precisionMode,
@@ -934,6 +1030,8 @@ export class BrotComputerApp implements BrotComputerController {
       exposure: Number(this.exposure.toFixed(3)),
 
       workingSlabBytes,
+      retainedHistoryBytes: this.retainedHistoryBytes,
+      retainedChanges: this.changes.size,
       workingSlabKb: Number((workingSlabBytes / 1024).toFixed(1)),
       slabBreakdown,
       fps: Number(this.measuredFps.toFixed(1)),
@@ -969,6 +1067,20 @@ export class BrotComputerApp implements BrotComputerController {
     if (this.onSnapshot) {
       this.onSnapshot(this.getSnapshot());
     }
+  }
+
+  /** Evaluate the actual complex coordinate at display time between
+   * two committed machine steps. The shader receives a new orbit and
+   * pixel scale, never a stretched copy of the previous image. */
+  private displayInput(isInteractive: boolean, isAnimating: boolean): BrotFrameInput {
+    const input=this.buildFrameInput(isInteractive,isAnimating);
+    const d=this.dive;
+    if (!d || this.family!=="mandelbrot" || d.previousLog===this.log10Zoom) return input;
+    const remaining=Math.min(1,Math.max(0,this.computer.untilNextTick()*.06));
+    const log=this.log10Zoom+(d.previousLog-this.log10Zoom)*remaining;
+    const [dx,dy]=this.offsetAt(d.targetX,d.y,log);
+    const re=d.anchor.re-dx, im=d.anchor.im-dy;
+    return {...input, centerReQ:re,centerImQ:im,log10Zoom:log};
   }
 
   private buildFrameInput(isInteractive: boolean, isAnimating = false): BrotFrameInput {
@@ -1020,6 +1132,7 @@ export class BrotComputerApp implements BrotComputerController {
     this.pointerShift = e.shiftKey;
     try { this.brotCanvas.setPointerCapture(e.pointerId); } catch { /* synthetic event */ }
     if (this.activePointers.size === 2) {
+      this.dive = null;
       this.tap = null;
       this.lastClickMs = -Infinity;
       const p = this.pair();
@@ -1038,8 +1151,10 @@ export class BrotComputerApp implements BrotComputerController {
       this.placePoint(this.pinch, p.x, p.y, Math.max(1, p.distance) / this.pinch.distance);
       return;
     }
+    if (this.dive) return;
     if (this.tap) {
-      if (Math.hypot(e.clientX - this.tap.x, e.clientY - this.tap.y) < 3) return;
+      if (Math.hypot(e.clientX - this.tap.x, e.clientY - this.tap.y) < (e.pointerType === "touch" ? 6 : 3)) return;
+      this.dive = null;
       this.tap = null;
       this.lastClickMs = -Infinity;
     }
@@ -1080,6 +1195,7 @@ export class BrotComputerApp implements BrotComputerController {
         this.zoomAt((e.clientX - box.left) / box.width, (e.clientY - box.top) / box.height, 4);
       }
     }
+    this.dive = null;
     this.pinch = null;
     this.tap = null;
     const [remaining] = this.activePointers.values();
@@ -1135,6 +1251,9 @@ export class BrotComputerApp implements BrotComputerController {
     this.rafId = requestAnimationFrame(this.frameLoop);
     if (this.dpr !== (window.devicePixelRatio || 1)) this.resize();
 
+    // A timer can arrive later than its native deadline. Drain only
+    // already-due work before sampling an active flight.
+    if (this.dive) this.advanceDue();
     this.computer.present();
     if (nowMs - this.lastFrameMs >= 500) {
       const frames = this.pool.framesRendered;
@@ -1156,7 +1275,7 @@ export class BrotComputerApp implements BrotComputerController {
         this.brotCtx,
         this.backingW,
         this.backingH,
-        this.buildFrameInput(isInteractive, isAnimating),
+        this.displayInput(isInteractive, isAnimating),
       );
     }
 

@@ -1,5 +1,5 @@
 /// <reference types="vite/client" />
-import embeddedPlate from "../../native/plate.frag?raw";
+import { openPlate, linkPlate, type OpticalCanvas } from "./plateGL";
 /** Present a native optical command at its exact raster extent. */
 export interface PlateMachine {
   memory: WebAssembly.Memory;
@@ -15,22 +15,30 @@ export class NativePlate {
   private copied = -1;
   private lost = false;
   private linking: WebGLProgram | null = null;
+  private earlySource = "";
+  private completion?: number;
+  get compiling(): boolean {
+    return !!this.linking && this.completion !== undefined &&
+      !this.gl!.getProgramParameter(this.linking, this.completion);
+  }
   private revision = 0;
   get generation() { return this.revision; }
 
-  attach(surface: HTMLCanvasElement): this {
+  attach(surface: OpticalCanvas): this {
     this.surface = surface;
-    this.gl = surface.getContext("webgl2", {
-      alpha: false, antialias: false, depth: false, stencil: false, preserveDrawingBuffer: false
-    });
+    const pending=surface.pendingOptics;
+    delete surface.pendingOptics;
+    this.gl = openPlate(surface);
     if (!this.gl) {
       this.cpu=surface.getContext("2d",{alpha:false});
       if (!this.cpu) throw Error("No native display surface");
       this.unavailable=true;
     } else {
-      // Start the link alongside the WASM fetch, startup and the first
-      // lattice step. Defer the synchronizing status query until the draw.
-      try { this.linking = this.link(embeddedPlate); } catch { this.linking = null; }
+      this.completion=this.gl.getExtension("KHR_parallel_shader_compile")?.COMPLETION_STATUS_KHR;
+      if (pending && this.gl===pending.gl) {
+        this.linking=pending.program;
+        this.earlySource=pending.source;
+      }
       surface.addEventListener("webglcontextlost", e=>{e.preventDefault();this.lost=true;});
       surface.addEventListener("webglcontextrestored", ()=>{
         this.textures=[];this.layout=[];this.program=null;this.linking=null;this.upload=null;this.fbo=null;
@@ -83,36 +91,18 @@ export class NativePlate {
   submitted = 0;
   get available() { return !this.unavailable; }
 
-  private link(source: string): WebGLProgram {
-    const gl=this.gl!;
-    gl.getExtension("KHR_parallel_shader_compile");
-    const program = gl.createProgram()!;
-    const attach = (type: number, source: string) => {
-      const shader = gl.createShader(type)!;
-      gl.shaderSource(shader, source);
-      gl.compileShader(shader);
-      gl.attachShader(program, shader);
-      gl.deleteShader(shader);
-      return shader;
-    };
-    attach(gl.VERTEX_SHADER,"#version 300 es\nvoid main(){gl_Position=vec4(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.,0.,1.);}");
-    attach(gl.FRAGMENT_SHADER,source);
-    gl.linkProgram(program);
-    gl.flush();
-    return program;
-  }
-
   private init(ex: PlateMachine): void {
     const gl=this.gl!;
     this.linear=!!gl.getExtension("OES_texture_float_linear");
     const bytes=new Uint8Array(ex.memory.buffer,ex.ss_plate_source());
     const source=new TextDecoder().decode(bytes.subarray(0,bytes.indexOf(0)));
     // A cached module from another release must use its own optical ABI.
-    if(this.linking && source!==embeddedPlate){
+    if(this.linking && source!==this.earlySource){
       gl.deleteProgram(this.linking);
       this.linking=null;
     }
-    const program=this.linking ?? this.link(source);
+    const program=this.linking ?? linkPlate(gl,source);
+    this.earlySource="";
     this.linking=null;
     if(!gl.getProgramParameter(program,gl.LINK_STATUS)){
       const error=gl.getProgramInfoLog(program);
@@ -127,7 +117,8 @@ export class NativePlate {
     for(let i=0;i<4;i++) gl.uniform1i(gl.getUniformLocation(program,"plane"+i),i);
   }
 
-  draw(ex: PlateMachine, w: number, h: number): boolean {
+  private orbitEpoch = -1;
+  draw(ex: PlateMachine, w: number, h: number, orbitEpoch: number): boolean {
     if (this.unavailable || this.lost) return false;
     try {
       if (!this.program) this.init(ex);
@@ -149,6 +140,7 @@ export class NativePlate {
         if(linear && !this.linear) throw Error("optical field requires linear float sampling");
         gl.activeTexture(gl.TEXTURE0+i);
         const key=[nx,ny,nz,ch,linear].join("/");
+        const reuse=this.layout[i]===key && orbitEpoch===this.orbitEpoch;
         if(this.layout[i]!==key){
           if(this.textures[i])gl.deleteTexture(this.textures[i]);
           const tex=gl.createTexture()!;
@@ -163,12 +155,22 @@ export class NativePlate {
             gl.texStorage3D(target,1,internal,nx,ny,nz);
           }else gl.texStorage2D(target,1,internal,nx,ny);
         } else gl.bindTexture(target,this.textures[i]);
+        if(reuse)continue;
         const data=new Float32Array(buf,ptr,nx*ny*nz*ch);
         if(nz>1)gl.texSubImage3D(target,0,0,0,0,nx,ny,nz,format,gl.FLOAT,data);
         else gl.texSubImage2D(target,0,0,0,nx,ny,format,gl.FLOAT,data);
       }
+      this.orbitEpoch=orbitEpoch;
       gl.drawArrays(gl.TRIANGLES,0,3);
-      if (!this.submitted && gl.getError()!==gl.NO_ERROR) throw Error("native optical dispatch failed");
+      if (!this.submitted) {
+        const generation=this.revision;
+        requestAnimationFrame(()=>{
+          if (this.gl===gl && generation===this.revision && !this.lost && gl.getError()!==gl.NO_ERROR) {
+            this.unavailable=true;
+            console.warn("Using native CPU optics after failed dispatch");
+          }
+        });
+      }
       this.copied=-1;
       this.submitted++;
       return true;

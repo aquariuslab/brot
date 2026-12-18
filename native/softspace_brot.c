@@ -2766,6 +2766,7 @@ BROT_EXPORT OpticalCommand *ss_plate_prepare(void) {
     double step=ss_ldexp(u[U_PSCALE_MANT],(int)u[U_PSCALE_EXP]);
     plate.lens[18]=(float)step;
     plate.lens[19]=0;
+    plate.lens[89]=0;
     if(family==0 && u[U_USE_PERTURB] && g_ref_len>1) {
         /* P(q) is the orbit perturbation on the entire unit screen disk.
          * P' = 2 Z P + P^2 + radius * dc/dpixel * q. Each stage retains
@@ -2803,12 +2804,13 @@ BROT_EXPORT OpticalCommand *ss_plate_prepare(void) {
             }
             nr[1]+=step*r;
             double ne=(2*(zm+norm)+err)*err+tail;
-            const double linear=ss_sqrt(nr[1]*nr[1]+ni[1]*ni[1]);
+            const double scale=ss_max(ss_fabs(nr[1]),ss_fabs(ni[1]));
+            const double linear=scale>0. ? scale*ss_sqrt((nr[1]/scale)*(nr[1]/scale)+(ni[1]/scale)*(ni[1]/scale)) : 0.;
             if(ne>((refine_plate || u[U_LOG10_ZOOM]<12.)?2e-14:2e-10)*linear || linear>8.)break;
             err=ne;norm=0;
             for(int j=1;j<=N;j++) {
                 ar[j]=nr[j]; ai[j]=ni[j];
-                mag[j]=ss_sqrt(nr[j]*nr[j]+ni[j]*ni[j]); norm+=mag[j];
+                mag[j]=j==1?linear:ss_sqrt(nr[j]*nr[j]+ni[j]*ni[j]); norm+=mag[j];
             }
         }
         if(k<1 || ss_fabs(ar[1])+ss_fabs(ai[1])<1.e-28) return 0;
@@ -2824,7 +2826,7 @@ BROT_EXPORT OpticalCommand *ss_plate_prepare(void) {
             plate.lens[57+2*(j-1)]=(float)(ai[j]-(float)ai[j]);
         }
     } else if (u[U_LOG10_ZOOM]>2.25) return 0;
-    bind_plane(optical_orbit,256,32,1,4,0);
+    bind_plane(optical_orbit,256,g_ref_len>0?(uint32_t)(g_ref_len+255)/256:1,1,4,0);
     return &plate;
 }
 #endif
