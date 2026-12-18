@@ -20,6 +20,7 @@ function boot(): void {
   const app = new BrotComputerApp({
     brotCanvas,
     computerCanvas,
+    hitsDiveHint: (x,y) => ui?.hitsDiveHint(x,y) ?? false,
     onSnapshot(snapshot) {
       ui?.render(snapshot);
     },

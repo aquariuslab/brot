@@ -11,6 +11,7 @@ export interface BrotUiMount {
 }
 
 export interface BrotUiHandle {
+  hitsDiveHint(x: number, y: number): boolean;
   render(snapshot: BrotComputerSnapshot): void;
   dispose(): void;
 }
@@ -100,13 +101,15 @@ export function mountBrotUi(controller: BrotComputerController, mount: BrotUiMou
   const eye=document.createElement("div");
   eye.id="spiral-eye";
   eye.setAttribute("aria-hidden","true");
-  eye.textContent="hold to dive";
+  const hint=document.createElement("span");
+  hint.textContent="hold to dive";
+  eye.append(hint);
   dockEl.before(eye);
   const dismissEye=()=>{
     eye.remove();
-    for(const e of ["pointerdown","wheel","keydown"]) window.removeEventListener(e,dismissEye,true);
+    for(const e of ["pointerdown","wheel","keydown"]) window.removeEventListener(e,dismissEye,e!=="pointerdown");
   };
-  for(const e of ["pointerdown","wheel","keydown"]) window.addEventListener(e,dismissEye,true);
+  for(const e of ["pointerdown","wheel","keydown"]) window.addEventListener(e,dismissEye,e!=="pointerdown");
   let lastRead=-Infinity,details=false;
   function render(s: BrotComputerSnapshot): void {
     if(eye.isConnected && (s.computerVisible || s.landmarkId!=="mandelbrot_deep_1e35" ||
@@ -198,6 +201,13 @@ export function mountBrotUi(controller: BrotComputerController, mount: BrotUiMou
 
   return {
     render,
+    // The canvas sees pointerdown before the window dismisses the hint.
+    // Only the actual text adds to the ring's existing target.
+    hitsDiveHint(x, y) {
+      if (!eye.isConnected) return false;
+      const r=hint.getBoundingClientRect();
+      return x>=r.left && x<=r.right && y>=r.top && y<=r.bottom;
+    },
     dispose(): void {
       dismissEye();
       reading.remove();

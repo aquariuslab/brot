@@ -111,6 +111,7 @@ export interface BrotComputerSnapshot {
 export interface BrotComputerMount {
   readonly brotCanvas: HTMLCanvasElement;
   readonly computerCanvas: HTMLCanvasElement;
+  readonly hitsDiveHint?: (x: number, y: number) => boolean;
   readonly onSnapshot?: (snapshot: BrotComputerSnapshot) => void;
 }
 
@@ -210,6 +211,7 @@ export class BrotComputerApp implements BrotComputerController {
   private readonly brotCanvas: HTMLCanvasElement;
   private readonly brotCtx: import("./nativePlate").NativePlate;
   private readonly computerCanvas: HTMLCanvasElement;
+  private readonly hitsDiveHint?: BrotComputerMount["hitsDiveHint"];
   private readonly onSnapshot?: (snapshot: BrotComputerSnapshot) => void;
 
   private readonly pool = new SoftspaceBrotPool();
@@ -308,7 +310,7 @@ export class BrotComputerApp implements BrotComputerController {
   private activePointers = new Map<number, { x: number; y: number }>();
   private interactionActiveUntilMs = 0;
   private pinch: { re: bigint; im: bigint; log: number; distance: number } | null = null;
-  private tap: { x: number; y: number; t: number } | null = null;
+  private tap: { x: number; y: number; t: number; hint: boolean } | null = null;
   private dive: { anchor: {re: bigint; im: bigint; log: number};
     x: number; y: number; originPx: number; targetX: number; previousLog: number;
     speed: number; elapsed: number } | null = null;
@@ -333,6 +335,7 @@ export class BrotComputerApp implements BrotComputerController {
     this.brotCanvas = mount.brotCanvas;
     sizePage(this.brotCanvas);
     this.computerCanvas = mount.computerCanvas;
+    this.hitsDiveHint = mount.hitsDiveHint;
     this.onSnapshot = mount.onSnapshot;
 
     this.brotCtx = this.pool.optics.attach(this.brotCanvas);
@@ -404,7 +407,7 @@ export class BrotComputerApp implements BrotComputerController {
         const [finger]=this.activePointers.values();
         if (!this.dive) {
           const x=(this.tap.x-rect.left)/rect.width, y=(this.tap.y-rect.top)/rect.height;
-          const {anchor,u,v}=this.flightTarget(x,y,rect);
+          const {anchor,u,v}=this.flightTarget(x,y,rect,this.tap.hint);
           this.dive={anchor,x:u,y:v,targetX:u,
             originPx:rect.left+u*rect.width,
             previousLog:this.log10Zoom,speed:0,elapsed:0};
@@ -758,14 +761,14 @@ export class BrotComputerApp implements BrotComputerController {
   // A sideways steer moves the eye away from the canvas centre. Project
   // the exact root again after each release, pan, resize or rewind. Subtract
   // in Q32.736 first. Only the ratios used for hit testing are floating point.
-  private flightTarget(x:number, y:number, rect:DOMRect) {
+  private flightTarget(x:number, y:number, rect:DOMRect, hint=false) {
     const s7=CURATED_LANDMARKS.mandelbrot[3];
     const re=decimalStringToQ736(s7.centerRe), im=decimalStringToQ736(s7.centerIm);
     const [halfW,halfH]=this.offsetAt(1,1,this.log10Zoom);
     const u=.5+.5*Number(re-this.centerReQ)/Number(halfW);
     const v=.5+.5*Number(im-this.centerImQ)/Number(halfH);
     if (u>=0 && u<=1 && v>=0 && v<=1 &&
-        Math.hypot((x-u)*rect.width,(y-v)*rect.height)<=24) {
+        (hint || Math.hypot((x-u)*rect.width,(y-v)*rect.height)<=24)) {
       return {anchor:{re,im,log:this.log10Zoom},u,v};
     }
     return {anchor:this.pointAt(x,y),u:x,v:y};
@@ -1167,7 +1170,8 @@ export class BrotComputerApp implements BrotComputerController {
       const p = this.pair();
       this.pinch = { ...this.pointAt(p.x, p.y), distance: Math.max(1, p.distance) };
     } else {
-      this.tap = { x: e.clientX, y: e.clientY, t: performance.now() };
+      this.tap = { x: e.clientX, y: e.clientY, t: performance.now(),
+        hint: this.hitsDiveHint?.(e.clientX,e.clientY) ?? false };
     }
   };
 
