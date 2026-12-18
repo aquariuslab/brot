@@ -290,11 +290,12 @@ export class BrotComputerApp implements BrotComputerController {
   private ringLen = 0;
   private ringRedo = 0;
   private inNegBijection = false;
-  private negAnchorStep = 0;
-  private negAnchorThetaSteps = 0;
-  private negAnchorPhaseShift = 0;
-  private negAnchorJuliaRe = -0.74543;
-  private negAnchorJuliaIm = 0.11301;
+  // The earliest retained edit can move. The origin of analytic
+  // time cannot, since adding an offset to a rounded phase loses bits.
+  private historyStart = 0;
+  private readonly arrival: Readonly<{
+    step: number; theta: number; phase: number; re: number; im: number;
+  }>;
 
   // Pointer & gesture state on #brot-viewport only
   private pointerDown = false;
@@ -341,6 +342,10 @@ export class BrotComputerApp implements BrotComputerController {
     // The two S7 landmarks share a single M(7,2) centre. Begin at the
     // wider one so holding the spiral can reach the other continuously.
     this.applyLandmarkFields(CURATED_LANDMARKS.mandelbrot[3], 3);
+    this.arrival = {
+      step: this.simStep, theta: this.juliaThetaSteps, phase: this.phaseShift,
+      re: this.juliaRe, im: this.juliaIm,
+    };
     this.packCurrentState(this.curState);
     this.ringHead = 0;
     this.ringLen = 0;
@@ -427,7 +432,7 @@ export class BrotComputerApp implements BrotComputerController {
       if (this.paused) continue;
       if (this.timeDirection < 0) {
         this.rewindSteps(1);
-      } else if (this.inNegBijection && this.simStep < this.negAnchorStep) {
+      } else if (this.inNegBijection && this.simStep < this.historyStart) {
         if (this.applyNegBijectionStep(1)) this.pool.invalidateScene();
       } else if (this.ringRedo > 0) {
         if (this.replayRedoStep()) this.pool.invalidateScene();
@@ -844,17 +849,17 @@ export class BrotComputerApp implements BrotComputerController {
 
   private applyNegBijectionStep(dir: 1 | -1): boolean {
     this.simStep += dir;
-    const rel = this.simStep - this.negAnchorStep;
+    this.inNegBijection = this.simStep < this.historyStart;
+    const rel = this.simStep - this.arrival.step;
     if (rel === 0) {
-      this.juliaThetaSteps = this.negAnchorThetaSteps;
-      this.phaseShift = this.negAnchorPhaseShift;
-      this.juliaRe = this.negAnchorJuliaRe;
-      this.juliaIm = this.negAnchorJuliaIm;
-      this.inNegBijection = false;
+      this.juliaThetaSteps = this.arrival.theta;
+      this.phaseShift = this.arrival.phase;
+      this.juliaRe = this.arrival.re;
+      this.juliaIm = this.arrival.im;
     } else {
-      this.juliaThetaSteps = (this.negAnchorThetaSteps + rel) | 0;
+      this.juliaThetaSteps = (this.arrival.theta + rel) | 0;
       const twoPi = Math.PI * 2;
-      this.phaseShift = (((this.negAnchorPhaseShift + rel * 0.025) % twoPi) + twoPi) % twoPi;
+      this.phaseShift = (((this.arrival.phase + rel * 0.025) % twoPi) + twoPi) % twoPi;
       if (this.family === "julia") {
         const theta = this.juliaThetaSteps * 0.015;
         this.juliaRe = -0.74543 + 0.055 * Math.cos(theta);
@@ -899,11 +904,7 @@ export class BrotComputerApp implements BrotComputerController {
         }
         if (!this.inNegBijection) {
           this.inNegBijection = true;
-          this.negAnchorStep = this.simStep;
-          this.negAnchorThetaSteps = this.juliaThetaSteps;
-          this.negAnchorPhaseShift = this.phaseShift;
-          this.negAnchorJuliaRe = this.juliaRe;
-          this.negAnchorJuliaIm = this.juliaIm;
+          this.historyStart = this.simStep;
         }
         if (this.applyNegBijectionStep(-1)) visualChanged = true;
       }
@@ -936,7 +937,7 @@ export class BrotComputerApp implements BrotComputerController {
     if (k > 0) {
       let visualChanged = false;
       for (let i = 0; i < k; i++) {
-        if (this.inNegBijection && this.simStep < this.negAnchorStep) {
+        if (this.inNegBijection && this.simStep < this.historyStart) {
           if (this.applyNegBijectionStep(1)) visualChanged = true;
         } else if (this.ringRedo > 0) {
           if (this.replayRedoStep()) visualChanged = true;
