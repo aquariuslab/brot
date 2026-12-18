@@ -635,7 +635,7 @@ SS_EXPORT int br_visit_julia(BWord *v,BWord *r,double ticks,BWord capacity,
     if(!br_count(ticks)||!ticks||r[53]!=4||v[B_REDO]||br_at(v,r)!=br_tip(v)||
        capacity<br_visit_need(v)||!(re>=-2. && re<=2. && im>=-2. && im<=2.))return 0;
     BrTime n=(BrTime)ticks,t=br_at(v,r)+n;
-    if(t>BR_LIMIT || t-br_start(v)>BR_LIMIT || (live && (n!=1 || !issued)))return 0;
+    if(t>BR_LIMIT || t-br_start(v)>BR_LIMIT || (live && (uint64_t)n>issued))return 0;
     BWord off=v[B_HEAD],*e=v+off;
     unsigned size=live?B_LSIZE:B_JSIZE;
     BWord kind=live?BR_LIVE:BR_JULIA;
@@ -647,10 +647,13 @@ SS_EXPORT int br_visit_julia(BWord *v,BWord *r,double ticks,BWord capacity,
         e[B_MASK]=r[B_CLOCK];e[B_MASK+1]=v[B_HI_AT];e[B_MASK+2]=kind;
         for(unsigned i=0;i<3;i++)e[B_SEED+i]=r[64+i];
         for(unsigned i=0;i<4;i++)e[B_J0+i]=r[56+i];
-        if(live){e[B_ISSUE]=(BWord)(issued-1);e[B_ISSUE+1]=(BWord)((issued-1)>>32);}
+        if(live){
+            const uint64_t base=issued-(uint64_t)n;
+            e[B_ISSUE]=(BWord)base;e[B_ISSUE+1]=(BWord)(base>>32);
+        }
         v[B_USED]+=size;v[B_EDGES]++;
     }
-    if(live)r[66]++;else br_phase(r,n);
+    if(live)r[66]+=(BWord)n;else br_phase(r,n);
     br_write(r+56,re);br_write(r+58,im);
     br_move(v,r,t);br_end(e,r,v);
     v[B_TIP]=v[B_HEAD]=off;br_publish(v,r);

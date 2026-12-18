@@ -143,7 +143,7 @@ export class AquariusComputerCore {
     this.module = mod;
     this.bytes = bytes;
     this.backendVal = "softspace-wasm";
-    if (this.held) ex.ss_v12_hold(performance.now(), 1);
+    if (this.held) ex.ss_v12_hold(performance.now()+this.clockOffset, 1);
     this.refresh();
     if (this.visibleVal) this.spawnWorkers(mod, bytes);
   }
@@ -198,17 +198,55 @@ export class AquariusComputerCore {
     }
   }
 
+  private clockOrigin=performance.timeOrigin;
+  private clockOffset=0;
+  leaveClock(){
+    const ex=this.coreEx;
+    if(!ex||this.held)return null;
+    const epoch=ex.ss_v12_epoch();
+    if(!(epoch>=0))return null;
+    const at=ex.ss_v12_read();
+    return {origin:this.clockOrigin,epoch,ticks:this.tickCount,
+      lens:new Float64Array(ex.memory.buffer,at,41).slice()};
+  }
+  resumeClock(clock:{origin:number,epoch:number,ticks:number,lens:Float64Array},paused:boolean){
+    const ex=this.coreEx;
+    if(!ex || this.held || !clock)return false;
+    const {origin,epoch,ticks,lens}=clock;
+    if(!Number.isFinite(origin)||origin<=0||origin>performance.timeOrigin||
+        !Number.isFinite(epoch)||epoch<0||!Number.isSafeInteger(ticks)||ticks<1||
+        !(lens instanceof Float64Array)||lens.length!==41||
+        !lens.every(Number.isFinite)||!Number.isInteger(lens[2])||lens[2]<0||lens[2]>4294967295)return false;
+    const shift=performance.timeOrigin-origin,now=performance.now()+shift;
+    if(epoch>now||ticks>2+Math.floor((now-epoch)*.060))return false;
+    new Float64Array(ex.memory.buffer,ex.ss_v12_lens_ptr(),41).set(lens);
+    const n=ex.ss_v12_resume(epoch,ticks,now,paused?1:0);
+    if(n<0)return false;
+    this.clockOrigin=origin;this.clockOffset=shift;this.tickCount=n;
+    this.refresh();
+    return true;
+  }
+
   hold(value: boolean): void {
     this.held = value;
-    this.coreEx?.ss_v12_hold(performance.now(), Number(value));
+    this.coreEx?.ss_v12_hold(performance.now()+this.clockOffset, Number(value));
   }
 
   due(): number {
-    return this.coreEx?.ss_v12_due(performance.now()) ?? 0;
+    return this.coreEx?.ss_v12_due(performance.now()+this.clockOffset) ?? 0;
   }
 
   untilNextTick(): number {
-    return this.coreEx?.ss_v12_until(performance.now()) ?? 4;
+    return this.coreEx?.ss_v12_until(performance.now()+this.clockOffset) ?? 4;
+  }
+
+  advanceDueSpan(room:number):number {
+    const n=this.coreEx?.ss_brot_advance_due(performance.now()+this.clockOffset,room) ?? 0;
+    if(n){
+      this.tickCount+=n;
+      this.lensDirty=true;
+    }
+    return n;
   }
 
   advance(): boolean {

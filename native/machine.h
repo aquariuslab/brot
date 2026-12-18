@@ -84,6 +84,45 @@ SS_EXPORT float ss_v12_water(uint64_t step, int32_t visible, float rb,float rr,f
 }
 #elif defined(SS_BROT)
 #include "brot_visit.h"
+/* Resolve every unobserved deadline between the two parent coordinates.
+   Each of the seven harmonics depends only on the absolute issued tick.
+   Cap the live suffix at the child's final representable coordinate so
+   its last q0 and q3 come from that tick, even at the end of the range. */
+SS_EXPORT double ss_brot_advance_due(double now,double limit){
+    if(frozen_at>=0 || epoch_ms<0 || !(now>=epoch_ms && now-epoch_ms<=BR_LIMIT) ||
+       !br_count(limit) || limit<1)return 0;
+    uint64_t goal=1+(uint64_t)((now-epoch_ms)*.060);
+    if(goal<=issued)return 0;
+    uint64_t n=goal-issued;
+    if(n>(uint64_t)limit)n=(uint64_t)limit;
+    issued+=n;
+    double t=(double)issued/60.;
+    ss_v12_set_sim_units(t*412.5,(float)t);
+    return (double)n;
+}
+
+/* A document can be reconstructed at the same entry. Work in its first
+   performance time coordinate, including the interval without a display. */
+SS_EXPORT double ss_v12_epoch(void){return epoch_ms;}
+SS_EXPORT double ss_v12_resume(double epoch,double ticks,double now,int paused){
+    if(epoch_ms>=0 || issued || frozen_at>=0 || !(epoch>=0 && epoch<=now) ||
+       !(ticks>=1 && ticks<=0x1.fffffffffffffp+52) || ticks!=__builtin_floor(ticks) ||
+       !(now-epoch<=0x1.fffffffffffffp+52))return -1.;
+    uint64_t goal=1+(uint64_t)((now-epoch)*.060);
+    if((uint64_t)ticks>goal+1)return -1.;
+    ss_v12_observe();
+    epoch_ms=epoch;issued=(uint64_t)ticks;
+    /* While the visitor has paused the child, the parent ring has no
+       step-dependent input. Its seven harmonics resolve at the absolute
+       deadline. Live children instead receive every outstanding tick. */
+    if(paused && goal>issued){
+        issued=goal;
+        const double t=(double)issued/60.;
+        ss_v12_set_sim_units(t*412.5,(float)t);
+    }
+    return (double)issued;
+}
+
 extern uint32_t ss_brot_build_ref_bla(int32_t,int32_t);
 extern double *ss_brot_ref_orbit_ptr(void);
 SS_EXPORT uint32_t ss_v12_reference(int family,int limit) {

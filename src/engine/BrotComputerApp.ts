@@ -223,6 +223,77 @@ function seedForLandmark(family: FractalFamilyId, landmarkId: string): number {
   return h >>> 0;
 }
 
+const RESUME_ID = import.meta.env.VITE_PROGRAM_SRI;
+// The only writer is this entry's own machine. Never follow a stored
+// address before checking the allocation graph, including sealed prefixes.
+function admitVisit(v:Uint32Array, r:Uint32Array):boolean {
+  if(!(v instanceof Uint32Array) || v.length<12 || v.length!==v[0] ||
+     !(r instanceof Uint32Array) || r.length!==68 )return false;
+  const wide=(lo:number,hi:number)=>(hi|0)*4294967296+lo;
+  const exact=Number.isSafeInteger;
+  const start=wide(v[5],v[9]),tip=wide(v[4],v[10]),at=wide(r[67],v[11]);
+  if(!exact(start)||!exact(tip)||!exact(at)||tip<start||at>tip||!exact(tip-start))return false;
+  const view=new DataView(r.buffer,r.byteOffset,r.byteLength);
+  const zoom=view.getFloat64(200,true);
+  if(!(zoom>=-1 && zoom<=256)||r[53]>=FAMILY_ORDER.length||r[54]>=PALETTE_ORDER.length||r[52]>100000)return false;
+  for(const pos of [56,58,60,64])if(!Number.isFinite(view.getFloat64(4*pos,true)))return false;
+  const pins=new Set<number>(),ends=new Map<number,number>(),fixes=new Map<number,number>();
+  for(let i=v[7];i;i=v[i]){
+    if(i<12||i+4>v.length||v[i]>=i)return false;
+    pins.add(i);
+  }
+  if(pins.size!==v[8])return false;
+  let edges=0,tickets=0;
+  for(let i=12;i<v.length;){
+    if(pins.has(i)){
+      const ptr=v[i+1]&2147483647,high=v[i+1]>>>31;
+      if(i+4+2*high>v.length || (ptr&&!ends.has(ptr)))return false;
+      const b=high?wide(v[i+2],v[i+4]):v[i+2]|0;
+      const a=high?wide(v[i+3],v[i+5]):v[i+3]|0;
+      if(!exact(a)||!exact(b)||b<a||!exact(b-a)||(ptr&&ends.get(ptr)! >b))return false;
+      tickets++;i+=4+2*high;continue;
+    }
+    if(i+6>v.length || (v[i]&&!ends.has(v[i])))return false;
+    const mask=v[i+5],type=mask>>>29,end=wide(v[i+2],(mask<<6)>>9);
+    if(!exact(end))return false;
+    let size=0,first=end-1;
+    if(type===0){
+      size=6;
+      for(const bits of [v[i+3],v[i+4],mask&7])for(let x=bits;x;x&=x-1)size++;
+      if(size===6)return false;
+    }else if(type===1||type===4||type===5){
+      size=type===1?19:type===4?11:21;
+      first=wide(v[i+3],v[i+4]);
+      if(type===5){
+        const issue=wide(v[i+19],v[i+20]);
+        if(!exact(issue)||issue<0||!exact(issue+(end-first)))return false;
+      }
+    }else if(type===2||type===3){
+      first=end-((v[i+2]-v[i+3])>>>0);
+      size=type===2?21:79;
+      if(type===3){
+        if(i+79>v.length)return false;
+        const delta=v[i+77]|0,n=v[i+78];
+        if(delta===79){ fixes.set(i+79,n);size+=n; }
+        else if(!fixes.has(i+delta)||n>fixes.get(i+delta)! )return false;
+      }
+    }else return false;
+    const bridge=!type && !v[i] && end===-Number.MAX_SAFE_INTEGER;
+    if((!exact(first)&&!bridge)||first>=end||!exact(end-first)||i+size>v.length||
+       (v[i]&&ends.get(v[i])! >first))return false;
+    ends.set(i,end);edges++;i+=size;
+  }
+  if(edges!==v[6]||tickets!==v[8]||(v[1]&&!ends.has(v[1]))||(v[3]&&!ends.has(v[3])))return false;
+  const here=Math.max(start,at);
+  if(v[1]&&ends.get(v[1])! >here)return false;
+  let head=v[1];
+  for(let i=v[2];i;i=v[i+1]){
+    if(!ends.has(i)||v[i]!==head||i<=head||ends.get(i)! <=here||ends.get(i)! >tip)return false;
+    head=i;
+  }
+  return head===v[3] && (!head||ends.get(head)! <=tip);
+}
+
 export class BrotComputerApp implements BrotComputerController {
   private readonly brotCanvas: HTMLCanvasElement;
   private readonly brotCtx: import("./nativePlate").NativePlate;
@@ -265,6 +336,74 @@ export class BrotComputerApp implements BrotComputerController {
   private curState: Uint32Array = new Uint32Array(68);
   private tmpState: Uint32Array = new Uint32Array(68);
   private visit: ResidentVisit | null = null;
+  // WebKit may snapshot the leaving entry before it delivers pagehide.
+  // Publish once at the end of a completed input task. Continuous drag
+  // and autonomous ticks stay entirely in the current native visit.
+  // During history traversal WebKit can expose the destination entry to
+  // the leaving document before pagehide. Only the document that stamped
+  // this entry on bind may change it.
+  private readonly entryOrigin=performance.timeOrigin;
+  private claimEntry(){
+    if(!RESUME_ID || !Number.isFinite(this.entryOrigin))return;
+    try{
+      const state=history.state;
+      if(state!==null && Object.getPrototypeOf(state)!==Object.prototype)return;
+      history.replaceState({...state,aqBrotEntry:this.entryOrigin},'');
+    }catch(e){console.warn("Brot visit entry unavailable",e);}
+  }
+  private savePending=false;
+  private checkpointInput(){
+    if(this.savePending || this.pointerDown || this.activePointers.size || !RESUME_ID)return;
+    this.savePending=true;
+    queueMicrotask(()=>{
+      this.savePending=false;
+      if(!this.pointerDown&&!this.activePointers.size)this.saveEntry();
+    });
+  }
+  private readonly saveEntry = () => {
+    const v=this.visit;
+    if(!RESUME_ID || !v || this.disposed || this.machineHeld || !this.computer.ticks)return;
+    try {
+      const state=history.state;
+      if(state!==null && Object.getPrototypeOf(state)!==Object.prototype)return;
+      if(state?.aqBrotEntry!==this.entryOrigin)return;
+      if(v.meta.buffer!==v.ex.memory.buffer)this.rebindVisit();
+      const clock=this.computer.leaveClock();
+      if(!clock)return;
+      const visit=new Uint32Array(v.ex.memory.buffer,v.base,v.meta[0]);
+      // Copy each live range into its own exact-length buffer.
+      const data={program:RESUME_ID,visit:visit.slice(),pose:this.curState.slice(),
+        clock,paused:this.paused,direction:this.timeDirection};
+      history.replaceState({...state,aqBrot1:data},'');
+    }catch(e){console.warn("Brot visit entry unavailable",e);}
+  };
+  private resumeEntry(){
+    const v=this.visit;
+    if(!v)return;
+    const data=history.state?.aqBrot1;
+    if(!data||!RESUME_ID||data.program!==RESUME_ID||
+       typeof data.paused!=='boolean'||(data.direction!==1&&data.direction!==-1)||
+       !admitVisit(data.visit,data.pose))return;
+    const words=data.visit;
+    if(words.length>v.capacity){
+      const size=Math.ceil(words.byteLength/65536)*65536;
+      if(v.ex.ss_brot_visit_ptr(size)!==v.base)return;
+      v.capacity=size/4;this.rebindVisit();
+    }
+    if(!this.computer.resumeClock(data.clock,data.paused))return;
+    new Uint32Array(v.ex.memory.buffer,v.base,words.length).set(words);
+    this.curState.set(data.pose);
+    this.unpackCurrentState(this.curState);
+    this.historyStart=(words[9]|0)*4294967296+words[5];
+    const tip=(words[10]|0)*4294967296+words[4];
+    this.inNegBijection=this.simStep<this.historyStart;
+    this.ringLen=this.ringHead=Math.max(0,this.simStep-this.historyStart);
+    this.ringRedo=tip-Math.max(this.historyStart,this.simStep);
+    this.paused=data.paused;
+    this.timeDirection=data.direction;
+    this.advanceDue();
+  }
+  private readonly saveHiddenEntry=()=>{if(document.hidden)this.saveEntry();};
   private bindVisit(ex:BrotWasmExports) {
     const base=ex.ss_brot_visit_ptr(4096);
     if (!base) throw Error("Brot visit reservation failed");
@@ -273,6 +412,8 @@ export class BrotComputerApp implements BrotComputerController {
     this.rebindVisit();
     this.packCurrentState(this.curState);
     ex.br_visit_init(v.base,v.reg);
+    this.claimEntry();
+    this.resumeEntry();
   }
   private rebindVisit() {
     const v=this.visit!,mem=v.ex.memory.buffer;
@@ -295,7 +436,9 @@ export class BrotComputerApp implements BrotComputerController {
   pinFuture(){
     if(!this.visit || this.machineHeld || this.inNegBijection)return 0;
     const v=this.reserveVisit();
-    return v.ex.br_visit_pin(v.base,v.reg,v.capacity);
+    const ticket=v.ex.br_visit_pin(v.base,v.reg,v.capacity);
+    if(ticket)this.checkpointInput();
+    return ticket;
   }
   savedFuture(index=0){
     const v=this.visit;
@@ -305,6 +448,7 @@ export class BrotComputerApp implements BrotComputerController {
     if(!Number.isInteger(ticket) || ticket<=0 || ticket>0xffffffff || !this.visit || this.machineHeld || this.pointerDown || this.activePointers.size)return false;
     const v=this.reserveVisit();
     if(!v.ex.br_visit_open(v.base,v.reg,ticket,v.capacity))return false;
+    this.checkpointInput();
     this.unpackCurrentState(this.curState);
     this.historyStart=(v.meta[9]|0)*4294967296+v.meta[5];
     this.ringHead=this.ringLen=this.simStep-this.historyStart;
@@ -426,6 +570,8 @@ export class BrotComputerApp implements BrotComputerController {
 
     this.resize();
     this.bindViewportEvents();
+    window.addEventListener("pagehide",this.saveEntry);
+    document.addEventListener("visibilitychange",this.saveHiddenEntry);
     if (typeof ResizeObserver !== "undefined") {
       this.resizeObserver = new ResizeObserver(() => this.resize());
       this.resizeObserver.observe(this.brotCanvas);
@@ -473,10 +619,51 @@ export class BrotComputerApp implements BrotComputerController {
     return this.simStep<Number.MAX_SAFE_INTEGER && this.ringLen<Number.MAX_SAFE_INTEGER;
   }
 
+  // A missing display is not a missing interval. While there is no finger
+  // on the glass the history has at most three parts before the next cut.
+  private resolveOutstanding():boolean {
+    const max=Number.MAX_SAFE_INTEGER;
+    const extending=!this.paused && this.timeDirection===1 && this.canAppend();
+    const room=extending?Math.min(max-this.simStep,max-this.ringLen):max;
+    let n=this.computer.advanceDueSpan(room);
+    if(!n)return false;
+    if(this.paused)return true;
+    if(this.timeDirection<0){
+      const back=Math.min(n,max+this.simStep);
+      if(back)this.rewindSteps(back);
+      return true;
+    }
+    if(!extending)return true;
+    let changed=false;
+    if(this.inNegBijection && this.simStep<this.historyStart){
+      const steps=Math.min(n,this.historyStart-this.simStep);
+      this.simStep+=steps-1;
+      this.applyNegBijectionStep(1);
+      n-=steps;
+      changed=true;
+    }
+    if(n && this.ringRedo){
+      const steps=Math.min(n,this.ringRedo);
+      changed=this.crossSpan(1,steps)||changed;
+      n-=steps;
+    }
+    if(n){
+      if(this.family==="julia")this.advanceJulia(n,true);
+      else this.advanceQuiet(n);
+    }
+    if(changed)this.pool.invalidateScene();
+    return true;
+  }
+
   private advanceDue(): void {
     const pending = this.machineHeld ? 0 : this.computer.due();
+    if(pending===4 && this.visit && !this.pointerDown && !this.activePointers.size &&
+       !this.tap && !this.dive && !this.pinch && this.resolveOutstanding())return;
     for (let i=0; i<pending; i++) {
       if (!this.computer.advance()) break;
+      // WebKit can switch ownership before the first pagehide. Establish
+      // the empty branch once the parent has an epoch, even without touch.
+      if(this.computer.ticks===1)this.checkpointInput();
       if(!this.canAppend()){
         if(!this.paused && this.timeDirection<0)this.rewindSteps(1);
         continue;
@@ -553,6 +740,8 @@ export class BrotComputerApp implements BrotComputerController {
     this.stop();
     this.disposed = true;
     this.unbindViewportEvents();
+    window.removeEventListener("pagehide",this.saveEntry);
+    document.removeEventListener("visibilitychange",this.saveHiddenEntry);
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     window.removeEventListener("resize", this.handleWindowResize);
@@ -647,6 +836,7 @@ export class BrotComputerApp implements BrotComputerController {
     this.ringHead++;this.ringLen++;
     this.ringRedo=0;this.inNegBijection=false;
     if(invalidate)this.pool.invalidateScene(keepMetroDensity);
+    this.checkpointInput();
   }
 
   private applyLandmarkFields(spec: LandmarkSpec, idx: number): void {
@@ -942,6 +1132,7 @@ export class BrotComputerApp implements BrotComputerController {
 
   setTimeDirection(dir: TimeDirection): TimeDirection {
     this.timeDirection = dir;
+    this.checkpointInput();
     if (dir === -1) {
       this.paused = false;
     }
@@ -1022,6 +1213,7 @@ export class BrotComputerApp implements BrotComputerController {
 
   setPaused(paused: boolean): boolean {
     this.paused = paused;
+    this.checkpointInput();
     this.emitSnapshot();
     return this.paused;
   }
@@ -1032,6 +1224,7 @@ export class BrotComputerApp implements BrotComputerController {
     let count=Math.trunc(n);
     if(!Number.isSafeInteger(count)||!count)return;
     if(!this.pointerDown && !this.activePointers.size)this.interactionActiveUntilMs=0;
+    this.checkpointInput();
     if(count<0){this.rewindSteps(-count);return;}
     if(!Number.isSafeInteger(this.simStep+count) ||
        !Number.isSafeInteger(this.simStep+count-this.historyStart))return;
@@ -1356,6 +1549,7 @@ export class BrotComputerApp implements BrotComputerController {
     this.tap = null;
     const [remaining] = this.activePointers.values();
     this.pointerDown = !!remaining;
+    if(!remaining)this.checkpointInput();
     this.pointerShift = false;
     if (remaining) {
       this.pointerLastX = remaining.x;
