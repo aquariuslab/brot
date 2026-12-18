@@ -551,7 +551,14 @@ export class BrotComputerApp implements BrotComputerController {
   }
 
   // 60 Hz fixed-timestep loop & FPS metrology
+  // Keep the same display owner through hold, reentry and disposal.
+  private readonly display=window.__aquariusStage?.display;
   private rafId = 0;
+  private lastOpportunity=-1;
+  private requestDisplay():void {
+    this.rafId=this.display ? this.display.request(this.brotCanvas,this.frameLoop)
+                            : requestAnimationFrame(this.frameLoop);
+  }
   private running = false;
   private disposed = false;
   private lastFrameMs = 0;
@@ -741,17 +748,19 @@ export class BrotComputerApp implements BrotComputerController {
   start(): void {
     if (this.running || this.disposed) return;
     this.running = true;
+    this.lastOpportunity=-1;
     this.lastFrameMs = performance.now();
     this.runMachine();
 
-    this.rafId = requestAnimationFrame(this.frameLoop);
+    this.requestDisplay();
   }
 
   stop(): void {
     this.running = false;
     clearTimeout(this.worldTimer);
     if (this.rafId) {
-      cancelAnimationFrame(this.rafId);
+      if(this.display)this.display.cancel(this.rafId);
+      else cancelAnimationFrame(this.rafId);
       this.rafId = 0;
     }
   }
@@ -774,12 +783,17 @@ export class BrotComputerApp implements BrotComputerController {
   }
 
   resize(): void {
+    this.sizeFor(this.display?.read(this.brotCanvas));
+  }
+
+  private sizeFor(view?:BrotDisplayView):void {
+    if(view && (view.width<1 || view.height<1))return;
     const rect = this.brotCanvas.getBoundingClientRect();
     const cssW = Math.max(1, rect.width || window.innerWidth);
     const cssH = Math.max(1, rect.height || window.innerHeight);
-    const dpr = window.devicePixelRatio || 1;
-    const backingW = Math.max(1, Math.round(cssW * dpr));
-    const backingH = Math.max(1, Math.round(cssH * dpr));
+    const dpr = view?.dpr ?? (window.devicePixelRatio || 1);
+    const backingW = view?.width ?? Math.max(1, Math.round(cssW * dpr));
+    const backingH = view?.height ?? Math.max(1, Math.round(cssH * dpr));
 
     const changed =
       cssW !== this.cssW ||
@@ -794,10 +808,9 @@ export class BrotComputerApp implements BrotComputerController {
     this.backingW = backingW;
     this.backingH = backingH;
 
-    if (this.brotCanvas.width !== backingW || this.brotCanvas.height !== backingH) {
-      this.brotCanvas.width = backingW;
-      this.brotCanvas.height = backingH;
-    }
+    if (this.brotCanvas.width !== backingW) this.brotCanvas.width = backingW;
+    if (this.brotCanvas.height !== backingH) this.brotCanvas.height = backingH;
+    if(view)this.pool.drawable(cssW,cssH,dpr,backingW,backingH);
 
     if (changed) {
       this.pool.invalidateScene();
@@ -1658,15 +1671,26 @@ export class BrotComputerApp implements BrotComputerController {
   // Fixed 60 Hz Always-On 12-Vessel Compute Core + Progressive Fractal Frame Loop
   // =========================================================================
 
-  private readonly frameLoop = (nowMs: number): void => {
+  private readonly frameLoop = (nowMs: number,view?:BrotDisplayView): void => {
     if (!this.running || this.disposed) return;
-    this.rafId = requestAnimationFrame(this.frameLoop);
-    if (this.dpr !== (window.devicePixelRatio || 1)) this.resize();
+    if(view){
+      if(view.serial===this.lastOpportunity)return;
+      this.lastOpportunity=view.serial;
+    }
+    this.requestDisplay();
+    if(view){
+      if(view.width!==this.backingW || view.height!==this.backingH || view.dpr!==this.dpr)
+        this.sizeFor(view);
+    }else if(this.dpr!==(window.devicePixelRatio||1))this.resize();
 
     // A timer can arrive later than its native deadline. Drain only
     // already-due work before sampling an active flight.
     if (this.dive || (this.family==="julia" && !this.paused)) this.advanceDue();
-    this.computer.present();
+    // The visible rectangle is a window on this native lattice. Never
+    // rescale it to the full drawable or move the ray under the finger.
+    const visible=!view || (view.visibleWidth>0 && view.visibleHeight>0);
+    this.computer.present(this.dpr);
+    if(!visible)return;
     // A parked reference can live on screen for hours. Start the
     // measurement clock on motion and count fresh submissions only.
     const moving=!!this.dive || this.pointerDown || (!this.paused &&
@@ -1696,7 +1720,7 @@ export class BrotComputerApp implements BrotComputerController {
         this.brotCtx,
         this.backingW,
         this.backingH,
-        this.displayInput(isInteractive, isAnimating),
+        this.displayInput(isInteractive, isAnimating),view,
       );
     }
 

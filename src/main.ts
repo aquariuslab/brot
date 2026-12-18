@@ -12,8 +12,19 @@ declare global {
     readonly attached?:boolean;
     observe?:(lane:number,receive:(data:unknown)=>void)=>LensLane;
   };
+  interface BrotDisplayView {
+    readonly width:number; readonly height:number;
+    readonly x:number; readonly y:number;
+    readonly visibleWidth:number; readonly visibleHeight:number;
+    readonly dpr:number; readonly serial:number; readonly interval:number;
+  }
   interface Window {
     __aquariusStage?: {
+      display?:{
+        request(canvas:HTMLCanvasElement,fn:(time:number,view:BrotDisplayView)=>void):number;
+        cancel(handle:number):void;
+        read(canvas:HTMLCanvasElement):BrotDisplayView;
+      };
       material?:Uint32Array;
       worker?:(uri:string)=>string;
       machine?:(root:HTMLElement,shrink:()=>void)=>Promise<{

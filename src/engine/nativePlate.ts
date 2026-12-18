@@ -12,6 +12,20 @@ export class NativePlate {
   private cpu: CanvasRenderingContext2D | null = null;
   private upload: WebGLTexture | null = null;
   private fbo: WebGLFramebuffer | null = null;
+  // Keep the camera on the complete lattice. The visible intersection
+  // is in top-left pixels. WebGL alone uses bottom-left coordinates.
+  private x=0;
+  private y=0;
+  private vw=0;
+  private vh=0;
+  exposed=true;
+  aperture(view?:BrotDisplayView):void {
+    const x=view?.x??0,y=view?.y??0;
+    const w=view?.visibleWidth??this.surface.width,h=view?.visibleHeight??this.surface.height;
+    if(x===this.x && y===this.y && w===this.vw && h===this.vh)return;
+    this.x=x;this.y=y;this.vw=w;this.vh=h;
+    this.exposed=true;
+  }
   private copied = -1;
   private lost = false;
   private linking: WebGLProgram | null = null;
@@ -23,6 +37,20 @@ export class NativePlate {
   }
   private revision = 0;
   private checkedRevision = -1;
+  private checkPending = false;
+  // A previous dispatch is checked on the next display opportunity.
+  // A context restored meanwhile owns a different generation.
+  checkDispatch(): void {
+    if(!this.checkPending)return;
+    this.checkPending=false;
+    const gl=this.gl;
+    if(!gl || this.lost || this.checkedRevision!==this.revision)return;
+    const error=gl.getError();
+    if(error!==gl.NO_ERROR && error!==gl.CONTEXT_LOST_WEBGL && !gl.isContextLost()){
+      this.unavailable=true;
+      console.warn("Using native CPU optics after failed dispatch");
+    }
+  }
   get generation() { return this.revision; }
 
   attach(surface: OpticalCanvas): this {
@@ -43,7 +71,7 @@ export class NativePlate {
       surface.addEventListener("webglcontextlost", e=>{e.preventDefault();this.lost=true;});
       surface.addEventListener("webglcontextrestored", ()=>{
         this.textures=[];this.layout=[];this.program=null;this.linking=null;this.upload=null;this.fbo=null;
-        this.lost=false;this.copied=-1;this.revision++;
+        this.lost=false;this.copied=-1;this.exposed=true;this.revision++;
       });
     }
     return this;
@@ -54,8 +82,9 @@ export class NativePlate {
   copy(source: HTMLCanvasElement, id: number): boolean {
     const {width:w,height:h}=source;
     if(w!==this.surface.width || h!==this.surface.height || this.lost) return false;
-    if(this.copied===id) return true;
-    if(this.cpu) this.cpu.drawImage(source,0,0);
+    if(this.copied===id && !this.exposed) return true;
+    const {x,y,vw,vh}=this;
+    if(this.cpu)this.cpu.drawImage(source,x,y,vw,vh,x,y,vw,vh);
     else {
       const gl=this.gl!;
       this.upload ??= gl.createTexture();
@@ -65,9 +94,10 @@ export class NativePlate {
       gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,gl.RGBA,gl.UNSIGNED_BYTE,source);
       gl.bindFramebuffer(gl.READ_FRAMEBUFFER,this.fbo);
       gl.framebufferTexture2D(gl.READ_FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,this.upload,0);
-      gl.blitFramebuffer(0,0,w,h,0,h,w,0,gl.COLOR_BUFFER_BIT,gl.NEAREST);
+      gl.blitFramebuffer(x,y,x+vw,y+vh,x,h-y,x+vw,h-y-vh,gl.COLOR_BUFFER_BIT,gl.NEAREST);
       gl.bindFramebuffer(gl.READ_FRAMEBUFFER,null);
     }
+    this.exposed=false;
     this.copied=id;
     return true;
   }
@@ -183,17 +213,17 @@ export class NativePlate {
       // A lens-only projection leaves the prior texture untouched.
       // Its epoch remains that of the last actual plane.
       if(cmd[0])this.orbitEpoch=orbitEpoch;
+      const clip=this.vw!==w || this.vh!==h;
+      if(clip){
+        gl.enable(gl.SCISSOR_TEST);
+        gl.scissor(this.x,h-this.y-this.vh,this.vw,this.vh);
+      }
       gl.drawArrays(gl.TRIANGLES,0,3);
+      if(clip)gl.disable(gl.SCISSOR_TEST);
+      this.exposed=false;
       if (this.checkedRevision!==this.revision) {
-        const generation=this.checkedRevision=this.revision;
-        requestAnimationFrame(()=>{
-          if (this.gl!==gl || generation!==this.revision || this.lost) return;
-          const error=gl.getError();
-          if (error!==gl.NO_ERROR && error!==gl.CONTEXT_LOST_WEBGL && !gl.isContextLost()) {
-            this.unavailable=true;
-            console.warn("Using native CPU optics after failed dispatch");
-          }
-        });
+        this.checkedRevision=this.revision;
+        this.checkPending=true;
       }
       this.copied=-1;
       this.submitted++;

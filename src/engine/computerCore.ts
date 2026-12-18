@@ -17,6 +17,7 @@ export interface ComputerEngineStats {
 
 export class AquariusComputerCore {
   private readonly canvas: HTMLCanvasElement;
+  private readonly display=window.__aquariusStage?.display;
   private ctx: CanvasRenderingContext2D | null = null;
   private coreEx: Record<string, any> | null = null;
   private module: WebAssembly.Module | null = null;
@@ -30,6 +31,7 @@ export class AquariusComputerCore {
   private sharedBytes: Uint8Array | null = null;
   private assembleImg: ImageData | null = null;
   private frameInFlight = false;
+  private ready = false;
   private activeFrameId = 0;
   private activeW = 0;
   private activeH = 0;
@@ -186,18 +188,7 @@ export class AquariusComputerCore {
         if (dt > 0) {
           this.avgFrameMs = this.avgFrameMs * 0.8 + dt * 0.2;
         }
-        if (this.ctx && this.assembleImg) {
-          if (this.sharedBytes && this.assembleImg.data.byteLength <= this.sharedBytes.byteLength) {
-            this.assembleImg.data.set(this.sharedBytes.subarray(0, this.assembleImg.data.byteLength));
-          }
-          if (this.canvas.width !== this.activeW || this.canvas.height !== this.activeH) {
-            this.canvas.width = this.activeW;
-            this.canvas.height = this.activeH;
-          }
-          this.ctx.putImageData(this.assembleImg, 0, 0);
-          if (this.visibleVal) this.canvas.dataset.ready = "true";
-          this.renderedFrames++;
-        }
+        this.ready=this.visibleVal && !this.whole;
       }
     }
   }
@@ -284,11 +275,7 @@ export class AquariusComputerCore {
     }
   }
 
-  present(): void {
-    if (this.visibleVal) this.dispatchFrame();
-  }
-
-  private dispatchFrame(): void {
+  present(ratio=window.devicePixelRatio||1): void {
     if(this.whole && this.coreEx && this.visibleVal){
       const ptr=this.coreEx.ss_v12_read();
       const q=new Float64Array(this.coreEx.memory.buffer,ptr,41);
@@ -297,10 +284,25 @@ export class AquariusComputerCore {
     }
     if (this.frameInFlight || !this.coreEx || !this.visibleVal ||
         !this.workers.length || this.workersReady !== this.workers.length) return;
-    const rect = this.canvas.getBoundingClientRect();
-    const rw = Math.round(rect.width * (window.devicePixelRatio || 1));
-    const rh = Math.round(rect.height * (window.devicePixelRatio || 1));
+    const view=this.display?.read(this.canvas);
+    if(view && (view.visibleWidth<=0 || view.visibleHeight<=0))return;
+    const rect=view?null:this.canvas.getBoundingClientRect();
+    const rw=view?.width ?? Math.round(rect!.width*ratio);
+    const rh=view?.height ?? Math.round(rect!.height*ratio);
     if (rw < 1 || rh < 1) return;
+    if(this.ready){
+      this.ready=false;
+      if(this.ctx && this.assembleImg && this.activeW===rw && this.activeH===rh){
+        if(this.sharedBytes && this.assembleImg.data.byteLength<=this.sharedBytes.byteLength)
+          this.assembleImg.data.set(this.sharedBytes.subarray(0,this.assembleImg.data.byteLength));
+        if(this.canvas.width!==rw)this.canvas.width=rw;
+        if(this.canvas.height!==rh)this.canvas.height=rh;
+        if(view)this.ctx.putImageData(this.assembleImg,0,0,view.x,view.y,view.visibleWidth,view.visibleHeight);
+        else this.ctx.putImageData(this.assembleImg,0,0);
+        this.canvas.dataset.ready="true";
+        this.renderedFrames++;
+      }
+    }
     this.refresh();
 
     if (!this.assembleImg || this.assembleImg.width !== rw || this.assembleImg.height !== rh) {
@@ -374,13 +376,13 @@ export class AquariusComputerCore {
     if(!visible)this.expanded=false;
     this.room?.show(visible && this.expanded);
     this.canvas.hidden = !visible || this.whole;
-    if(this.whole){this.dispatchFrame();return;}
+    if(!visible || this.whole)this.ready=false;
+    if(this.whole)return;
     if (!visible) delete this.canvas.dataset.ready;
     if (!visible) return;
     void this.canvas.getBoundingClientRect();
     this.applyRingCameraFraming();
     if (this.module && this.bytes && !this.workers.length) this.spawnWorkers(this.module, this.bytes);
-    this.dispatchFrame();
   }
 
   private applyRingCameraFraming(): void {
@@ -409,13 +411,11 @@ export class AquariusComputerCore {
       this.pitch = 0.48;
       this.dist = 7.4;
     }
-    if (this.visibleVal) this.dispatchFrame();
   }
 
   resize(): void {
     if (!this.visibleVal) return;
     this.applyRingCameraFraming();
-    this.dispatchFrame();
   }
 
   dispose(): void {

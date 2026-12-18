@@ -308,6 +308,38 @@ export class SoftspaceBrotPool {
   private presentedHVal = 0;
   private hasCompletedFrame = false;
   private completedFrames = 0;
+  // Workers write only to the existing offscreen surface. No frame
+  // queue or additional pixels. A new writer revokes a pending handoff.
+  private readyPlate: {scene:number;stage:0|1|2;settled:boolean;pose?:BrotFrameInput}|null=null;
+  private consumePlate(ctx:NativePlate,w:number,h:number,input:BrotFrameInput): void {
+    const ready=this.readyPlate;
+    this.readyPlate=null;
+    if(!this.presentCanvas || this.presentW!==w || this.presentH!==h)return;
+    if(!ready){
+      // Uncovering a settled field needs only a new native intersection.
+      if(ctx.exposed && this.settledVal && !this.frameInFlight &&
+         this.presentedSceneGen===this.sceneGen && ctx.copy(this.presentCanvas,this.completedFrames+1))
+        this.completedFrames++;
+      return;
+    }
+    const current=ready.scene===this.sceneGen;
+    // An input can arrive between a completed pose and the next display.
+    // Show that motion sample once. It cannot settle a later observation.
+    const p=ready.pose;
+    if(!current && (!(input.isInteractive || input.isAnimating) || !p ||
+       p.family!==input.family || p.palette!==input.palette || p.landmarkId!==input.landmarkId ||
+       p.exposure!==input.exposure || p.dpr!==input.dpr || p.cssWidth!==input.cssWidth ||
+       p.cssHeight!==input.cssHeight))return;
+    if(!ctx.copy(this.presentCanvas,this.completedFrames+1))return;
+    this.completedFrames++;
+    this.hasCompletedFrame=true;
+    this.presentedWVal=w;
+    this.presentedHVal=h;
+    this.presentedSceneGen=ready.scene;
+    this.presentedStageVal=ready.stage;
+    this.settledVal=current && ready.settled;
+    if(current)this.notifyWaiters();
+  }
   private presentedStageVal: 0 | 1 | 2 = 0;
   private presentedSceneGen = -1;
   private settledVal = false;
@@ -640,6 +672,10 @@ export class SoftspaceBrotPool {
     return true;
   }
 
+  private output?:{cssW:number;cssH:number;dpr:number;w:number;h:number};
+  drawable(cssW:number,cssH:number,dpr:number,w:number,h:number):void {
+    this.output={cssW,cssH,dpr,w,h};
+  }
   computeTargetDims(
     cssW: number,
     cssH: number,
@@ -647,8 +683,12 @@ export class SoftspaceBrotPool {
     _stage: 0 | 1 | 2,
   ): { rw: number; rh: number; nativeW: number; nativeH: number } {
     // Stages control convergence and antialiasing. Every stage owns the full device raster.
-    const nativeW = Math.max(1, Math.round(cssW * dpr));
-    const nativeH = Math.max(1, Math.round(cssH * dpr));
+    // Use one actual lattice for the ray, probe, native plate and all
+    // worker bands. Rounding css × dpr can disagree by a physical pixel.
+    const out=this.output;
+    const measured=out && out.cssW===cssW && out.cssH===cssH && out.dpr===dpr;
+    const nativeW = measured ? out.w : Math.max(1, Math.round(cssW * dpr));
+    const nativeH = measured ? out.h : Math.max(1, Math.round(cssH * dpr));
     return { rw: nativeW, rh: nativeH, nativeW, nativeH };
   }
 
@@ -887,14 +927,7 @@ export class SoftspaceBrotPool {
       if(++this.bandsDone===this.bandQueue.length){
         this.frameInFlight=false;
         this.lastGlitchRebasesVal=this.activeGlitchRebases;
-        this.hasCompletedFrame=true;
-        this.presentedWVal=w;
-        this.presentedHVal=this.activeH;
-        this.presentedStageVal=this.activeStage;
-        this.presentedSceneGen=this.activeSceneGen;
-        this.settledVal=this.activeStage===2;
-        this.optics.copy(this.presentCanvas!,++this.completedFrames);
-        this.notifyWaiters();
+        this.readyPlate={scene:this.activeSceneGen,stage:this.activeStage,settled:this.activeStage===2,pose:this.lastContentKey?.pose};
       }else this.handOutBand(lane);
       return;
     }
@@ -931,22 +964,9 @@ export class SoftspaceBrotPool {
       }
       if (this.ensurePresentCanvas(this.activeW, this.activeH) && this.presentCtx) {
         this.presentCtx.putImageData(this.assembleImg, 0, 0);
-        this.hasCompletedFrame = true;
-        this.completedFrames++;
-        this.presentedWVal = this.activeW;
-        this.presentedHVal = this.activeH;
-        this.presentedStageVal = this.activeStage;
-        this.presentedSceneGen = this.activeSceneGen;
-        if (this.activeMode === "tonemap") {
-          this.settledVal =
-            this.activeStage === 2 &&
-            this.metroWavesDone >= this.metroWavesTotal &&
-            this.metroSamplesVal >= this.metroTargetVal &&
-            this.metroTargetVal > 0;
-        } else {
-          this.settledVal = this.activeStage === 2;
-        }
-        this.notifyWaiters();
+        const settled=this.activeStage===2 && (this.activeMode!=="tonemap" ||
+          (this.metroWavesDone>=this.metroWavesTotal && this.metroSamplesVal>=this.metroTargetVal && this.metroTargetVal>0));
+        this.readyPlate={scene:this.activeSceneGen,stage:this.activeStage,settled,pose:this.activeMode==="escape"?this.lastContentKey?.pose:undefined};
       }
       return;
     }
@@ -979,7 +999,7 @@ export class SoftspaceBrotPool {
     this.densities.fill(undefined);
   }
 
-  private startMetroSession(nativeW: number, nativeH: number, input: BrotFrameInput, surface: NativePlate): void {
+  private startMetroSession(nativeW: number, nativeH: number, input: BrotFrameInput): void {
     const nWorkers = this.workers.length;
     if (nWorkers === 0) return;
 
@@ -1028,18 +1048,12 @@ export class SoftspaceBrotPool {
           this.metroAcceptedVal=accepted;
           this.metroProposalsVal=this.metroSamplesVal=requests;
         },
+        writing:()=>{if(session===this.metroSessionId)this.readyPlate=null;},
         plate:(wave,norms)=>{
           if(session!==this.metroSessionId || !this.presentCanvas || this.disposed)return;
           this.uniforms.set(norms,U_METRO_NORM_R);
-          this.presentedWVal=nativeW;
-          this.presentedHVal=nativeH;
-          this.settledVal=wave===this.metroWavesTotal;
-          this.presentedStageVal=this.settledVal?2:1;
-          this.hasCompletedFrame=true;
-          this.presentedSceneGen=this.sceneGen;
-          this.completedFrames++;
-          surface.copy(this.presentCanvas,this.completedFrames);
-          this.notifyWaiters();
+          const settled=wave===this.metroWavesTotal;
+          this.readyPlate={scene:this.sceneGen,stage:settled?2:1,settled};
         },
         failure:e=>{this.failed=true;console.error("Brot observation failed",e)}
       });
@@ -1165,7 +1179,10 @@ export class SoftspaceBrotPool {
     backingW: number,
     backingH: number,
     input: BrotFrameInput,
+    view?:BrotDisplayView,
   ): boolean {
+    ctx.aperture(view);
+    ctx.checkDispatch();
     // No surface can consume a frame while WebGL is lost. Keep the
     // physical clock and any existing workers. Never open a second
     // renderer for the interval before context restoration.
@@ -1178,6 +1195,7 @@ export class SoftspaceBrotPool {
       (input.family !== "mandelbrot" && input.family !== "julia" && input.log10Zoom > 2.25);
     if (useLanes && !this.workers.length) this.startLanes?.();
     if (useLanes && (!this.workers.length || this.readyCount !== this.workers.length)) return false;
+    if(useLanes)this.consumePlate(ctx,backingW,backingH,input);
     if (isMetropolisFamily(input.family)) {
       const geoKey = [
         input.family,
@@ -1193,7 +1211,7 @@ export class SoftspaceBrotPool {
       if (geoKey !== this.metroKey) {
         this.metroKey = geoKey;
         this.metroVisualKey = visKey;
-        this.startMetroSession(nativeW, nativeH, input,ctx);
+        this.startMetroSession(nativeW, nativeH, input);
       } else if (visKey !== this.metroVisualKey) {
         this.metroVisualKey = visKey;
         this.metroLastInput = input;
@@ -1216,11 +1234,7 @@ export class SoftspaceBrotPool {
         this.dispatchMetroTonemap(input, isFinal);
       }
 
-      if (this.hasCompletedFrame && this.presentCanvas) {
-        if (this.presentW !== backingW || this.presentH !== backingH) return false;
-        return ctx.copy(this.presentCanvas,this.completedFrames);
-      }
-      return false;
+      return this.hasCompletedFrame;
     }
 
     // Cancel any background Metropolis session if switched back to an escape-time family
@@ -1252,7 +1266,7 @@ export class SoftspaceBrotPool {
 
     if (this.mainEx && this.optics.available && input.family!=="newton" &&
         (input.family==="mandelbrot" || input.family==="julia" || input.log10Zoom<=2.25)) {
-      if (this.lastContentKey===contentKey && this.presentedSceneGen===this.sceneGen && this.settledVal) return true;
+      if (!ctx.exposed && this.lastContentKey===contentKey && this.presentedSceneGen===this.sceneGen && this.settledVal) return true;
       if (this.optics.compiling) return false;
       this.packUniformsAndRef(nativeW,nativeH,input);
       const m=this.mainEx;
@@ -1320,12 +1334,7 @@ export class SoftspaceBrotPool {
       }
     }
 
-    if(this.work && this.frameInFlight)return this.hasCompletedFrame;
-    if (this.hasCompletedFrame && this.presentCanvas) {
-      if (this.presentW !== backingW || this.presentH !== backingH) return false;
-      return ctx.copy(this.presentCanvas,this.completedFrames);
-    }
-    return false;
+    return this.hasCompletedFrame;
   }
 
   private dispatchEscapeFrame(input: BrotFrameInput, stage: 0 | 1 | 2): void {
@@ -1357,7 +1366,7 @@ export class SoftspaceBrotPool {
       !contentChanged &&
       rw === this.lastDispatchedW &&
       rh === this.lastDispatchedH &&
-      this.hasCompletedFrame &&
+      this.hasCompletedFrame && this.presentedSceneGen===this.sceneGen &&
       this.presentW === rw &&
       this.presentH === rh
     ) {
@@ -1472,6 +1481,7 @@ export class SoftspaceBrotPool {
     this.lastRefSentEpoch=-1;
     this.strip=null;
     this.assembleImg=this.assemble32=null;
+    this.readyPlate=null;
     this.presentCanvas=this.presentCtx=null;
     this.presentW=this.presentH=0;
     this.workers = [];

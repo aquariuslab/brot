@@ -8,6 +8,7 @@ type Slice={from:number,rows:number,y0:number,y1:number}
 type Answer={workerId:number,accepted:number,orbits:number,ptr:number}
 type Observer={
   progress:(wave:number,accepted:number,proposals:number,actual:number)=>void
+  writing?:()=>void
   plate:(wave:number,norm:readonly number[],actual:number)=>void
   failure:(e:unknown)=>void
 }
@@ -214,6 +215,7 @@ export class ParentDensity {
   }
   private async draw(){
     const rev=this.revision,uniforms=this.u.slice()
+    let writing=false
     uniforms.set(this.norms,29)
     const w=this.w,m=this.workers.length,rows=Math.floor(65536/w)
     const dir=this.current===0?1:-1
@@ -241,6 +243,7 @@ export class ParentDensity {
           if(!q)continue
           const y=base+i*rows, h=Math.min(y1-y,rows)
           this.strip.data.set(new Uint8Array(this.memory.buffer,q.ptr,w*h*4))
+          if(!writing){this.observe.writing?.();writing=true}
           this.ctx.putImageData(this.strip,0,y,0,0,w,h)
         }
       }
