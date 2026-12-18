@@ -5,7 +5,12 @@ uniform vec4 u[32];
 uniform highp sampler2D plane0;
 out vec4 pixel;
 vec2 cmul(vec2 a,vec2 b){return vec2(a.x*b.x-a.y*b.y,a.x*b.y+a.y*b.x);}
-vec2 orbit(int i){return texelFetch(plane0,ivec2(i&255,i>>8),0).rg;}
+int addressOf(int i){
+  int cut=int(u[23].z);
+  if(cut>9 && i>=9)return i<cut?7+((i-7)&1):i-cut+9;
+  return i;
+}
+vec2 orbit(int i){i=addressOf(i);return texelFetch(plane0,ivec2(i&255,i>>8),0).rg;}
 // Two-float complex arithmetic. The native reference and every polynomial
 // coefficient arrive as a high word and its residual. Never reconstruct
 // an absolute deep centre in fragment precision.
@@ -27,7 +32,7 @@ vec4 mul2(vec4 x,vec4 y){
   vec4 e=fp4(fp4(fp4(h*k-p)+l*k)+h*m)+l*m+x.zwzw*b+a*vec4(y.z,-y.w,y.w,y.z);
   return add2(vec4(p.xz,e.xz),vec4(p.yw,e.yw));
 }
-vec4 referenceAt(int j){return texelFetch(plane0,ivec2(j&255,j>>8),0);}
+vec4 referenceAt(int j){j=addressOf(j);return texelFetch(plane0,ivec2(j&255,j>>8),0);}
 vec3 silver(vec2 z,vec2 deriv,float n,float gain){
   float lm=log(max(1.00001,length(z)));
   float d=.94*lm*length(z)/max(1.e-32,length(deriv)*gain);

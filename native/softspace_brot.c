@@ -464,6 +464,12 @@ static double big_to_double(const BigFix *a) {
 static double ref_lo[2*BROT_REF_MAX_LEN];
 static float optical_orbit[4*BROT_REF_MAX_LEN];
 static uint32_t orbit_prefix;
+/* A larger Mandelbrot reference is still the exact prefix for a lower
+   budget at the same signed Q centre. BLA radii and twelve sector sums
+   continue to be made at each requested aperture. */
+static uint32_t known_re[BROT_BIG_WORDS],known_im[BROT_BIG_WORDS];
+static int known_len,known_exit,known_run,packed_before,packed_cached;
+
 typedef union { float f; uint32_t u; } OrbitWord;
 /* Produce exactly the original binary32 high and low words alongside
    the reference. Count only identical leading samples, including signs
@@ -510,6 +516,110 @@ static float g_metro_cur_im[METRO_TRAJ_MAX];
 static float g_metro_prop_re[METRO_TRAJ_MAX];
 static float g_metro_prop_im[METRO_TRAJ_MAX];
 
+
+#if defined(__wasm__)
+/* The mounted cutaway uses the parent observer. Borrow its unused 4 MiB
+   standalone RGBA slab only in an attached lane instance. No worker
+   initializes the owner image or calls the standalone cutaway. */
+#define LANE_STRIDE (10u*65536u)
+#define LANE_STACK 65536u
+/* A linked list for each touched pixel in a complete trajectory.
+   Keys are the selected lane-local cell index plus one. */
+typedef struct {
+   uint32_t keys[8192];
+   uint16_t touched[8192],head[8192],tail[8192],next[24576];
+   float term[24576];
+} BrFold;
+_Static_assert(sizeof(BrFold)<=245760,"use only the resident escape arrays");
+
+#define LANE_PIXELS (64u*1024u)
+#define FIELD_BEGIN (124u*65536u)
+#define FIELD_END (764u*65536u)
+#define LANE_COUNT 6u
+#define SLOT_FLOATS ((FIELD_END-FIELD_BEGIN)/4u/LANE_COUNT)
+typedef struct {
+    double   uniforms[BROT_UNIFORM_SLOTS];
+    uint32_t center_re[BROT_BIG_WORDS];
+    uint32_t center_im[BROT_BIG_WORDS];
+    union {
+        struct { double ref_orbit[BROT_REF_MAX_LEN * 2]; BlaNode bla_nodes[BROT_BLA_MAX_NODES]; };
+        BrFold fold;
+    };
+    int32_t  bla_level_off[BROT_BLA_LEVELS];
+    int32_t  bla_level_cnt[BROT_BLA_LEVELS];
+    int32_t  bla_level_num;
+    int32_t  ref_len;
+    double   frame_nu0;
+    double   frame_nu_span;
+    double   probe_out[8];
+    uint32_t last_rebases;
+    uint32_t metro_last_accepted;
+    /* A trajectory is consumed before the next chain starts. Tone and
+       escape observations are issued only between completed batches. */
+    union {
+        struct {
+            float metro_cur_re[METRO_TRAJ_MAX], metro_cur_im[METRO_TRAJ_MAX];
+            float metro_prop_re[METRO_TRAJ_MAX], metro_prop_im[METRO_TRAJ_MAX];
+        };
+        uint32_t pixels[LANE_PIXELS];
+    };
+    uint32_t target, count, start, stride;
+    float *sample;
+    uint32_t pitch,slot;
+    uint8_t *map;
+    uint32_t read,threshold,ready,collect,terms,unique,abort_fold;
+    uint64_t stats[16];
+
+} BrLane;
+_Static_assert(sizeof(BrLane)<=LANE_STRIDE-LANE_STACK,"lane overflow");
+extern uint8_t *ss_v12_rgba_ptr(void);
+static __attribute__((address_space(1))) uintptr_t lane_addr;
+#define br_private ((BrLane *)lane_addr)
+BROT_EXPORT uint32_t br_lane_bind(uint32_t i) {
+    if(i>=6 || lane_addr)return 0;
+    lane_addr=(uintptr_t)ss_v12_rgba_ptr()+LANE_STRIDE*i+LANE_STACK;
+    __builtin_memset(br_private,0,sizeof(*br_private));
+    br_private->frame_nu0=4.;
+    br_private->frame_nu_span=40.;
+    return (uint32_t)sizeof(BrLane);
+}
+/* One slot for each of the six signed prefixes. Only the newly
+   admitted part also deposits into the strided exposure sample.
+   Reconstructing a discarded window cannot alter that sample. */
+BROT_EXPORT uint32_t br_lane_field(uint32_t slot,uint32_t start,uint32_t n,uint32_t step) {
+    if(!lane_addr || slot>=LANE_COUNT || !n || n>SLOT_FLOATS)return 0;
+    uint32_t width=(uint32_t)br_private->uniforms[U_WIDTH];
+    uint64_t pixels=(uint64_t)width*(uint32_t)br_private->uniforms[U_HEIGHT];
+    if(pixels>UINT32_MAX || (uint64_t)start+n>pixels)return 0;
+    uint32_t samples=step ? (uint32_t)((pixels+step-1)/step) : 0;
+    if(samples>SLOT_FLOATS-n)return 0;
+    uint32_t base=FIELD_BEGIN+slot*SLOT_FLOATS*4u;
+    br_private->slot=slot;
+    br_private->target=base;br_private->count=n;br_private->start=start;
+    br_private->stride=step;
+    br_private->sample=(float*)(uintptr_t)base+SLOT_FLOATS-samples;
+    return base;
+}
+#define g_uniforms (*(lane_addr ? &br_private->uniforms : &g_uniforms))
+#define g_center_re (*(lane_addr ? &br_private->center_re : &g_center_re))
+#define g_center_im (*(lane_addr ? &br_private->center_im : &g_center_im))
+#define g_ref_orbit (*(lane_addr ? &br_private->ref_orbit : &g_ref_orbit))
+#define g_bla_nodes (*(lane_addr ? &br_private->bla_nodes : &g_bla_nodes))
+#define g_bla_level_off (*(lane_addr ? &br_private->bla_level_off : &g_bla_level_off))
+#define g_bla_level_cnt (*(lane_addr ? &br_private->bla_level_cnt : &g_bla_level_cnt))
+#define g_bla_level_num (*(lane_addr ? &br_private->bla_level_num : &g_bla_level_num))
+#define g_ref_len (*(lane_addr ? &br_private->ref_len : &g_ref_len))
+#define g_frame_nu0 (*(lane_addr ? &br_private->frame_nu0 : &g_frame_nu0))
+#define g_frame_nu_span (*(lane_addr ? &br_private->frame_nu_span : &g_frame_nu_span))
+#define g_probe_out (*(lane_addr ? &br_private->probe_out : &g_probe_out))
+#define g_last_rebases (*(lane_addr ? &br_private->last_rebases : &g_last_rebases))
+#define g_metro_last_accepted (*(lane_addr ? &br_private->metro_last_accepted : &g_metro_last_accepted))
+#define g_metro_cur_re (*(lane_addr ? &br_private->metro_cur_re : &g_metro_cur_re))
+#define g_metro_cur_im (*(lane_addr ? &br_private->metro_cur_im : &g_metro_cur_im))
+#define g_metro_prop_re (*(lane_addr ? &br_private->metro_prop_re : &g_metro_prop_re))
+#define g_metro_prop_im (*(lane_addr ? &br_private->metro_prop_im : &g_metro_prop_im))
+#endif
+
 /* Dynamic linear-memory output buffers (RGBA strip + tone-map strip + Metropolis density) */
 #define RGBA_RESERVE_MAX_BYTES (4U * 1024U * 1024U)
 #define TM_RESERVE_MAX_BYTES   (4U * 1024U * 1024U)
@@ -539,6 +649,18 @@ static void init_dyn_bases(void) {
     }
 }
 
+/* The visit can grow upwards without relocating a single outstanding
+   field. It cannot grow down into an attached writer. The returned
+   address names the scratch available for percentile selection. */
+BROT_EXPORT uint32_t br_site_open(void) {
+    if(lane_addr || visit_role || __builtin_wasm_memory_size(0)<768)return 0;
+    uintptr_t work=((uintptr_t)&__heap_base+63u)&~63u;
+    if(work+280000u*4u+288u*4u>FIELD_BEGIN)return 0;
+    __builtin_memset(ss_v12_rgba_ptr()+6*LANE_STRIDE+252928,0,144*64);
+    g_rgba_base=FIELD_END;
+    visit_role=1;
+    return work;
+}
 BROT_EXPORT uint32_t *ss_brot_visit_ptr(uint32_t byte_len) {
     if (visit_role<0) return (uint32_t *)0;
     init_dyn_bases();
@@ -549,6 +671,7 @@ BROT_EXPORT uint32_t *ss_brot_visit_ptr(uint32_t byte_len) {
 }
 
 BROT_EXPORT uint32_t *ss_brot_rgba_ptr(uint32_t byte_len) {
+    if (lane_addr) return byte_len<=sizeof(br_private->pixels)?br_private->pixels:0;
     if (visit_role>0) return (uint32_t *)0;
     visit_role=-1;
     init_dyn_bases();
@@ -568,6 +691,7 @@ BROT_EXPORT float *ss_brot_tonemap_slab_ptr(uint32_t float_count) {
 }
 
 BROT_EXPORT float *ss_brot_density_ptr(uint32_t float_count) {
+    if (lane_addr) return float_count<=br_private->count?(float *)br_private->target:0;
     if (visit_role>0) return (float *)0;
     visit_role=-1;
     init_dyn_bases();
@@ -717,6 +841,20 @@ BROT_EXPORT uint32_t ss_brot_build_ref_bla(int32_t family, int32_t max_iter) {
     if (max_iter < 1) max_iter = 1;
     if (max_iter > BROT_REF_MAX_LEN) max_iter = BROT_REF_MAX_LEN;
 
+    int32_t ref_len = 0;
+#ifdef __wasm__
+    packed_cached=0;
+    if(!lane_addr && family==0 && known_len && (known_exit || max_iter<=known_len)) {
+        int j=0;
+        while(j<BROT_BIG_WORDS && known_re[j]==g_center_re[j] && known_im[j]==g_center_im[j])j++;
+        if(j==BROT_BIG_WORDS){
+            ref_len=max_iter<known_len?max_iter:known_len;
+            orbit_prefix=g_ref_len<ref_len?g_ref_len:ref_len;
+            goto build_bounds;
+        }
+    }
+    known_len=known_run=0;
+#endif
     BigFix cr, ci, zr, zi, zr2, zi2, zri, tmp;
     cr.sign = g_center_re[0] ? 1U : 0U;
     ci.sign = g_center_im[0] ? 1U : 0U;
@@ -732,7 +870,6 @@ BROT_EXPORT uint32_t ss_brot_build_ref_bla(int32_t family, int32_t max_iter) {
     BigFix checkpoint_r=zr, checkpoint_i=zi;
     int checkpoint=0;
 
-    int32_t ref_len = 0;
 #ifdef __wasm__
     orbit_prefix=0;
 #endif
@@ -794,6 +931,19 @@ BROT_EXPORT uint32_t ss_brot_build_ref_bla(int32_t family, int32_t max_iter) {
         }
     }
 
+#ifdef __wasm__
+    if(!lane_addr && family==0){
+        __builtin_memcpy(known_re,g_center_re,sizeof(known_re));
+        __builtin_memcpy(known_im,g_center_im,sizeof(known_im));
+        known_len=ref_len;known_exit=ref_len<max_iter;
+        /* Factor only the four words read by the lens. The Q orbit and
+           both residuals have their own, much longer nonperiodic tails. */
+        int j=36;
+        while(j<4*ref_len && ((OrbitWord){.f=optical_orbit[j]}).u==((OrbitWord){.f=optical_orbit[j-8]}).u)j++;
+        known_run=j/4;
+    }
+build_bounds:
+#endif
     g_ref_len = ref_len;
     g_uniforms[U_REF_LEN] = (double)ref_len;
 
@@ -871,6 +1021,9 @@ static int julia_interior(void) {
     return 0;
 }
 static void prepare_scene(int *interior) {
+#ifdef __wasm__
+    if(lane_addr)br_private->ready=0;
+#endif
     g_ref_len = (int32_t)g_uniforms[U_REF_LEN];
     if (g_ref_len < 0) g_ref_len = 0;
     if (g_ref_len > BROT_REF_MAX_LEN) g_ref_len = BROT_REF_MAX_LEN;
@@ -2349,6 +2502,107 @@ static int32_t metro_trace_orbit(
     return hits;
 }
 
+#if defined(__wasm__)
+/* All state here is private to the currently bound lane. Each batch
+   records a successful start index and one nonzero-hit bit per step. */
+#define BF (&br_private->fold)
+#define ADDSTAT(k,n) (br_private->stats[k]+=(uint64_t)(n))
+BROT_EXPORT uint64_t *br_stats(void){return br_private->stats;}
+/* Keep the causal zero-hit bit and initial trial index only. Per batch
+   sizes for the three bands are 6656, 4160 and 1664 bytes. The first
+   10, 16 and 24 records live in the corresponding logical lane tail.
+   The remaining 252928 bytes and key words fit after the sixth lane.
+   Only one writer per slot may own the active geometry. */
+_Static_assert(sizeof(BrLane)+LANE_STACK+66560<=LANE_STRIDE,"trace tail");
+_Static_assert(6*LANE_STRIDE+252928+144*64<=4*1048576,"trace header");
+static int br_trace(uint32_t band,uint32_t proposals,uint32_t lo,uint32_t hi,
+                    int32_t min_iter,int32_t max_iter,double scale){
+   const uint32_t slot=br_private->slot;
+   if(band>2 || band!=slot/2 || proposals!=(band==0?52000u:band==1?32000u:12000u))return 0;
+   uint32_t chunk=0;
+   for(;chunk<24;chunk++)if(((band+7)*0xc2b2ae35u^(chunk+13)*0x27d4eb2fu^(slot+3)*0x165667b1u)==hi)break;
+   if(chunk>=24)return 0;
+   const uint32_t keep=band==0?10:band==1?16:24;
+   uint32_t pitch=band==0?103:band==1?64:25;
+   const uint32_t bytes=64*(1+pitch);
+   uint8_t *base=ss_v12_rgba_ptr(),*rest=base+6*LANE_STRIDE;
+   uint8_t *map=chunk<keep ? base+(slot+1)*LANE_STRIDE-66560+chunk*bytes :
+       rest+(band==1?186368:0)+((slot&1)*(24-keep)+chunk-keep)*bytes;
+   uint64_t *tag=(uint64_t *)(void *)(rest+252928+64*(slot*24+chunk));
+   const double *u=g_uniforms;
+   uint64_t key[8]={lo|((uint64_t)hi<<32u),
+      (uint32_t)min_iter|((uint64_t)(uint32_t)max_iter<<32u),
+      f64_to_u64(u[U_WIDTH]),f64_to_u64(u[U_HEIGHT]),
+      f64_to_u64(u[U_CENTER_RE]),f64_to_u64(u[U_CENTER_IM]),
+      f64_to_u64(scale),0x214u};
+   br_private->read=br_private->stride==0;
+   if(br_private->read){
+      for(unsigned j=0;j<8;j++)if(key[j]!=tag[j])return 0;
+   }else{
+      __builtin_memset(map,0,bytes);
+      __builtin_memcpy(tag,key,sizeof(key));
+   }
+   if(!br_private->ready){
+      __builtin_memset(BF->keys,0,sizeof(BF->keys));br_private->ready=1;
+   }
+   br_private->threshold=6;br_private->pitch=pitch;br_private->map=map;
+   return 1;
+}
+static inline int taped(uint32_t ch,uint32_t st){
+   uint32_t h=64+ch*br_private->pitch+(st>>3);
+   return !!(br_private->map[h]&(1u<<(st&7)));
+}
+static inline void note(uint32_t ch,uint32_t st){
+   uint32_t h=64+ch*br_private->pitch+(st>>3);
+   br_private->map[h]|=(uint8_t)(1u<<(st&7));
+}
+static __attribute__((noinline)) void parcel(uint32_t addr,float term){
+   if(term==0.f || br_private->abort_fold)return;
+   uint32_t key=addr+1u;
+   uint32_t h=(key*2654435761u)>>19;
+   while(BF->keys[h] && BF->keys[h]!=key)h=(h+1)&8191u;
+   uint32_t n=++br_private->terms;
+   if(n>=24576 || br_private->unique>=6500){br_private->abort_fold=1;return;}
+   if(BF->keys[h]){
+      BF->next[BF->tail[h]]=n;
+   }else{
+      BF->keys[h]=key;BF->head[h]=n;
+      BF->touched[br_private->unique++]=(uint16_t)h;
+   }
+   BF->term[n]=term;BF->tail[h]=n;BF->next[n]=0;
+}
+static inline float one_cycle(float a,uint32_t first){
+   for(uint32_t i=first;i;i=BF->next[i])a+=BF->term[i];
+   return a;
+}
+/* On one exponent interval every non-tie term moves a fixed number
+   of ULPs. The first tie erases dependence on the initial parity.
+   After two complete cycles in that interval the last increment is
+   stable, including a zero increment. Never jump across the boundary. */
+static __attribute__((noinline)) float exact_cycles(float a,uint32_t first,uint32_t left){
+   while(left){
+      OrbitWord before={.f=a},mid={.f=one_cycle(a,first)};
+      if(!--left || before.u==mid.u)return mid.f;
+      OrbitWord after={.f=one_cycle(mid.f,first)};
+      if(!--left || mid.u==after.u)return after.f;
+      if((before.u>>23)==(after.u>>23) && after.u<0x7f800000u){
+         uint32_t delta=after.u-mid.u;
+         uint32_t skip=((after.u|0x7fffffu)-after.u)/delta;
+         if(skip>left)skip=left;
+         after.u+=skip*delta;
+         left-=skip;
+         ADDSTAT(5,skip);
+      }
+      a=after.f;
+   }
+   return a;
+}
+static inline void weighted(float *dens,uint32_t i,float x){
+   if(br_private->collect)parcel(i,x);
+   else dens[i]+=x;
+}
+
+#endif
 static inline void splat_bilinear(float *dens, int32_t W, int32_t H, double fx, double fy, float w) {
     if (fx < 0.0 || fy < 0.0 || fx >= (double)(W - 1) || fy >= (double)(H - 1)) return;
     int32_t ix = (int32_t)fx;
@@ -2359,6 +2613,27 @@ static inline void splat_bilinear(float *dens, int32_t W, int32_t H, double fx, 
     float omy = 1.0f - ty;
     size_t row0 = (size_t)iy * (size_t)W + (size_t)ix;
     size_t row1 = row0 + (size_t)W;
+#if defined(__wasm__)
+    if(lane_addr){
+        /* Select after acceptance, never clip the Metropolis hit test.
+           Test each edge cell separately for halo rows. */
+        uint32_t a=row0-br_private->start,b=row1-br_private->start;
+        uint32_t n=br_private->count,s=br_private->stride;
+        if(a<n)weighted(dens,a,w*omx*omy);
+        if(a+1<n)weighted(dens,a+1,w*tx*omy);
+        if(b<n)weighted(dens,b,w*omx*ty);
+        if(b+1<n)weighted(dens,b+1,w*tx*ty);
+        if(s){
+            float *q=br_private->sample;
+            uint32_t u=row0/s,v=row1/s;
+            if(u*s==row0)weighted(dens,(uint32_t)(q-dens)+u,w*omx*omy);
+            if((u+1)*s==row0+1)weighted(dens,(uint32_t)(q-dens)+u+1,w*tx*omy);
+            if(v*s==row1)weighted(dens,(uint32_t)(q-dens)+v,w*omx*ty);
+            if((v+1)*s==row1+1)weighted(dens,(uint32_t)(q-dens)+v+1,w*tx*ty);
+        }
+        return;
+    }
+#endif
     dens[row0]     += w * omx * omy;
     dens[row0 + 1] += w * tx  * omy;
     dens[row1]     += w * omx * ty;
@@ -2376,6 +2651,12 @@ static void plot_trajectory_upright(
         double ii = (double)traj_im[n];
         /* Upright seated figure: Re along vertical (py: -Re top, +Re bottom), Im along horizontal (px) */
         double fy  = half_h + (rr - center_re) * inv_scale;
+#if defined(__wasm__)
+        if(lane_addr && br_private->stride==0 && br_private->start%(uint32_t)W==0 && br_private->count%(uint32_t)W==0){
+           if(fy<((double)(br_private->start/(uint32_t)W)-1.0) ||
+              fy>=(double)((br_private->start+br_private->count)/(uint32_t)W)) continue;
+        }
+#endif
         double fx1 = half_w + (ii - center_im) * inv_scale;
         double fx2 = half_w + (-ii - center_im) * inv_scale; /* exact conjugate mirror */
         splat_bilinear(dens, W, H, fx1, fy, weight);
@@ -2383,6 +2664,34 @@ static void plot_trajectory_upright(
     }
 }
 
+#if defined(__wasm__)
+static __attribute__((noinline)) void repeat_current(
+ float *dens, int32_t W,int32_t H,float *re,float *im,int32_t len,int32_t hits,
+ double center_re,double center_im,double inv_scale,uint32_t repeat
+){
+    if(!repeat)return;
+    float w=(float)(1.0/(double)hits);
+    ADDSTAT(0,repeat);ADDSTAT(1,(uint64_t)(len-1)*repeat);
+    if(repeat>=br_private->threshold){
+       br_private->collect=1;
+       br_private->terms=br_private->unique=br_private->abort_fold=0;
+       plot_trajectory_upright(dens,W,H,re,im,len,w,center_re,center_im,inv_scale);
+       br_private->collect=0;
+       for(uint32_t j=0;j<br_private->unique;j++){
+           uint32_t h=BF->touched[j],a=BF->keys[h]-1;
+           if(!br_private->abort_fold)dens[a]=exact_cycles(dens[a],BF->head[h],repeat);
+           BF->keys[h]=0;
+       }
+       if(!br_private->abort_fold){
+          ADDSTAT(2,repeat-1);ADDSTAT(3,(uint64_t)(repeat-1)*(len-1));
+          ADDSTAT(4,br_private->terms);return;
+       }
+       ADDSTAT(6,1);
+    }
+    while(repeat--)plot_trajectory_upright(dens,W,H,re,im,len,w,center_re,center_im,inv_scale);
+}
+
+#endif
 BROT_EXPORT void ss_brot_metro_clear(uint32_t pixel_count) {
     float *dens = ss_brot_density_ptr(pixel_count);
     if (!dens) return;
@@ -2433,7 +2742,11 @@ BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, 
     int32_t H = (int32_t)g_uniforms[U_HEIGHT];
     if (W <= 1 || H <= 1 || proposals == 0) return 0;
 
+#if defined(__wasm__)
+    float *dens = ss_brot_density_ptr(lane_addr ? br_private->count : (uint32_t)W * (uint32_t)H);
+#else
     float *dens = ss_brot_density_ptr((uint32_t)W * (uint32_t)H);
+#endif
     if (!dens) return 0;
 
     int32_t min_iter = (int32_t)g_uniforms[U_METRO_MIN_ITER];
@@ -2480,6 +2793,10 @@ BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, 
     uint32_t steps_per_chain = proposals / num_chains;
     if (steps_per_chain < 16) { num_chains = 1; steps_per_chain = proposals; }
 
+#ifdef __wasm__
+    const int trace=lane_addr && br_trace((uint32_t)band,proposals,seed_lo,seed_hi,min_iter,max_iter,pscale);
+    const int replay=trace && br_private->read;
+#endif
     uint32_t total_accepted = 0;
     uint32_t total_orbits = 0;
 
@@ -2492,9 +2809,19 @@ BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, 
         double cur_re = 0.0, cur_im = 0.0;
         int32_t cur_hits = 0;
         int32_t cur_len = 0;
+#ifdef __wasm__
+        uint32_t postponed=0;
+        if(trace && !replay)br_private->map[ch]=200;
+#endif
 
         /* Find an initial escaping point near diverse boundary seed or uniform disk |c| <= 2.1 */
         for (int32_t tries = 0; tries < 200; ++tries) {
+#ifdef __wasm__
+            if(replay && tries!=br_private->map[ch]){
+                metro_next_u64(&rng);metro_next_u64(&rng);
+                ADDSTAT(7,1);continue;
+            }
+#endif
             double tr, ti;
             if (tries < 64) {
                 int32_t si = (int32_t)((ch + (uint32_t)tries) & 15U);
@@ -2512,6 +2839,9 @@ BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, 
             int32_t len = 0;
             int32_t h = metro_trace_orbit(tr, ti, min_iter, max_iter, re_min, re_max, im_max, cur_re_buf, cur_im_buf, &len);
             if (h > 0) {
+#ifdef __wasm__
+                if(trace && !replay)br_private->map[ch]=(uint8_t)tries;
+#endif
                 cur_re = tr; cur_im = ti; cur_hits = h; cur_len = len;
                 break;
             }
@@ -2522,6 +2852,14 @@ BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, 
         for (uint32_t st = 0; st < steps_per_chain + 12U; ++st) {
             double prop_re, prop_im;
             int is_global = (metro_u01(&rng) < 0.05);
+#ifdef __wasm__
+            if(replay && !taped(ch,st)){
+                metro_next_u64(&rng);metro_next_u64(&rng);
+                if(!is_global)metro_next_u64(&rng);
+                if(st>=12){postponed++;total_orbits++;}
+                ADDSTAT(8,1);continue;
+            }
+#endif
             if (is_global) {
                 double ang = SS_TWO_PI * metro_u01(&rng);
                 double rad = 2.08 * ss_sqrt(metro_u01(&rng));
@@ -2538,6 +2876,20 @@ BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, 
             int32_t prop_len = 0;
             int32_t prop_hits = metro_trace_orbit(prop_re, prop_im, min_iter, max_iter, re_min, re_max, im_max, prop_re_buf, prop_im_buf, &prop_len);
 
+#ifdef __wasm__
+            if(trace){
+                if(prop_hits>0){
+                    if(!replay)note(ch,st);
+                    ADDSTAT(9,1);
+                }else if(st>=12){
+                    postponed++;total_orbits++;continue;
+                }
+                if(postponed){
+                   repeat_current(dens,W,H,cur_re_buf,cur_im_buf,cur_len,cur_hits,center_re,center_im,inv_scale,postponed);
+                   postponed=0;
+                }
+            }
+#endif
             /* Unbiased Metropolis contribution F(c) = hits, divided back out by 1/F(c) on deposit */
             double alpha = (prop_hits > 0) ? ss_min(1.0, (double)prop_hits / (double)cur_hits) : 0.0;
             if (st >= 12U) {
@@ -2564,6 +2916,9 @@ BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, 
                 total_accepted++;
             }
         }
+#ifdef __wasm__
+        if(postponed)repeat_current(dens,W,H,cur_re_buf,cur_im_buf,cur_len,cur_hits,center_re,center_im,inv_scale,postponed);
+#endif
     }
 
     g_metro_last_accepted = total_accepted;
@@ -2572,8 +2927,13 @@ BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, 
 
 /* Shared 5x5/3x3 variance-adaptive optical reconstruction + obsidian noise floor +
  * zero-preserving filmic spectral tone map (NO AgX log lift -> pure #000000 void, zero speckle!). */
+/* Round the same pair at its observation. A second full planar
+ * image is unnecessary. The original unpaired reader keeps its ABI. */
+static inline float paired(const float *q,uint32_t i,uint32_t mate){
+    return mate ? q[i]+q[i+mate] : q[i];
+}
 static uint32_t tonemap_planar_region(
-    const float *ch0, const float *ch1, const float *ch2,
+    const float *ch0, const float *ch1, const float *ch2, uint32_t mate,
     int32_t W, int32_t src_y0, int32_t src_rows, int32_t y0, int32_t y1, uint32_t *rgba_out
 ) {
     double norm0 = ss_max(1e-9, g_uniforms[U_METRO_NORM_B]); /* Short: 99.6th pct */
@@ -2615,35 +2975,35 @@ static uint32_t tonemap_planar_region(
                 cx[k] = c;
             }
             size_t i0 = ro2 + (size_t)px;
-            double v0 = (double)ch0[i0] * inv0;
-            double v1 = (double)ch1[i0] * inv1;
-            double v2 = (double)ch2[i0] * inv2;
+            double v0 = (double)paired(ch0,i0,mate) * inv0;
+            double v1 = (double)paired(ch1,i0,mate) * inv1;
+            double v2 = (double)paired(ch2,i0,mate) * inv2;
 
             /* Fast 3x3 Gaussian (preserves 1:1 caustic filaments while suppressing single-pixel shot noise) */
-            double b3_0 = ((double)ch0[ro1 + cx[1]] + 2.0 * (double)ch0[ro1 + px] + (double)ch0[ro1 + cx[3]] +
-                           2.0 * (double)ch0[ro2 + cx[1]] + 4.0 * (double)ch0[i0] + 2.0 * (double)ch0[ro2 + cx[3]] +
-                           (double)ch0[ro3 + cx[1]] + 2.0 * (double)ch0[ro3 + px] + (double)ch0[ro3 + cx[3]]) * (0.0625 * inv0);
-            double b3_1 = ((double)ch1[ro1 + cx[1]] + 2.0 * (double)ch1[ro1 + px] + (double)ch1[ro1 + cx[3]] +
-                           2.0 * (double)ch1[ro2 + cx[1]] + 4.0 * (double)ch1[i0] + 2.0 * (double)ch1[ro2 + cx[3]] +
-                           (double)ch1[ro3 + cx[1]] + 2.0 * (double)ch1[ro3 + px] + (double)ch1[ro3 + cx[3]]) * (0.0625 * inv1);
-            double b3_2 = ((double)ch2[ro1 + cx[1]] + 2.0 * (double)ch2[ro1 + px] + (double)ch2[ro1 + cx[3]] +
-                           2.0 * (double)ch2[ro2 + cx[1]] + 4.0 * (double)ch2[i0] + 2.0 * (double)ch2[ro2 + cx[3]] +
-                           (double)ch2[ro3 + cx[1]] + 2.0 * (double)ch2[ro3 + px] + (double)ch2[ro3 + cx[3]]) * (0.0625 * inv2);
+            double b3_0 = ((double)paired(ch0,ro1 + cx[1],mate) + 2.0 * (double)paired(ch0,ro1 + px,mate) + (double)paired(ch0,ro1 + cx[3],mate) +
+                           2.0 * (double)paired(ch0,ro2 + cx[1],mate) + 4.0 * (double)paired(ch0,i0,mate) + 2.0 * (double)paired(ch0,ro2 + cx[3],mate) +
+                           (double)paired(ch0,ro3 + cx[1],mate) + 2.0 * (double)paired(ch0,ro3 + px,mate) + (double)paired(ch0,ro3 + cx[3],mate)) * (0.0625 * inv0);
+            double b3_1 = ((double)paired(ch1,ro1 + cx[1],mate) + 2.0 * (double)paired(ch1,ro1 + px,mate) + (double)paired(ch1,ro1 + cx[3],mate) +
+                           2.0 * (double)paired(ch1,ro2 + cx[1],mate) + 4.0 * (double)paired(ch1,i0,mate) + 2.0 * (double)paired(ch1,ro2 + cx[3],mate) +
+                           (double)paired(ch1,ro3 + cx[1],mate) + 2.0 * (double)paired(ch1,ro3 + px,mate) + (double)paired(ch1,ro3 + cx[3],mate)) * (0.0625 * inv1);
+            double b3_2 = ((double)paired(ch2,ro1 + cx[1],mate) + 2.0 * (double)paired(ch2,ro1 + px,mate) + (double)paired(ch2,ro1 + cx[3],mate) +
+                           2.0 * (double)paired(ch2,ro2 + cx[1],mate) + 4.0 * (double)paired(ch2,i0,mate) + 2.0 * (double)paired(ch2,ro2 + cx[3],mate) +
+                           (double)paired(ch2,ro3 + cx[1],mate) + 2.0 * (double)paired(ch2,ro3 + px,mate) + (double)paired(ch2,ro3 + cx[3],mate)) * (0.0625 * inv2);
 
             /* True 5x5 Gaussian for silky grain-free nebula veils & outer background rejection */
             double s5_0 = 0.0, s5_1 = 0.0, s5_2 = 0.0;
             for (int ky = 0; ky < 5; ++ky) {
                 double wy = W5[ky];
                 size_t rbase = ro[ky];
-                double r0 = (double)ch0[rbase + cx[0]] + 4.0 * (double)ch0[rbase + cx[1]] +
-                            6.0 * (double)ch0[rbase + cx[2]] + 4.0 * (double)ch0[rbase + cx[3]] +
-                            (double)ch0[rbase + cx[4]];
-                double r1 = (double)ch1[rbase + cx[0]] + 4.0 * (double)ch1[rbase + cx[1]] +
-                            6.0 * (double)ch1[rbase + cx[2]] + 4.0 * (double)ch1[rbase + cx[3]] +
-                            (double)ch1[rbase + cx[4]];
-                double r2 = (double)ch2[rbase + cx[0]] + 4.0 * (double)ch2[rbase + cx[1]] +
-                            6.0 * (double)ch2[rbase + cx[2]] + 4.0 * (double)ch2[rbase + cx[3]] +
-                            (double)ch2[rbase + cx[4]];
+                double r0 = (double)paired(ch0,rbase + cx[0],mate) + 4.0 * (double)paired(ch0,rbase + cx[1],mate) +
+                            6.0 * (double)paired(ch0,rbase + cx[2],mate) + 4.0 * (double)paired(ch0,rbase + cx[3],mate) +
+                            (double)paired(ch0,rbase + cx[4],mate);
+                double r1 = (double)paired(ch1,rbase + cx[0],mate) + 4.0 * (double)paired(ch1,rbase + cx[1],mate) +
+                            6.0 * (double)paired(ch1,rbase + cx[2],mate) + 4.0 * (double)paired(ch1,rbase + cx[3],mate) +
+                            (double)paired(ch1,rbase + cx[4],mate);
+                double r2 = (double)paired(ch2,rbase + cx[0],mate) + 4.0 * (double)paired(ch2,rbase + cx[1],mate) +
+                            6.0 * (double)paired(ch2,rbase + cx[2],mate) + 4.0 * (double)paired(ch2,rbase + cx[3],mate) +
+                            (double)paired(ch2,rbase + cx[4],mate);
                 s5_0 += wy * r0;
                 s5_1 += wy * r1;
                 s5_2 += wy * r2;
@@ -2739,8 +3099,21 @@ BROT_EXPORT uint32_t ss_brot_metro_tonemap_rows(int32_t y0, int32_t y1, uint32_t
     size_t plane = (size_t)W * (size_t)H;
     float *ch0 = ss_brot_density_ptr((uint32_t)(plane * 3U));
     if (!ch0) return 0;
-    return tonemap_planar_region(ch0, ch0 + plane, ch0 + plane * 2U, W, 0, H, y0, y1, rgba_out);
+    return tonemap_planar_region(ch0, ch0 + plane, ch0 + plane * 2U, 0, W, 0, H, y0, y1, rgba_out);
 }
+
+#if defined(__wasm__)
+/* Rows in a resident halo of reduced pairs, global viewport unchanged. */
+BROT_EXPORT uint32_t br_lane_tone(uint32_t from,uint32_t rows,uint32_t y0,uint32_t y1) {
+    if(!lane_addr)return 0;
+    uint32_t w=(uint32_t)g_uniforms[U_WIDTH], h=(uint32_t)g_uniforms[U_HEIGHT];
+    if(!w || !rows || y0<from || y1<=y0 || (uint64_t)from+rows>h || y1>from+rows ||
+       (uint64_t)w*rows>SLOT_FLOATS || (uint64_t)w*(y1-y0)>LANE_PIXELS)return 0;
+    const float *ch=(float *)(uintptr_t)FIELD_BEGIN;
+    return tonemap_planar_region(ch,ch+2*SLOT_FLOATS,ch+4*SLOT_FLOATS,SLOT_FLOATS,
+                                 w,from,rows,y0,y1,br_private->pixels);
+}
+#endif
 
 /* Strip-local tone mapper: expects g_tm_base to hold 3 planar strips of (src_rows * W) floats
  * covering global rows [src_y0 .. src_y0 + src_rows - 1], containing [max(0, y0-2) .. min(H-1, y1+1)]. */
@@ -2756,7 +3129,7 @@ BROT_EXPORT uint32_t ss_brot_metro_tonemap_strip(
     size_t plane = (size_t)W * (size_t)src_rows;
     float *ch0 = ss_brot_tonemap_slab_ptr((uint32_t)(plane * 3U));
     if (!ch0) return 0;
-    return tonemap_planar_region(ch0, ch0 + plane, ch0 + plane * 2U, W, src_y0, src_rows, y0, y1, rgba_out);
+    return tonemap_planar_region(ch0, ch0 + plane, ch0 + plane * 2U, 0, W, src_y0, src_rows, y0, y1, rgba_out);
 }
 
 /* =========================================================================
@@ -3075,7 +3448,7 @@ BROT_EXPORT OpticalCommand *ss_plate_prepare(void) {
     plate.lens[19]=0;
     plate.lens[89]=0;
     plate.lens[92]=0;
-    plate.lens[93]=0;
+    plate.lens[93]=plate.lens[94]=0;
     plate.lens[124]=plate.lens[125]=plate.lens[126]=0;
     if(family==BROT_FAM_JULIA && !u[U_USE_PERTURB])julia_capture();
     if(interior) {
@@ -3181,7 +3554,30 @@ BROT_EXPORT OpticalCommand *ss_plate_prepare(void) {
         plate.unchanged=plate.active=0;
         return &plate;
     }
-    plate.unchanged=orbit_prefix;
+    int cut=known_run<g_ref_len?known_run:g_ref_len;
+    if(family==0 && visit_role>0 && !lane_addr && cut>9 && g_ref_len-cut+9<=256){
+        /* The main visit never executes a Metropolis batch. Reuse an
+           inactive trajectory for a head, two words and the full tail. */
+        float *p=g_metro_prop_re;
+        int n=g_ref_len-cut+9;
+        int first=packed_before?4*n:0;
+        if(!packed_cached){
+        for(int j=0;j<4*n;j++){
+            float x=optical_orbit[j<36?j:j+4*(cut-9)];
+            if(j<first && ((OrbitWord){.f=x}).u!=((OrbitWord){.f=p[j]}).u)first=j;
+            p[j]=x;
+        }
+        packed_cached=first+1;
+        }
+        plate.lens[94]=(float)cut;
+        plate.unchanged=(uint32_t)((packed_cached-1)/4);
+        plate.active=(uint32_t)n;
+        packed_before=1;
+        bind_plane(p,256,1,1,4,0);
+        return &plate;
+    }
+    plate.unchanged=packed_before?0:orbit_prefix;
+    packed_before=packed_cached=0;
     plate.active=g_ref_len>0?(uint32_t)g_ref_len:0;
     bind_plane(optical_orbit,256,g_ref_len>0?(uint32_t)(g_ref_len+255)/256:1,1,4,0);
     return &plate;

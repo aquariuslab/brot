@@ -13,6 +13,7 @@ const MAX_RECYCLED_BUFFERS = 4;
 
 let wasmExports = null;
 let laneId = 0;
+let attached = false;
 let frame = null;
 let lastPreparedGen = -1;
 let lastPreparedW = 0;
@@ -57,7 +58,7 @@ function acquireStripBuffer(stripBytes) {
 }
 
 function loadEscapeInputs(ex, msg, reserveBytes) {
-  const rgbaPtr = ex.ss_brot_rgba_ptr(Math.max(64, reserveBytes));
+  const rgbaPtr = ex.ss_brot_rgba_ptr(Math.max(64, attached ? Math.min(4*65536,reserveBytes) : reserveBytes));
   if (!rgbaPtr) return false;
   const dirtyMask = typeof msg.dirtyMask === 'number' ? msg.dirtyMask : DIRTY_ALL;
 
@@ -151,13 +152,17 @@ self.onmessage = async (ev) => {
       const mod = msg.module instanceof WebAssembly.Module
         ? msg.module
         : await WebAssembly.compile(msg.wasmBytes);
-      // The mounted visit already compiled this module. Its lanes keep
-      // their native density address readable at a completed wave.
-      const imports = msg.lanePages ? {env:{memory:new WebAssembly.Memory({
-        initial:msg.lanePages,maximum:4096,shared:true
-      })}} : {};
-      const inst = await WebAssembly.instantiate(mod, imports);
-      wasmExports = inst.exports;
+      attached = !!msg.memory;
+      if(attached){
+        // No data or stack stores in the owner until this lane is bound.
+        const ex = new WebAssembly.Instance(mod,{env:{memory:msg.memory}}).exports;
+        ex.__stack_pointer.value = msg.bank + (10*laneId+1)*65536;
+        const bytes=ex.br_lane_bind(laneId);
+        if(!bytes || bytes>9*65536) throw Error("Lane layout");
+        wasmExports = ex;
+      }else{
+        wasmExports = new WebAssembly.Instance(mod,{}).exports;
+      }
       self.postMessage({ type: 'ready', workerId: laneId });
     } catch (err) {
       self.postMessage({ type: 'error', workerId: laneId, error: String(err) });
@@ -165,9 +170,38 @@ self.onmessage = async (ev) => {
     return;
   }
 
+  if(msg.type === 'retire'){
+    self.postMessage({type:'retired',workerId:laneId});
+    self.close();
+    return;
+  }
   const ex = wasmExports;
   if (!ex) return;
-
+  if(msg.type === 'fold'){
+    const reply={type:'folded',workerId:laneId,session:msg.session,id:msg.id};
+    try{
+      if(!attached)throw Error("Detached");
+      const u=new Float64Array(ex.memory.buffer,ex.ss_brot_uniforms_ptr(),64);
+      if(msg.uniforms)u.set(msg.uniforms);
+      if(msg.op==='open'){
+        lastPreparedGen=-1;
+        frame=null;
+      }else if(msg.op==='advance'){
+        u[23]=msg.band;
+        u[24]=msg.minIter;
+        u[25]=msg.maxIter;
+        if(!ex.br_lane_field(msg.slot,msg.start,msg.count,msg.step))throw Error("Density window");
+        reply.orbits=ex.ss_brot_metro_accumulate(msg.band,msg.proposals,msg.lo,msg.hi)>>>0;
+        reply.accepted=ex.ss_brot_metro_last_accepted()>>>0;
+      }else if(msg.op==='light'){
+        ex.br_lane_tone(msg.from,msg.height,msg.y,msg.end);
+        reply.ptr=ex.ss_brot_rgba_ptr((msg.end-msg.y)*u[2]*4);
+        if(!reply.ptr)throw Error("Strip window");
+      }else throw Error("Unknown operation");
+    }catch(err){reply.error=String(err)}
+    self.postMessage(reply);
+    return;
+  }
   if (msg.type === 'frame') {
     const width = msg.width | 0;
     const height = msg.height | 0;
@@ -203,6 +237,16 @@ self.onmessage = async (ev) => {
     const y1 = msg.y1 | 0;
     if (!frame || frame.frameId !== msg.frameId) {
       self.postMessage({ type: 'strip', frameId: msg.frameId, workerId: laneId, y0, y1, stale: true });
+      return;
+    }
+    if(attached && frame.mode==='escape'){
+      const ptr=ex.ss_brot_rgba_ptr(frame.width*(y1-y0)*4);
+      if(!ptr){self.postMessage({type:'error',error:'strip extent',workerId:laneId});return}
+      const lit=ex.ss_brot_render_rows(y0,y1,ptr)>>>0;
+      const rebases=ex.ss_brot_last_glitch_rebases()>>>0;
+      // No following band may overwrite this address until its reader
+      // acknowledges this one by asking for the next.
+      self.postMessage({type:'strip',frameId:msg.frameId,workerId:laneId,y0,y1,ptr,lit,rebases});
       return;
     }
     const strip =

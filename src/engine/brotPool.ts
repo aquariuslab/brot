@@ -1,6 +1,7 @@
 // Build the high-precision reference once per view, then submit the native optical pass.
 // SIMD workers handle CPU fallback and the two Metropolis families.
 
+import { ParentDensity } from "./parentDensity";
 import { compileProgram } from "./worldFiles";
 import { NativePlate, type PlateMachine } from "./nativePlate";
 import {
@@ -52,6 +53,8 @@ export interface BrotFrameInput {
 
 export interface BrotWasmExports extends PlateMachine {
   readonly memory: WebAssembly.Memory;
+  br_site_open():number;
+  ss_v12_rgba_ptr():number;
   ss_brot_uniforms_ptr(): number;
   ss_brot_center_re_ptr(): number;
   ss_brot_center_im_ptr(): number;
@@ -98,6 +101,7 @@ interface WorkerMessage {
   readonly width?: number;
   readonly stale?: boolean;
   readonly shared?: boolean;
+  readonly ptr?:number;
   readonly byteLength?: number;
   readonly buffer?: ArrayBuffer;
   readonly rebases?: number;
@@ -177,7 +181,7 @@ export function supportsSharedBrotSlab(): boolean {
 
 function planBands(height: number, maxRows = 96): { rows: number; bands: Array<[number, number]> } {
   const h = Math.max(1, Math.floor(height));
-  const rows = Math.max(16, Math.min(maxRows, Math.ceil(h / 12)));
+  const rows = Math.min(maxRows, Math.max(16, Math.ceil(h / 12)));
   const bands: Array<[number, number]> = [];
   for (let y = 0; y < h; y += rows) bands.push([y, Math.min(h, y + rows)]);
   const mid = h * 0.5;
@@ -465,6 +469,8 @@ export class SoftspaceBrotPool {
     this.metroNeedsTonemap = false;
     this.metroPendingFinalTonemap = false;
     if (!keepMetroDensity) {
+      this.fold?.stop();
+      this.fold=null;
       this.densities.fill(undefined);
       this.frozenEven=null;
       this.metroSessionId = ++this.metroSessionSeq;
@@ -523,6 +529,14 @@ export class SoftspaceBrotPool {
 
   readonly optics = new NativePlate();
   onMachine?: (machine: BrotWasmExports, mod: WebAssembly.Module, bytes: ProgramSource) => void;
+  private strip:ImageData|null=null;
+  private work=0;
+  private bank=0;
+  private fold:ParentDensity|null=null;
+  private retiring?:Promise<void>;
+
+  drained(){return this.retiring ?? Promise.resolve()}
+
   private startLanes?: () => void;
   private async boot(): Promise<void> {
     // Back detaches the stage while bytes may still be arriving. Keep
@@ -538,10 +552,16 @@ export class SoftspaceBrotPool {
       const mainInst = "instance" in program ? program.instance : await WebAssembly.instantiate(mod, {});
       if(this.disposed)return;
       this.mainEx = mainInst.exports as unknown as BrotWasmExports;
+      if((bytes as ProgramSource).attached){
+        this.work=this.mainEx.br_site_open();
+        this.bank=this.mainEx.ss_v12_rgba_ptr();
+        if(!this.work||!this.bank)throw Error("Brot site layout");
+      }
       this.onMachine?.(this.mainEx, mod, bytes);
       if (this.disposed) return;
 
       this.startLanes = () => {
+        if(this.retiring)return;
         const cores =
           typeof navigator !== "undefined" && navigator.hardwareConcurrency
             ? navigator.hardwareConcurrency
@@ -552,11 +572,13 @@ export class SoftspaceBrotPool {
 
         for (let i = 0; i < numWorkers; i++) {
           const w = new Worker(workerUrl);
-          w.onmessage = (ev) => this.handleWorkerMessage(ev.data as WorkerMessage);
+          w.onmessage = (ev) => {
+            if(ev.data.type!=="folded")this.handleWorkerMessage(ev.data as WorkerMessage);
+          };
           w.onerror = () => {
             this.failed = true;
           };
-          w.postMessage({ type: "init", workerId: i, module: mod, lanePages:(bytes as ProgramSource).lanePages });
+          w.postMessage({ type: "init", workerId: i, module: mod, memory:this.work?this.mainEx!.memory:undefined, bank:this.bank });
           this.workers.push(w);
         }
       };
@@ -822,6 +844,31 @@ export class SoftspaceBrotPool {
       return;
     }
     if (msg.type === "prepared") return;
+    if(this.work && this.activeMode==="escape"){
+      if(msg.type!=="strip" || msg.stale)return;
+      const w=this.activeW,y=msg.y0??-1,h=(msg.y1??-1)-y;
+      if(!msg.ptr || y<0 || h<1 || y+h>this.activeH || h*w>65536 ||
+        !this.strip || h>this.strip.height || !this.presentCtx){
+        this.failed=true;
+        return;
+      }
+      this.strip.data.set(new Uint8Array(this.mainEx!.memory.buffer,msg.ptr,h*w*4));
+      this.presentCtx.putImageData(this.strip,0,y,0,0,w,h);
+      this.activeGlitchRebases+=msg.rebases??0;
+      if(++this.bandsDone===this.bandQueue.length){
+        this.frameInFlight=false;
+        this.lastGlitchRebasesVal=this.activeGlitchRebases;
+        this.hasCompletedFrame=true;
+        this.presentedWVal=w;
+        this.presentedHVal=this.activeH;
+        this.presentedStageVal=this.activeStage;
+        this.presentedSceneGen=this.activeSceneGen;
+        this.settledVal=this.activeStage===2;
+        this.optics.copy(this.presentCanvas!,++this.completedFrames);
+        this.notifyWaiters();
+      }else this.handOutBand(lane);
+      return;
+    }
     if (msg.type !== "strip" || msg.stale || !this.assembleImg || !this.assemble32) {
       if (msg.buffer && lane >= 0) this.transferRing.returnBuffer(lane, msg.buffer);
       return;
@@ -903,7 +950,7 @@ export class SoftspaceBrotPool {
     this.densities.fill(undefined);
   }
 
-  private startMetroSession(nativeW: number, nativeH: number, input: BrotFrameInput): void {
+  private startMetroSession(nativeW: number, nativeH: number, input: BrotFrameInput, surface: NativePlate): void {
     const nWorkers = this.workers.length;
     if (nWorkers === 0) return;
 
@@ -929,8 +976,48 @@ export class SoftspaceBrotPool {
 
     this.densities.fill(undefined);
     this.frozenEven=null;
-    this.ensureMetroBuffers(nativeW, nativeH);
     this.packUniformsAndRef(nativeW, nativeH, input);
+    if(this.work){
+      this.fold?.stop();
+      this.activeFrameId=++this.frameSeq;
+      this.frameInFlight=false;
+      this.lastUniformHash=-1;
+      this.lastRefSentKey=null;
+      this.lastRefSentEpoch=-1;
+      this.workerPrepGen++;
+      this.assembleImg=this.assemble32=null;
+      this.strip=null;
+      this.sharedRgba=this.sharedRgbaView=null;
+      this.hasCompletedFrame=false;
+      if(!this.ensurePresentCanvas(nativeW,nativeH)||!this.presentCtx)return;
+      this.uniforms[U_METRO_MONO]=input.family==="buddhabrot"?1:0;
+      const session=this.metroSessionId;
+      this.fold=new ParentDensity(this.workers,this.mainEx!.memory,this.work,this.work+280000*4,
+         session,nativeW,nativeH,input.metroSeedBase>>>0,METRO_SLOT_SPECS,this.uniforms.slice(),this.presentCtx,{
+        progress:(wave,accepted,requests)=>{
+          this.metroWavesDone=wave;
+          this.metroAcceptedVal=accepted;
+          this.metroProposalsVal=this.metroSamplesVal=requests;
+        },
+        plate:(wave,norms)=>{
+          if(session!==this.metroSessionId || !this.presentCanvas || this.disposed)return;
+          this.uniforms.set(norms,U_METRO_NORM_R);
+          this.presentedWVal=nativeW;
+          this.presentedHVal=nativeH;
+          this.settledVal=wave===this.metroWavesTotal;
+          this.presentedStageVal=this.settledVal?2:1;
+          this.hasCompletedFrame=true;
+          this.presentedSceneGen=this.sceneGen;
+          this.completedFrames++;
+          surface.copy(this.presentCanvas,this.completedFrames);
+          this.notifyWaiters();
+        },
+        failure:e=>{this.failed=true;console.error("Brot observation failed",e)}
+      });
+      this.fold.start();
+      return;
+    }
+    this.ensureMetroBuffers(nativeW, nativeH);
 
     for (let i = 0; i < nWorkers; i++) {
       const slot = nWorkers >= METRO_LOGICAL_SLOTS ? i : i * 2;
@@ -1077,17 +1164,23 @@ export class SoftspaceBrotPool {
       if (geoKey !== this.metroKey) {
         this.metroKey = geoKey;
         this.metroVisualKey = visKey;
-        this.startMetroSession(nativeW, nativeH, input);
+        this.startMetroSession(nativeW, nativeH, input,ctx);
       } else if (visKey !== this.metroVisualKey) {
         this.metroVisualKey = visKey;
         this.metroLastInput = input;
-        if (this.metroWavesDone > 0) {
+        if(this.fold){
+          this.packUniformsAndRef(nativeW,nativeH,input);
+          this.uniforms[U_METRO_MONO]=input.family==="buddhabrot"?1:0;
+          this.settledVal=false;
+          this.fold.recolour(this.uniforms.slice());
+        }else if (this.metroWavesDone > 0) {
           this.metroNeedsTonemap = true;
           this.metroPendingFinalTonemap = this.metroWavesDone >= this.metroWavesTotal;
           this.settledVal = false;
         }
       }
 
+      if(this.fold)return this.hasCompletedFrame;
       if (this.metroNeedsTonemap && !this.frameInFlight) {
         this.metroNeedsTonemap = false;
         const isFinal = this.metroPendingFinalTonemap;
@@ -1103,6 +1196,8 @@ export class SoftspaceBrotPool {
 
     // Cancel any background Metropolis session if switched back to an escape-time family
     if (this.metroKey !== "") {
+      this.fold?.stop();
+      this.fold=null;
       this.metroKey = "";
       this.metroVisualKey = "";
       this.metroSessionId = ++this.metroSessionSeq;
@@ -1196,6 +1291,7 @@ export class SoftspaceBrotPool {
       }
     }
 
+    if(this.work && this.frameInFlight)return this.hasCompletedFrame;
     if (this.hasCompletedFrame && this.presentCanvas) {
       if (this.presentW !== backingW || this.presentH !== backingH) return false;
       return ctx.copy(this.presentCanvas,this.completedFrames);
@@ -1253,19 +1349,23 @@ export class SoftspaceBrotPool {
     this.lastDispatchedW = rw;
     this.lastDispatchedH = rh;
 
-    if (!this.assembleImg || this.assembleImg.width !== rw || this.assembleImg.height !== rh) {
+    const plan=planBands(rh,this.work ? Math.min(32,Math.max(1,Math.floor(65536/rw))) : 32);
+    if(this.work){
+      if(!this.ensurePresentCanvas(rw,rh))return;
+      if(!this.strip || this.strip.width!==rw || this.strip.height!==plan.rows)
+        this.strip=new ImageData(rw,plan.rows);
+    }else if (!this.assembleImg || this.assembleImg.width !== rw || this.assembleImg.height !== rh) {
       this.assembleImg = new ImageData(rw, rh);
       this.assemble32 = new Uint32Array(this.assembleImg.data.buffer);
     }
 
-    const sharedRgba = this.ensureSharedRgba(rw * rh * 4);
-    const plan = planBands(rh, 32);
+    const sharedRgba=this.work?null:this.ensureSharedRgba(rw * rh * 4);
     this.activeFrameId = ++this.frameSeq;
     this.activeW = rw;
     this.activeH = rh;
     this.activeStage = stage;
     this.activeSceneGen = this.sceneGen;
-    this.activeUsesShared = sharedRgba !== null;
+    this.activeUsesShared = !!this.work || sharedRgba !== null;
     this.activeMode = "escape";
     this.activeGlitchRebases = 0;
     this.bandQueue = plan.bands;
@@ -1307,13 +1407,27 @@ export class SoftspaceBrotPool {
       }
     }
 
-    for (let depth = 0; depth < PIPELINE_DEPTH; depth++) {
+    for (let depth = 0; depth < (this.work?1:PIPELINE_DEPTH); depth++) {
       for (let i = 0; i < nWorkers; i++) this.handOutBand(i);
     }
   }
 
   private releaseLanes(): void {
-    for (const worker of this.workers) {
+    this.fold?.stop();
+    this.fold=null;
+    if(this.work && this.workers.length){
+      // The next stage borrows these pages only after every outstanding
+      // synchronous store has finished in each worker's message queue.
+      this.retiring=Promise.all(this.workers.map(worker=>new Promise<void>((resolve,reject)=>{
+        worker.onmessage=ev=>{
+          if(ev.data.type!=="retired")return;
+          worker.terminate();
+          resolve();
+        };
+        worker.onerror=()=>reject(Error("Unconfirmed Brot retirement"));
+        worker.postMessage({type:"retire"});
+      }))).then(()=>{this.retiring=undefined});
+    }else for (const worker of this.workers) {
       worker.onmessage=null;
       worker.onerror=null;
       worker.terminate();
@@ -1327,6 +1441,7 @@ export class SoftspaceBrotPool {
     this.lastUniformHash=-1;
     this.lastRefSentKey=null;
     this.lastRefSentEpoch=-1;
+    this.strip=null;
     this.assembleImg=this.assemble32=null;
     this.presentCanvas=this.presentCtx=null;
     this.presentW=this.presentH=0;

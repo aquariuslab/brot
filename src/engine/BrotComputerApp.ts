@@ -736,6 +736,8 @@ export class BrotComputerApp implements BrotComputerController {
     }
   }
 
+  drained(): Promise<void> { return this.pool.drained(); }
+
   dispose(): void {
     if (this.disposed) return;
     this.stop();

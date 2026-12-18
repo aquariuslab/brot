@@ -9,7 +9,7 @@ declare global {
     terminate():void;
   }
   type ProgramSource = Pick<ArrayBuffer, "byteLength" | "slice"> & {
-    readonly lanePages?:number;
+    readonly attached?:boolean;
     observe?:(lane:number,receive:(data:unknown)=>void)=>LensLane;
   };
   interface Window {
@@ -66,6 +66,7 @@ function boot(): MountedStage {
     async close(){
       ui?.dispose();
       app.dispose();
+      await app.drained();
       if(window.__aquariusBrot===app)delete window.__aquariusBrot;
     }
   };
