@@ -9,6 +9,7 @@ declare global {
     terminate():void;
   }
   type ProgramSource = Pick<ArrayBuffer, "byteLength" | "slice"> & {
+    readonly lanePages?:number;
     observe?:(lane:number,receive:(data:unknown)=>void)=>LensLane;
   };
   interface Window {

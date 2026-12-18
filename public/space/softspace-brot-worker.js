@@ -151,7 +151,12 @@ self.onmessage = async (ev) => {
       const mod = msg.module instanceof WebAssembly.Module
         ? msg.module
         : await WebAssembly.compile(msg.wasmBytes);
-      const inst = await WebAssembly.instantiate(mod, {});
+      // The mounted visit already compiled this module. Its lanes keep
+      // their native density address readable at a completed wave.
+      const imports = msg.lanePages ? {env:{memory:new WebAssembly.Memory({
+        initial:msg.lanePages,maximum:4096,shared:true
+      })}} : {};
+      const inst = await WebAssembly.instantiate(mod, imports);
       wasmExports = inst.exports;
       self.postMessage({ type: 'ready', workerId: laneId });
     } catch (err) {
@@ -291,47 +296,32 @@ self.onmessage = async (ev) => {
     const accepted = ex.ss_brot_metro_last_accepted() >>> 0;
     const batchMs = performance.now() - t0;
 
-    // Copy lane density into fixed logical slot [0..5] inside sharedLaneDensity (or transfer copy)
-    const count = metroW * metroH;
-    const dPtr = ex.ss_brot_density_ptr(count >>> 0);
     const laneSlot = msg.laneSlot | 0;
-    if (dPtr && typeof SharedArrayBuffer !== 'undefined' && msg.sharedLaneDensity instanceof SharedArrayBuffer) {
-      const slotOffset = laneSlot * count;
-      const src = new Float32Array(ex.memory.buffer, dPtr, count);
-      new Float32Array(msg.sharedLaneDensity, slotOffset * 4, count).set(src);
-      self.postMessage({
-        type: 'metro_batch_done',
-        sessionId: msg.sessionId,
-        batchId: msg.batchId,
-        workerId: laneId,
-        laneSlot,
-        band,
-        orbits,
-        accepted,
-        proposals,
-        batchMs,
-        shared: true,
-      });
-    } else if (dPtr) {
-      const copy = new Float32Array(count);
-      copy.set(new Float32Array(ex.memory.buffer, dPtr, count));
-      self.postMessage(
-        {
-          type: 'metro_batch_done',
-          sessionId: msg.sessionId,
-          batchId: msg.batchId,
-          workerId: laneId,
-          laneSlot,
-          band,
-          orbits,
-          accepted,
-          proposals,
-          batchMs,
-          shared: false,
-          densityBuffer: copy.buffer,
-        },
-        [copy.buffer]
-      );
+    const reply = {type:'metro_batch_done',sessionId:msg.sessionId,batchId:msg.batchId,
+      workerId:laneId,laneSlot,band,orbits,accepted,proposals,batchMs};
+    // No reduction can read this wave. Its complete cumulative state
+    // remains in the machine for the next proposal, including phase two.
+    if (msg.publishDensity === false) {
+      self.postMessage(reply);
+      return;
+    }
+    const count = metroW * metroH;
+    const at = ex.ss_brot_density_ptr(count >>> 0);
+    if (!at) {
+      self.postMessage({type:'error',workerId:laneId,error:'density allocation'});
+      return;
+    }
+    const source = new Float32Array(ex.memory.buffer,at,count);
+    if (typeof SharedArrayBuffer !== 'undefined' && source.buffer instanceof SharedArrayBuffer) {
+      // The parent reduces synchronously before releasing any writer.
+      self.postMessage({...reply,shared:true,density:source});
+    } else if (typeof SharedArrayBuffer !== 'undefined' && msg.sharedLaneDensity instanceof SharedArrayBuffer) {
+      // Standalone older hosts supply their own receiving plane.
+      new Float32Array(msg.sharedLaneDensity,laneSlot*count*4,count).set(source);
+      self.postMessage({...reply,shared:true});
+    } else {
+      const copy = source.slice();
+      self.postMessage({...reply,shared:false,densityBuffer:copy.buffer},[copy.buffer]);
     }
     return;
   }

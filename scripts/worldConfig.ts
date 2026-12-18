@@ -21,12 +21,14 @@ function asset(stem: string, extension: string) {
 export function worldConfig(name: string, port: number) {
   const module = asset("softspace_" + name, ".wasm");
   const arrival = name === "beach" ? asset("arrival", ".key.gz") : null;
-  const assets = arrival ? [module, arrival] : [module];
+  const lane = asset("softspace-brot-worker", ".js");
+  const assets = arrival ? [module, arrival, lane] : [module, lane];
   return defineConfig(({command}) => {
     const path = (a: typeof module) => "./" + (command === "build" ? a.fileName : a.path);
     return {
       base: "./",
       define: {
+        "import.meta.env.VITE_BROT_LANE": JSON.stringify(path(lane)),
         "import.meta.env.VITE_PROGRAM": JSON.stringify(path(module)),
         "import.meta.env.VITE_PROGRAM_SRI": JSON.stringify(module.sri),
         "import.meta.env.VITE_ARRIVAL": JSON.stringify(arrival && path(arrival)),

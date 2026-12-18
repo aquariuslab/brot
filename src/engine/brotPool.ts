@@ -107,6 +107,7 @@ interface WorkerMessage {
   readonly accepted?: number;
   readonly proposals?: number;
   readonly densityBuffer?: ArrayBuffer;
+  readonly density?: Float32Array;
 }
 
 const UNIFORM_SLOTS = 64;
@@ -342,8 +343,10 @@ export class SoftspaceBrotPool {
   private metroAcceptedVal = 0;
   private metroTargetVal = 0;
   private metroLastInput: BrotFrameInput | null = null;
-  private sharedLaneDensity: SharedArrayBuffer | null = null;
-  private laneDensityFallback: Float32Array[] = [];
+  // A grant is valid from the last batch reply until the next batch.
+  private readonly densities: Array<Float32Array | undefined> = new Array(METRO_LOGICAL_SLOTS);
+  private frozenEven: Float32Array | null = null;
+  private waveMask = 0;
   private sharedPlanar: SharedArrayBuffer | null = null;
   private planarView: Float32Array | null = null;
 
@@ -462,6 +465,8 @@ export class SoftspaceBrotPool {
     this.metroNeedsTonemap = false;
     this.metroPendingFinalTonemap = false;
     if (!keepMetroDensity) {
+      this.densities.fill(undefined);
+      this.frozenEven=null;
       this.metroSessionId = ++this.metroSessionSeq;
       this.metroKey = "";
       this.metroVisualKey = "";
@@ -525,7 +530,7 @@ export class SoftspaceBrotPool {
     const stage=window.__aquariusStage;
     try {
       const base = typeof document !== "undefined" ? document.baseURI : window.location.href;
-      const workerUrl = new URL("space/softspace-brot-worker.js", base).href;
+      const workerUrl = new URL(import.meta.env.VITE_BROT_LANE, base).href;
       const program=await (stage?.acquire() ?? compileProgram("space/softspace_brot.wasm"));
       const {mod,bytes}=program;
       if (this.disposed) return;
@@ -551,7 +556,7 @@ export class SoftspaceBrotPool {
           w.onerror = () => {
             this.failed = true;
           };
-          w.postMessage({ type: "init", workerId: i, module: mod });
+          w.postMessage({ type: "init", workerId: i, module: mod, lanePages:(bytes as ProgramSource).lanePages });
           this.workers.push(w);
         }
       };
@@ -571,35 +576,17 @@ export class SoftspaceBrotPool {
   }
 
   private ensureMetroBuffers(w: number, h: number): void {
-    const plane = w * h;
-    const useSab = supportsSharedBrotSlab();
-    if (useSab) {
-      const laneBytes = METRO_LOGICAL_SLOTS * plane * 4;
-      if (!this.sharedLaneDensity || this.sharedLaneDensity.byteLength < laneBytes) {
-        this.sharedLaneDensity = new SharedArrayBuffer(laneBytes);
-      }
-      new Float32Array(this.sharedLaneDensity, 0, METRO_LOGICAL_SLOTS * plane).fill(0);
-      const planarBytes = 3 * plane * 4;
-      if (!this.sharedPlanar || this.sharedPlanar.byteLength < planarBytes) {
-        this.sharedPlanar = new SharedArrayBuffer(planarBytes);
-        this.planarView = new Float32Array(this.sharedPlanar);
-      }
-    } else {
-      if (
-        this.laneDensityFallback.length !== METRO_LOGICAL_SLOTS ||
-        this.laneDensityFallback[0]?.length !== plane
-      ) {
-        this.laneDensityFallback = [];
-        for (let i = 0; i < METRO_LOGICAL_SLOTS; i++) {
-          this.laneDensityFallback.push(new Float32Array(plane));
-        }
-      } else {
-        for (let i = 0; i < METRO_LOGICAL_SLOTS; i++) this.laneDensityFallback[i].fill(0);
-      }
-      if (!this.planarView || this.planarView.length < 3 * plane) {
-        this.planarView = new Float32Array(3 * plane);
-      }
-    }
+    const size = 3 * w * h;
+    // Never change a source in use by a tone strip, or the even result
+    // while the same three machines are accumulating their odd slots.
+    if (this.planarView && this.planarView.length >= size &&
+        this.planarView !== this.frozenEven && !(this.frameInFlight && this.activeMode === "tonemap")) return;
+    this.sharedPlanar = supportsSharedBrotSlab() ? new SharedArrayBuffer(4 * size) : null;
+    this.planarView = this.sharedPlanar ? new Float32Array(this.sharedPlanar) : new Float32Array(size);
+  }
+
+  private publishesDensity(wave:number): boolean {
+    return wave===1 || wave===this.metroWavesTotal || wave % Math.max(6,Math.floor(this.metroWavesTotal/4))===0;
   }
 
   private ensurePresentCanvas(w: number, h: number): boolean {
@@ -791,11 +778,19 @@ export class SoftspaceBrotPool {
     }
 
     if (msg.type === "metro_batch_done") {
-      if (msg.sessionId !== this.metroSessionId) return;
-      const slot = msg.laneSlot ?? msg.workerId ?? 0;
-      if (!msg.shared && msg.densityBuffer && slot >= 0 && slot < this.laneDensityFallback.length) {
-        this.laneDensityFallback[slot] = new Float32Array(msg.densityBuffer);
+      if (!this.metroWaveInFlight || msg.sessionId !== this.metroSessionId ||
+          msg.batchId !== this.metroWavesDone) return;
+      const lane=msg.workerId ?? -1;
+      if(lane<0 || lane>=this.workers.length || (this.waveMask & (1<<lane)))return;
+      const slot=this.workers.length===METRO_LOGICAL_SLOTS ? lane :
+        lane*2+Math.floor(this.metroWavesDone/METRO_CHUNKS_PER_SLOT);
+      if(slot!==msg.laneSlot)return;
+      if(this.publishesDensity(this.metroWavesDone+1)){
+        const plane=msg.density ?? (msg.densityBuffer ? new Float32Array(msg.densityBuffer) : null);
+        if(!plane || plane.length!==this.metroW*this.metroH){this.failed=true;return;}
+        this.densities[slot]=plane;
       }
+      this.waveMask |= 1<<lane;
       this.metroSamplesVal += msg.proposals ?? 0;
       this.metroProposalsVal += msg.proposals ?? 0;
       this.metroAcceptedVal += msg.accepted ?? 0;
@@ -805,8 +800,7 @@ export class SoftspaceBrotPool {
         this.metroWaveInFlight = false;
         this.metroWavesDone++;
         const isFinalWave = this.metroWavesDone >= this.metroWavesTotal;
-        const previewStride = Math.max(6, Math.floor(this.metroWavesTotal / 4));
-        if (isFinalWave || this.metroWavesDone === 1 || this.metroWavesDone % previewStride === 0) {
+        if (this.publishesDensity(this.metroWavesDone)) {
           this.reduceMetroChannels();
           this.metroNeedsTonemap = true;
           this.metroPendingFinalTonemap = isFinalWave;
@@ -886,30 +880,27 @@ export class SoftspaceBrotPool {
     }
   }
 
-  /** Fixed-order reduction over the 6 deterministic logical slots -> bit-identical across 3 or 6 workers! */
+  // All writers have acknowledged this wave and are idle. Consume
+  // each slot once, in numerical order, before sending the next seed.
   private reduceMetroChannels(): void {
-    const plane = this.metroW * this.metroH;
-    if (plane <= 0 || !this.planarView) return;
-    const ch0 = this.planarView.subarray(0, plane);
-    const ch1 = this.planarView.subarray(plane, plane * 2);
-    const ch2 = this.planarView.subarray(plane * 2, plane * 3);
-    ch0.fill(0);
-    ch1.fill(0);
-    ch2.fill(0);
-
-    const useSab = supportsSharedBrotSlab() && this.sharedLaneDensity !== null;
-    const getSlot = (slot: number): Float32Array | null =>
-      useSab
-        ? new Float32Array(this.sharedLaneDensity!, slot * plane * 4, plane)
-        : (this.laneDensityFallback[slot] ?? null);
-
-    // Fixed reduction order: ch0 = slot0 + slot1, ch1 = slot2 + slot3, ch2 = slot4 + slot5
-    const s0 = getSlot(0), s1 = getSlot(1);
-    const s2 = getSlot(2), s3 = getSlot(3);
-    const s4 = getSlot(4), s5 = getSlot(5);
-    if (s0 && s1) for (let k = 0; k < plane; k++) ch0[k] = s0[k] + s1[k];
-    if (s2 && s3) for (let k = 0; k < plane; k++) ch1[k] = s2[k] + s3[k];
-    if (s4 && s5) for (let k = 0; k < plane; k++) ch2[k] = s4[k] + s5[k];
+    const plane = this.metroW*this.metroH;
+    this.ensureMetroBuffers(this.metroW,this.metroH);
+    const out=this.planarView!;
+    for(let band=0;band<3;band++){
+      const base=band*plane;
+      const even=this.frozenEven?.subarray(base,base+plane) ?? this.densities[2*band]!;
+      const odd=this.densities[2*band+1];
+      if(odd){
+        for(let i=0;i<plane;i++)out[base+i]=even[i]+odd[i];
+      }else{
+        for(let i=0;i<plane;i++)out[base+i]=even[i]+0;
+      }
+    }
+    // The phase-one result already contains the exact even slots.
+    // Retain this result when the three writers reuse their addresses.
+    if(this.workers.length===3 && this.metroWavesDone===METRO_CHUNKS_PER_SLOT)this.frozenEven=out;
+    if(this.metroWavesDone===this.metroWavesTotal)this.frozenEven=null;
+    this.densities.fill(undefined);
   }
 
   private startMetroSession(nativeW: number, nativeH: number, input: BrotFrameInput): void {
@@ -936,6 +927,8 @@ export class SoftspaceBrotPool {
     this.settledVal = false;
     this.presentedStageVal = 0;
 
+    this.densities.fill(undefined);
+    this.frozenEven=null;
     this.ensureMetroBuffers(nativeW, nativeH);
     this.packUniformsAndRef(nativeW, nativeH, input);
 
@@ -965,6 +958,7 @@ export class SoftspaceBrotPool {
     if (!input || nWorkers === 0 || this.metroWaveInFlight || this.metroWavesDone >= this.metroWavesTotal) return;
 
     this.metroWaveInFlight = true;
+    this.waveMask=0;
     this.metroWaveReplies = 0;
     const phase = Math.floor(this.metroWavesDone / METRO_CHUNKS_PER_SLOT); // 0 on 6 workers; 0 then 1 on 3 workers
     const chunkIdx = this.metroWavesDone % METRO_CHUNKS_PER_SLOT;          // 0..23 exact logical chunk index
@@ -989,7 +983,7 @@ export class SoftspaceBrotPool {
         seedHi,
         laneSlot: slot,
         clearFirst,
-        sharedLaneDensity: supportsSharedBrotSlab() ? this.sharedLaneDensity : null,
+        publishDensity: this.publishesDensity(this.metroWavesDone+1),
       });
     }
   }
@@ -1141,6 +1135,9 @@ export class SoftspaceBrotPool {
       m.ss_plate_refine(Number(refine));
       new Float64Array(m.memory.buffer,m.ss_brot_uniforms_ptr(),UNIFORM_SLOTS).set(this.uniforms);
       if(this.optics.draw(m,nativeW,nativeH,this.refEpoch)){
+        // The orbit has its own native image. The completed visit and
+        // its seeds suffice to reconstruct the other families on return.
+        if(this.workers.length)this.releaseLanes();
         this.lastContentKey=contentKey;
         this.activeFrameId=++this.frameSeq;
         this.frameInFlight=false;
@@ -1315,19 +1312,40 @@ export class SoftspaceBrotPool {
     }
   }
 
-  dispose(): void {
-    this.optics.dispose();
-    this.disposed = true;
-    for (const w of this.workers) w.terminate();
+  private releaseLanes(): void {
+    for (const worker of this.workers) {
+      worker.onmessage=null;
+      worker.onerror=null;
+      worker.terminate();
+    }
+    this.metroSessionId=++this.metroSessionSeq;
+    this.metroWaveInFlight=false;
+    this.metroNeedsTonemap=false;
+    this.metroLastInput=null;
+    this.metroKey=this.metroVisualKey="";
+    this.lastDispatchedW=this.lastDispatchedH=0;
+    this.lastUniformHash=-1;
+    this.lastRefSentKey=null;
+    this.lastRefSentEpoch=-1;
+    this.assembleImg=this.assemble32=null;
+    this.presentCanvas=this.presentCtx=null;
+    this.presentW=this.presentH=0;
     this.workers = [];
     this.readyCount = 0;
     this.frameInFlight = false;
     this.transferRing.clear();
     this.sharedRgba = null;
     this.sharedRgbaView = null;
-    this.sharedLaneDensity = null;
+    this.densities.fill(undefined);
+    this.frozenEven=null;
     this.sharedPlanar = null;
     this.planarView = null;
+  }
+
+  dispose(): void {
+    this.optics.dispose();
+    this.disposed = true;
+    this.releaseLanes();
     for (const w of this.waiters) w.resolve(false);
     this.waiters = [];
   }
