@@ -129,7 +129,7 @@ export class NativePlate {
       const offset = ex.ss_plate_prepare();
       if (!offset) return false;
       const buf = ex.memory.buffer;
-      const cmd = new Uint32Array(buf,offset+512,25);
+      const cmd = new Uint32Array(buf,offset+512,27);
       gl.uniform4fv(this.params,new Float32Array(buf,offset,128));
       for(let i=0;i<cmd[0];i++){
         const o=1+6*i,ptr=cmd[o],nx=cmd[o+1],ny=cmd[o+2],nz=cmd[o+3],ch=cmd[o+4];
@@ -140,7 +140,8 @@ export class NativePlate {
         if(linear && !this.linear) throw Error("optical field requires linear float sampling");
         gl.activeTexture(gl.TEXTURE0+i);
         const key=[nx,ny,nz,ch,linear].join("/");
-        const reuse=this.layout[i]===key && orbitEpoch===this.orbitEpoch;
+        const same=this.layout[i]===key;
+        const reuse=same && orbitEpoch===this.orbitEpoch;
         if(this.layout[i]!==key){
           if(this.textures[i])gl.deleteTexture(this.textures[i]);
           const tex=gl.createTexture()!;
@@ -156,6 +157,20 @@ export class NativePlate {
           }else gl.texStorage2D(target,1,internal,nx,ny);
         } else gl.bindTexture(target,this.textures[i]);
         if(reuse)continue;
+        // The producer compared against its immediately preceding orbit.
+        // A skipped epoch, a recreated context or any new layout mandates
+        // the complete plane. The open texture spans physical orbit data.
+        const prefix=cmd[25],valid=cmd[26];
+        if(same && i===0 && nz===1 && ch===4 && orbitEpoch===this.orbitEpoch+1 &&
+           prefix>0 && prefix<=valid && valid<=nx*ny){
+          if(prefix===valid)continue;
+          const row=Math.floor(prefix/nx),end=Math.floor((valid-1)/nx);
+          const col=row===end?prefix%nx:0;
+          const width=row===end?valid-prefix:nx,height=end-row+1;
+          const suffix=new Float32Array(buf,ptr+16*(nx*row+col),width*height*4);
+          gl.texSubImage2D(target,0,col,row,width,height,format,gl.FLOAT,suffix);
+          continue;
+        }
         const data=new Float32Array(buf,ptr,nx*ny*nz*ch);
         if(nz>1)gl.texSubImage3D(target,0,0,0,0,nx,ny,nz,format,gl.FLOAT,data);
         else gl.texSubImage2D(target,0,0,0,nx,ny,format,gl.FLOAT,data);

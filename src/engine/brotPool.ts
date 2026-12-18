@@ -270,7 +270,7 @@ export class SoftspaceBrotPool {
   }
 
   // Reference orbit & BLA state telemetry
-  private refCacheKey = "";
+  private refCacheKey: readonly [number,bigint,bigint,number] | null = null;
   private refEpoch = 0;
   private refEscaped = false;
   private refOrbitLenVal = 0;
@@ -313,9 +313,9 @@ export class SoftspaceBrotPool {
   private readonly transferRing = new TransferRing();
 
   // Progressive dirtyMask / sceneGen tracking
-  private lastContentKey = "";
+  private lastContentKey: {generation:number; w:number; h:number; pose:BrotFrameInput} | null = null;
   private lastUniformHash = 0;
-  private lastRefSentKey = "";
+  private lastRefSentKey: readonly [number,bigint,bigint,number] | null = null;
   private lastRefSentEpoch = -1;
   private sceneGen = 0;
   private lastDispatchedW = 0;
@@ -456,7 +456,7 @@ export class SoftspaceBrotPool {
     // The old plate is still on screen until the next submission.
     // Its generation and stage, rather than its size, signal staleness.
     this.restStageDispatched = 0;
-    this.lastContentKey = "";
+    this.lastContentKey = null;
     this.metroNeedsTonemap = false;
     this.metroPendingFinalTonemap = false;
     if (!keepMetroDensity) {
@@ -670,7 +670,10 @@ export class SoftspaceBrotPool {
       // Round the radius *out* in binary octaves, never to the nearest
       // zoom. A change of centre always builds a new reference.
       const bound=8*Math.ceil(dcLog2/8);
-      const key=`${famIdx}|${input.centerReQ}|${input.centerImQ}|${bound}`;
+      const prior=this.refCacheKey;
+      const key=prior && prior[0]===famIdx && prior[1]===input.centerReQ &&
+        prior[2]===input.centerImQ && prior[3]===bound ? prior :
+        [famIdx,input.centerReQ,input.centerImQ,bound] as const;
       const needed=Math.min(REF_MAX_LEN,u[U_MAX_ITER]);
       // A rewind can restore a lower iteration limit inside the same
       // octave. A longer reference must not start that frame past its limit.
@@ -699,7 +702,7 @@ export class SoftspaceBrotPool {
       u[U_BLA_NODES] = this.blaNodesVal;
       u[U_BLA_LEVELS] = this.blaLevelsVal;
     } else if (!usePert) {
-      this.refCacheKey="";
+      this.refCacheKey=null;
       this.refOrbitLenVal = 0;
       this.blaNodesVal = 0;
       this.blaLevelsVal = 0;
@@ -1100,23 +1103,19 @@ export class SoftspaceBrotPool {
 
     // A stationary grip cannot change the observed orbit or its light.
     const refine = input.family==="mandelbrot" && input.log10Zoom>=12;
-    const contentKey = [
-      ctx.generation,Number(refine),
-      input.family,
-      input.palette,
-      input.centerReQ,
-      input.centerImQ,
-      input.log10Zoom,
-      input.maxIter,
-      input.juliaRe,
-      input.juliaIm,
-      input.power,
-      input.novaFlag ? 1 : 0,
-      input.exposure,
-      input.phaseShift,
-      nativeW,
-      nativeH,
-    ].join("|");
+    // Stable inputs share their exact typed values with the last observation.
+    // The camera stays in Q32.736. No decimal key is needed at display rate.
+    const prev=this.lastContentKey,p=prev?.pose;
+    const contentKey=prev && p && prev.generation===ctx.generation &&
+      prev.w===nativeW && prev.h===nativeH &&
+      p.cssWidth===input.cssWidth && p.cssHeight===input.cssHeight &&
+      p.family===input.family && p.palette===input.palette &&
+      p.centerReQ===input.centerReQ && p.centerImQ===input.centerImQ &&
+      p.log10Zoom===input.log10Zoom && p.maxIter===input.maxIter &&
+      p.juliaRe===input.juliaRe && p.juliaIm===input.juliaIm &&
+      p.power===input.power && p.novaFlag===input.novaFlag &&
+      p.exposure===input.exposure && p.phaseShift===input.phaseShift ?
+      prev : {generation:ctx.generation,w:nativeW,h:nativeH,pose:input};
 
     if (this.mainEx && this.optics.available && input.family!=="newton" &&
         (input.family==="mandelbrot" || input.log10Zoom<=2.25)) {

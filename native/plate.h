@@ -8,6 +8,8 @@ typedef struct {
     float lens[128];
     uint32_t count;
     struct { uint32_t ptr, width, height, depth, channels, linear; } plane[4];
+    /* Matching leading orbit samples, followed by the exact active length. */
+    uint32_t unchanged, active;
 } OpticalCommand;
 static OpticalCommand plate;
 static const unsigned char program[] = {

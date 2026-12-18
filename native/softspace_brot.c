@@ -462,6 +462,24 @@ static double big_to_double(const BigFix *a) {
 // Keep the residual of each component for the optical series. Reading
 // a rounded reference 1,600 times can lose the final branch at a cusp.
 static double ref_lo[2*BROT_REF_MAX_LEN];
+static float optical_orbit[4*BROT_REF_MAX_LEN];
+static uint32_t orbit_prefix;
+typedef union { float f; uint32_t u; } OrbitWord;
+/* Produce exactly the original binary32 high and low words alongside
+   the reference. Count only identical leading samples, including signs
+   of zero. The active orbit never needs another pack on a lighting edit. */
+static inline void br_offer_orbit(uint32_t i,double x,double y){
+    float *p=optical_orbit+4*i;
+    OrbitWord a={.f=(float)x},b={.f=(float)y};
+    OrbitWord c={.f=(float)(x-(double)a.f)},d={.f=(float)(y-(double)b.f)};
+    if(orbit_prefix==i && a.u==((OrbitWord){.f=p[0]}).u &&
+       b.u==((OrbitWord){.f=p[1]}).u && c.u==((OrbitWord){.f=p[2]}).u &&
+       d.u==((OrbitWord){.f=p[3]}).u){
+        orbit_prefix++;
+        return;
+    }
+    p[0]=a.f;p[1]=b.f;p[2]=c.f;p[3]=d.f;
+}
 static double big_tail(const BigFix *a, double hi) {
     double top=(double)a->limb[0]+(double)a->limb[1]*0x1p-32;
     double rest=(top-ss_fabs(hi))+(double)a->limb[2]*0x1p-64;
@@ -609,7 +627,7 @@ BROT_EXPORT uint32_t ss_brot_working_slab_bytes(void) {
     return (uint32_t)(sizeof(g_uniforms) + sizeof(g_center_re) + sizeof(g_center_im) +
                       sizeof(g_ref_orbit) + sizeof(g_bla_nodes)
 #ifdef __wasm__
-                      + sizeof(ref_lo) + 4*BROT_REF_MAX_LEN*sizeof(float)
+                      + sizeof(ref_lo) + sizeof(optical_orbit) + sizeof(orbit_prefix) + 2*sizeof(uint32_t)
 #endif
                       );
 }
@@ -702,12 +720,16 @@ BROT_EXPORT uint32_t ss_brot_build_ref_bla(int32_t family, int32_t max_iter) {
     big_zero(&zi);
 
     int32_t ref_len = 0;
+#ifdef __wasm__
+    orbit_prefix=0;
+#endif
     for (int32_t n = 0; n < max_iter; ++n) {
         double dr = big_to_double(&zr);
         double di = big_to_double(&zi);
         g_ref_orbit[n * 2]     = dr;
         g_ref_orbit[n * 2 + 1] = di;
 #ifdef __wasm__
+        br_offer_orbit((uint32_t)n,dr,di);
         ref_lo[2*n]=big_tail(&zr,dr);
         ref_lo[2*n+1]=big_tail(&zi,di);
 #endif
@@ -2876,7 +2898,6 @@ static Pair p_mul(Pair a,Pair b) {
     double h=t+e;
     return (Pair){h,(t-h)+e};
 }
-static float optical_orbit[4*BROT_REF_MAX_LEN];
 static int refine_plate;
 BROT_EXPORT void ss_plate_refine(int refine){refine_plate=refine;}
 BROT_EXPORT OpticalCommand *ss_plate_prepare(void) {
@@ -2909,13 +2930,6 @@ BROT_EXPORT OpticalCommand *ss_plate_prepare(void) {
         double ar[N+1]={0},ai[N+1]={0},mag[N+1]={0},err=0,norm=0;
         double nr[N+1],ni[N+1];
         int k=0;
-        for (int j=0;j<g_ref_len;j++){
-            for(int d=0;d<2;d++){
-                double z=g_ref_orbit[2*j+d];
-                optical_orbit[4*j+d]=(float)z;
-                optical_orbit[4*j+2+d]=(float)(z-(float)z);
-            }
-        }
         for (;k<g_ref_len-1;k++){
             double x=g_ref_orbit[2*k], y=g_ref_orbit[2*k+1];
             double zm=ss_sqrt(x*x+y*y);
@@ -2962,6 +2976,8 @@ BROT_EXPORT OpticalCommand *ss_plate_prepare(void) {
             plate.lens[57+2*(j-1)]=(float)(ai[j]-(float)ai[j]);
         }
     } else if (u[U_LOG10_ZOOM]>2.25) return 0;
+    plate.unchanged=orbit_prefix;
+    plate.active=g_ref_len>0?(uint32_t)g_ref_len:0;
     bind_plane(optical_orbit,256,g_ref_len>0?(uint32_t)(g_ref_len+255)/256:1,1,4,0);
     return &plate;
 }
