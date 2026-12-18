@@ -28,9 +28,9 @@ vec4 mul2(vec4 x,vec4 y){
   return add2(vec4(p.xz,e.xz),vec4(p.yw,e.yw));
 }
 vec4 referenceAt(int j){return texelFetch(plane0,ivec2(j&255,j>>8),0);}
-vec3 silver(vec2 z,vec2 deriv,float n){
+vec3 silver(vec2 z,vec2 deriv,float n,float gain){
   float lm=log(max(1.00001,length(z)));
-  float d=.94*lm*length(z)/max(1.e-32,length(deriv));
+  float d=.94*lm*length(z)/max(1.e-32,length(deriv)*gain);
   float nu=n+1.-log2(lm);
   float w=exp(-max(0.,nu-u[4].x)/u[4].y);
   float edge=1./(1.+pow(d*(u[0].x==3.?3.:2.),2.4));
@@ -112,12 +112,16 @@ void main(){
   vec2 c=u[1].xy+pos*stepPx;
   vec2 z=vec2(0),dz=vec2(0);
   int i=0;
+  float exponent=u[23].x;
   if(family==4){z=c;c=u[2].zw;dz=vec2(stepPx,0);}
   if(family==0 && u[1].z<3.){
     float q=dot(c-vec2(.25,0),c-vec2(.25,0));
     if(q*(q+c.x-.25)<.25*c.y*c.y || dot(c+vec2(1,0),c+vec2(1,0))<.0625){pixel=vec4(0,0,0,1);return;}
   }
-  if(u[4].w>1.){
+  if(u[4].w<0.){pixel=vec4(0,0,0,1);return;}
+  if(u[4].w>.5){
+    bool julia=family==4;
+    dz=vec2(0);
     int start=int(u[5].z),last=int(u[4].w)-1;
     vec2 dc=stepPx*pos;
     vec2 q=pos*u[5].x;
@@ -135,7 +139,7 @@ void main(){
     // A long tail or a large derivative amplifies the rounding of a
     // moving pixel. Replay that pixel from the shared polynomial,
     // including the low words, before its colour can be displayed.
-    bool refine=u[22].y>.5 || (u[1].z<12. && last-start>128);
+    bool refine=julia || u[22].y>.5 || (u[1].z<12. && last-start>128);
     if(!refine){
       vec2 slope=dz;
       z=orbit(j)+delta;
@@ -153,7 +157,7 @@ void main(){
     }
     if(refine){
       vec4 pos2=vec4(pos,0,0);
-      vec4 dc2=mul2(pos2,vec4(stepPx,0,u[5].w,0));
+      vec4 dc2=julia?vec4(0):mul2(pos2,vec4(stepPx,0,u[5].w,0));
       vec4 q2=mul2(pos2,vec4(u[5].x,0,u[22].x,0));
       vec4 d2=vec4(0);
       for(int k=13;k>=6;k--){
@@ -162,11 +166,62 @@ void main(){
       }
       d2=mul2(d2,q2);
       for(i=start;i<limit;i++){
-        vec4 ref=referenceAt(j);
+        vec4 ref=vec4(0);
+        if(j>=0){
+          int period=int(u[23].y);
+          if(period==1)ref=u[24];
+          else if(period>1)ref=u[24+(j-start)%period];
+          else ref=referenceAt(j);
+        }
+        // Shared binary exponent for a tiny dynamical displacement and
+        // its derivative. Carry until the two-float continuation can take it.
+        if(exponent<0. && j>=0){
+          float gain=exp2(exponent);
+          vec2 base=ref.xy+ref.zw;
+          z=base+gain*d2.xy;
+          float gap=dot(base,base)-4.;
+          float deltaR=2.*dot(base,d2.xy)+gain*dot(d2.xy,d2.xy);
+          if(gap==0.?deltaR>0.:gap+gain*deltaR>0.)break;
+          if(j>=last){
+            d2=add2(mul2(add2(ref,gain*d2),add2(ref,gain*d2)),vec4(c,u[22].zw));
+            dz=2.*cmul(z,dz)*gain;exponent=0.;j=-1;continue;
+          }
+          if(all(equal(ref,vec4(0)))){
+            dz=2.*cmul(d2.xy,dz);
+            d2=mul2(d2,d2);exponent*=2.;
+          }else{
+            dz=2.*cmul(z,dz);
+            d2=mul2(add2(2.*ref,gain*d2),d2);
+          }
+          float m=max(abs(d2.x),abs(d2.y));
+          if(m>16. || (m>0. && m<.0625)){
+            float e=min(-exponent,floor(log2(m)));
+            float inv=exp2(-e);d2*=inv;dz*=inv;exponent+=e;
+          }
+          if(exponent>=-16.){
+            float unit=exp2(exponent);
+            d2*=unit;dz*=unit;exponent=0.;
+          }
+          j++;continue;
+        }
         vec4 z2=add2(ref,d2);z=z2.xy+z2.zw;
-        if(dot(z,z)>4.)break;
-        if(dot(z,z)<dot(d2.xy,d2.xy)||j>=last){d2=z2;j=0;ref=vec4(0);}
-        dz=2.*cmul(z,dz)+vec2(stepPx,0);
+        float zsq=dot(z,z);
+        if(zsq>4.)break;
+        if(julia && zsq==4.){
+          vec4 radius=mul2(z2,z2*vec4(1.,-1.,1.,-1.));
+          if((radius.x-4.)+radius.z>0.)break;
+        }
+        dz=2.*cmul(z,dz)+vec2(julia?0.:stepPx,0);
+        if(julia){
+          // The open unit disk is invariant at c=0.
+          if(zsq<.99999 && all(equal(c,vec2(0))) && all(equal(u[22].zw,vec2(0)))){
+            pixel=vec4(0,0,0,1);return;
+          }
+          if(j<0 || j>=last || zsq<dot(d2.xy,d2.xy)){
+            d2=add2(mul2(z2,z2),vec4(c,u[22].zw));
+            j=-1;continue;
+          }
+        }else if(zsq<dot(d2.xy,d2.xy)||j>=last){d2=z2;j=0;ref=vec4(0);}
         d2=add2(mul2(add2(2.*ref,d2),d2),dc2);
         j++;
       }
@@ -200,5 +255,5 @@ void main(){
       shadeIt++;
     }
   }
-  pixel=vec4(silver(z,dz,float(shadeIt)),1.);
+  pixel=vec4(silver(z,dz,float(shadeIt),exp2(exponent)),1.);
 }

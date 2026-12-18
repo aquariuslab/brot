@@ -272,7 +272,7 @@ export class SoftspaceBrotPool {
   }
 
   // Reference orbit & BLA state telemetry
-  private refCacheKey: readonly [number,bigint,bigint,number] | null = null;
+  private refCacheKey: readonly [number,bigint,bigint,number,number,number] | null = null;
   private refEpoch = 0;
   private refEscaped = false;
   private refOrbitLenVal = 0;
@@ -317,7 +317,7 @@ export class SoftspaceBrotPool {
   // Progressive dirtyMask / sceneGen tracking
   private lastContentKey: {generation:number; w:number; h:number; pose:BrotFrameInput} | null = null;
   private lastUniformHash = 0;
-  private lastRefSentKey: readonly [number,bigint,bigint,number] | null = null;
+  private lastRefSentKey: readonly [number,bigint,bigint,number,number,number] | null = null;
   private lastRefSentEpoch = -1;
   private sceneGen = 0;
   private lastDispatchedW = 0;
@@ -630,7 +630,7 @@ export class SoftspaceBrotPool {
   }
 
   private shouldUsePerturbation(family: FractalFamilyId, log10Zoom: number): boolean {
-    return (family==="mandelbrot" && log10Zoom>1.75) || (family==="burning_ship" && log10Zoom>12.5);
+    return ((family==="mandelbrot" || family==="julia") && log10Zoom>1.75) || (family==="burning_ship" && log10Zoom>12.5);
   }
 
   private packUniformsAndRef(rw: number, rh: number, input: BrotFrameInput): { refChanged: boolean } {
@@ -675,11 +675,15 @@ export class SoftspaceBrotPool {
       // enclosing disk also bounds the BLA error on all smaller disks.
       // Round the radius *out* in binary octaves, never to the nearest
       // zoom. A change of centre always builds a new reference.
-      const bound=8*Math.ceil(dcLog2/8);
+      // In the dynamical plane the pixel moves z0. The orbit depends on
+      // both components of C at this exact instant, independent of scale.
+      const julia=input.family==="julia";
+      const bound=julia?0:8*Math.ceil(dcLog2/8);
+      const jr=julia?input.juliaRe:0, ji=julia?input.juliaIm:0;
       const prior=this.refCacheKey;
       const key=prior && prior[0]===famIdx && prior[1]===input.centerReQ &&
-        prior[2]===input.centerImQ && prior[3]===bound ? prior :
-        [famIdx,input.centerReQ,input.centerImQ,bound] as const;
+        prior[2]===input.centerImQ && prior[3]===bound && prior[4]===jr && prior[5]===ji ? prior :
+        [famIdx,input.centerReQ,input.centerImQ,bound,jr,ji] as const;
       const needed=Math.min(REF_MAX_LEN,u[U_MAX_ITER]);
       // A rewind can restore a lower iteration limit inside the same
       // octave. A longer reference must not start that frame past its limit.
@@ -1060,7 +1064,7 @@ export class SoftspaceBrotPool {
     const { nativeW, nativeH } = this.computeTargetDims(input.cssWidth, input.cssHeight, input.dpr, 2);
 
     const useLanes = isMetropolisFamily(input.family) || !this.optics.available || input.family === "newton" ||
-      (input.family !== "mandelbrot" && input.log10Zoom > 2.25);
+      (input.family !== "mandelbrot" && input.family !== "julia" && input.log10Zoom > 2.25);
     if (useLanes && !this.workers.length) this.startLanes?.();
     if (useLanes && (!this.workers.length || this.readyCount !== this.workers.length)) return false;
     if (isMetropolisFamily(input.family)) {
@@ -1128,7 +1132,7 @@ export class SoftspaceBrotPool {
       prev : {generation:ctx.generation,w:nativeW,h:nativeH,pose:input};
 
     if (this.mainEx && this.optics.available && input.family!=="newton" &&
-        (input.family==="mandelbrot" || input.log10Zoom<=2.25)) {
+        (input.family==="mandelbrot" || input.family==="julia" || input.log10Zoom<=2.25)) {
       if (this.lastContentKey===contentKey && this.presentedSceneGen===this.sceneGen && this.settledVal) return true;
       if (this.optics.compiling) return false;
       this.packUniformsAndRef(nativeW,nativeH,input);

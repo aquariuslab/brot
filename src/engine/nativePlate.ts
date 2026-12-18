@@ -177,7 +177,9 @@ export class NativePlate {
         if(nz>1)gl.texSubImage3D(target,0,0,0,0,nx,ny,nz,format,gl.FLOAT,data);
         else gl.texSubImage2D(target,0,0,0,nx,ny,format,gl.FLOAT,data);
       }
-      this.orbitEpoch=orbitEpoch;
+      // A lens-only projection leaves the prior texture untouched.
+      // Its epoch remains that of the last actual plane.
+      if(cmd[0])this.orbitEpoch=orbitEpoch;
       gl.drawArrays(gl.TRIANGLES,0,3);
       if (this.checkedRevision!==this.revision) {
         const generation=this.checkedRevision=this.revision;

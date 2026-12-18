@@ -705,6 +705,14 @@ static void rebuild_bla_table_offsets(int32_t ref_len) {
     g_bla_level_num = lvl;
 }
 
+static BigFix probe_coordinate(const uint32_t *words,double m,int exponent);
+static void julia_seed(BigFix *zr,BigFix *zi,BigFix *cr,BigFix *ci) {
+    static const uint32_t zero[BROT_BIG_WORDS]={0};
+    *zr=*cr; *zi=*ci;
+    *cr=probe_coordinate(zero,g_uniforms[U_JULIA_RE],0);
+    *ci=probe_coordinate(zero,g_uniforms[U_JULIA_IM],0);
+}
+
 BROT_EXPORT uint32_t ss_brot_build_ref_bla(int32_t family, int32_t max_iter) {
     if (max_iter < 1) max_iter = 1;
     if (max_iter > BROT_REF_MAX_LEN) max_iter = BROT_REF_MAX_LEN;
@@ -718,12 +726,38 @@ BROT_EXPORT uint32_t ss_brot_build_ref_bla(int32_t family, int32_t max_iter) {
     }
     big_zero(&zr);
     big_zero(&zi);
+    if(family==BROT_FAM_JULIA) julia_seed(&zr,&zi,&cr,&ci);
+    // Brent's checkpoint lies in Q32.736. All limbs and both signs
+    // must match before the deterministic orbit can repeat.
+    BigFix checkpoint_r=zr, checkpoint_i=zi;
+    int checkpoint=0;
 
     int32_t ref_len = 0;
 #ifdef __wasm__
     orbit_prefix=0;
 #endif
     for (int32_t n = 0; n < max_iter; ++n) {
+        if(family==BROT_FAM_JULIA){
+            if(n && checkpoint_r.sign==zr.sign && checkpoint_i.sign==zi.sign &&
+               !big_cmp_mag(&checkpoint_r,&zr) && !big_cmp_mag(&checkpoint_i,&zi)){
+                // Retain original indices for worker copies, the disk
+                // polynomial, prefix matching and all twelve sector sums.
+                for(int j=n,p=checkpoint;j<max_iter;j++,p++){
+                    g_ref_orbit[2*j]=g_ref_orbit[2*p];
+                    g_ref_orbit[2*j+1]=g_ref_orbit[2*p+1];
+#ifdef __wasm__
+                    ref_lo[2*j]=ref_lo[2*p];
+                    ref_lo[2*j+1]=ref_lo[2*p+1];
+                    br_offer_orbit(j,g_ref_orbit[2*j],g_ref_orbit[2*j+1]);
+#endif
+                }
+                ref_len=max_iter;
+                break;
+            }
+            if(n && (n&(n+1))==0){
+                checkpoint=n;checkpoint_r=zr;checkpoint_i=zi;
+            }
+        }
         double dr = big_to_double(&zr);
         double di = big_to_double(&zi);
         g_ref_orbit[n * 2]     = dr;
@@ -807,9 +841,36 @@ BROT_EXPORT uint32_t ss_brot_build_ref_bla(int32_t family, int32_t max_iter) {
 }
 
 /* Forward declaration for 5x5 scene nu0 calibration */
-BROT_EXPORT uint32_t ss_brot_probe_pixel(int32_t px, int32_t py);
+static uint32_t observe_pixel(int32_t px,int32_t py,int independent);
 
-BROT_EXPORT void ss_brot_prepare_scene(void) {
+// Let D_n be the image of the entire initial pixel disk enclosed
+// around its Q32.736 reference Z_n. With d=z-Z, the exact update is
+// d'=(2Z+d)d, plus the reference rounding residual. The positive
+// factors below widen binary64 bounds. A failed bound uses the normal
+// polynomial. A disk strictly inside a previous disk closes a forward
+// invariant union of disks, even past the last supplied reference.
+static int julia_interior(void) {
+    const int limit=(int)g_uniforms[U_MAX_ITER];
+    if(g_ref_len<=0 || (g_ref_len<limit && g_ref_len<BROT_REF_MAX_LEN))return 0;
+    const double w=g_uniforms[U_WIDTH],h=g_uniforms[U_HEIGHT];
+    const double step=ss_ldexp(g_uniforms[U_PSCALE_MANT],(int)g_uniforms[U_PSCALE_EXP]);
+    // Reference conversion error is less than 2^-49 per component for
+    // |Z|<=2. Each Q product rounds by at most half a unit (2^-737).
+    const double widen=1.+0x1p-43, guard=0x1p-42, residual=0x1p-720;
+    double r=step*(.5*ss_sqrt(w*w+h*h))*widen+residual;
+    double cx=0.,cy=0.,cr=0.;
+    for(int n=0;n<g_ref_len;n++){
+        double x=g_ref_orbit[2*n],y=g_ref_orbit[2*n+1];
+        double m=ss_sqrt(x*x+y*y)+guard;
+        if(!(m+r<2.-guard))return 0;
+        if(n+1==limit)return 1;
+        if(n && r+ss_fabs(x-cx)+ss_fabs(y-cy)+guard<cr)return 1;
+        if((n&(n+1))==0){cx=x;cy=y;cr=r;}
+        r=r*(2.*m+r)*widen+residual;
+    }
+    return 0;
+}
+static void prepare_scene(int *interior) {
     g_ref_len = (int32_t)g_uniforms[U_REF_LEN];
     if (g_ref_len < 0) g_ref_len = 0;
     if (g_ref_len > BROT_REF_MAX_LEN) g_ref_len = BROT_REF_MAX_LEN;
@@ -830,6 +891,11 @@ BROT_EXPORT void ss_brot_prepare_scene(void) {
     int32_t W = (int32_t)g_uniforms[U_WIDTH];
     int32_t H = (int32_t)g_uniforms[U_HEIGHT];
 
+    if(interior && fam==BROT_FAM_JULIA && g_uniforms[U_USE_PERTURB] && julia_interior()){
+        *interior=1;
+        g_frame_nu0=4.;g_frame_nu_span=40.;
+        return;
+    }
     if (fam == BROT_FAM_MANDELBROT && log10_z <= 1.0) {
         g_frame_nu0 = 4.0;
         g_frame_nu_span = 40.0;
@@ -848,7 +914,7 @@ BROT_EXPORT void ss_brot_prepare_scene(void) {
         int32_t py = ((gy * 2 + 1) * H) / 10;
         for (int32_t gx = 0; gx < 5; ++gx) {
             int32_t px = ((gx * 2 + 1) * W) / 10;
-            ss_brot_probe_pixel(px, py);
+            observe_pixel(px,py,0);
             if (g_probe_out[1] > 0.5 && g_probe_out[2] > 0.0) {
                 double nu = g_probe_out[2];
                 if (nu < nu_min) nu_min = nu;
@@ -869,6 +935,7 @@ BROT_EXPORT void ss_brot_prepare_scene(void) {
         g_frame_nu_span = (fam == BROT_FAM_BURNING_SHIP) ? 25.0 : 40.0;
     }
 }
+BROT_EXPORT void ss_brot_prepare_scene(void) { prepare_scene(0); }
 
 /* =========================================================================
  * Exact sRGB OETF & Formula H Escape-Time Palettes on pure #000000 obsidian
@@ -1436,13 +1503,23 @@ static EvalResult eval_burning_ship_perturb(double dx_m, double dy_m, double ps_
  * Julia, Tricorn, Multibrot (d=3,4), and Newton/Nova on P^1
  * ========================================================================= */
 
-static EvalResult eval_julia(double zr, double zi, double cr, double ci, double pixel_scale, int32_t max_iter) {
+static EvalResult eval_julia(double zr, double zi, double cr, double ci, double pixel_scale, int32_t max_iter,
+        double dx,double dy,int perturb) {
+    // Preserve d0 separately even if centre+d0 would round to the centre.
+    double dr=dx*pixel_scale,di=dy*pixel_scale;
+    int relative=perturb && g_ref_len>0;
+    if(relative){zr=g_ref_orbit[0]+dr;zi=g_ref_orbit[1]+di;}
     EvalResult res = {max_iter, 0, 0.0, 0.0, 0.0, 0.0, 0};
     double wr = pixel_scale, wi = 0.0; /* dz_0 = 1 -> w_0 = pixel_scale */
 
     for (int32_t n = 0; n < max_iter; ++n) {
         double zr2 = zr * zr, zi2 = zi * zi;
-        if (zr2 + zi2 > 4.0) {
+        int outside=zr2+zi2>4.;
+        if(relative && zr2+zi2==4.){
+            double x=g_ref_orbit[2*n],y=g_ref_orbit[2*n+1];
+            outside=(x*x+y*y-4.)+2*(x*dr+y*di)+dr*dr+di*di>0.;
+        }
+        if (outside) {
             res.iter = n;
             res.escaped = 1;
             int32_t extra = 0;
@@ -1470,8 +1547,18 @@ static EvalResult eval_julia(double zr, double zi, double cr, double ci, double 
         double nwr = 2.0 * (zr * wr - zi * wi);
         double nwi = 2.0 * (zr * wi + zi * wr);
         wr = nwr; wi = nwi;
-        zi = 2.0 * zr * zi + ci;
-        zr = zr2 - zi2 + cr;
+        if(relative && n+1<g_ref_len && zr2+zi2>=dr*dr+di*di){
+            double x=2*g_ref_orbit[2*n]+dr, y=2*g_ref_orbit[2*n+1]+di;
+            double r=x*dr-y*di;
+            di=x*di+y*dr; dr=r;
+            zr=g_ref_orbit[2*n+2]+dr;zi=g_ref_orbit[2*n+3]+di;
+        }else{
+            // An exhausted or cancelling Julia reference continues from
+            // this pixel. Its first reference point need not be zero.
+            relative=0;
+            zi = 2.0 * zr * zi + ci;
+            zr = zr2 - zi2 + cr;
+        }
     }
     return res;
 }
@@ -1958,7 +2045,7 @@ BROT_EXPORT uint32_t ss_brot_render_rows(int32_t y0, int32_t y1, uint32_t *rgba_
                     col = (lr + lg + lb > 1e-5) ? pack_rgba(srgb_oetf(lr), srgb_oetf(lg), srgb_oetf(lb)) : 0xFF000000U;
                 }
             } else if (family == BROT_FAM_JULIA) {
-                EvalResult e = eval_julia(cr, ci, julia_re, julia_im, pscale, max_iter);
+                EvalResult e = eval_julia(cr, ci, julia_re, julia_im, pscale, max_iter,dx_px,dy_px,use_pert);
                 if (e.escaped) col = shade_escape_pixel(palette, e.d_px, e.smooth, e.nx, e.ny, exposure, phase);
             } else if (family == BROT_FAM_TRICORN) {
                 EvalResult e0 = eval_tricorn(cr, ci, pscale, max_iter);
@@ -2054,14 +2141,28 @@ static EvalResult probe_boundary(double dx,double dy,double mant,int exponent,in
     big_zero(&r);big_zero(&i);
     EvalResult e={limit,0,0,0,0,0,0};
     const double scale=ss_ldexp(mant,exponent);
-    double wr=0,wi=0;
+    const int julia=(int)g_uniforms[U_FAMILY]==BROT_FAM_JULIA;
+    if(julia) julia_seed(&r,&i,&cr,&ci);
+    const double source=julia?0:scale;
+    double wr=julia?scale:0,wi=0;
     for(int n=0;n<limit;n++){
         double x=big_to_double(&r),y=big_to_double(&i);
-        if(x*x+y*y>4.){
+        const double radius2=x*x+y*y;
+        int outside=radius2>4.;
+        // A rounded coordinate can lie exactly on radius 2 while the
+        // requested coordinate lies on one side. Compare in Q32.736.
+        if(julia && ss_fabs(radius2-4.)<1.e-13){
+            BigFix four={0};
+            four.limb[0]=4;
+            big_mul(&rr,&r,&r);big_mul(&ii,&i,&i);
+            big_add(&tmp,&rr,&ii);
+            outside=big_cmp_mag(&tmp,&four)>0;
+        }
+        if(outside){
             e.escaped=1;e.iter=n;
             int extra=0;
             while(extra<64 && x*x+y*y<1e12){
-                const double h=2*(x*wr-y*wi)+scale;
+                const double h=2*(x*wr-y*wi)+source;
                 wi=2*(x*wi+y*wr);wr=h;
                 const double v=x*x-y*y+big_to_double(&cr);
                 y=2*x*y+big_to_double(&ci);x=v;extra++;
@@ -2076,7 +2177,7 @@ static EvalResult probe_boundary(double dx,double dy,double mant,int exponent,in
             }
             return e;
         }
-        const double h=2*(x*wr-y*wi)+scale;
+        const double h=2*(x*wr-y*wi)+source;
         wi=2*(x*wi+y*wr);wr=h;
         big_mul(&rr,&r,&r);big_mul(&ii,&i,&i);
         big_mul(&ri,&r,&i);big_shl1(&ri);
@@ -2087,6 +2188,10 @@ static EvalResult probe_boundary(double dx,double dy,double mant,int exponent,in
 
 /* Exact per-pixel probe matching the exact renderer math for independent BigInt differential checks */
 BROT_EXPORT uint32_t ss_brot_probe_pixel(int32_t px, int32_t py) {
+    return observe_pixel(px,py,1);
+}
+
+static uint32_t observe_pixel(int32_t px,int32_t py,int independent) {
     int32_t W = (int32_t)g_uniforms[U_WIDTH];
     int32_t H = (int32_t)g_uniforms[U_HEIGHT];
     if (W <= 0 || H <= 0) return 0;
@@ -2129,7 +2234,10 @@ BROT_EXPORT uint32_t ss_brot_probe_pixel(int32_t px, int32_t py) {
             ? eval_burning_ship_perturb(dx_px, dy_px, ps_mant, ps_exp, max_iter)
             : eval_burning_ship_double(cr, ci, pscale, max_iter);
     } else if (family == BROT_FAM_JULIA) {
-        e = eval_julia(cr, ci, g_uniforms[U_JULIA_RE], g_uniforms[U_JULIA_IM], pscale, max_iter);
+        // The independent observation is Q32.736. The 25 calibration
+        // samples share the frame reference just like the strip path.
+        e = independent && use_pert ? probe_boundary(dx_px,dy_px,ps_mant,ps_exp,max_iter)
+            : eval_julia(cr,ci,g_uniforms[U_JULIA_RE],g_uniforms[U_JULIA_IM],pscale,max_iter,dx_px,dy_px,use_pert);
     } else if (family == BROT_FAM_TRICORN) {
         e = eval_tricorn(cr, ci, pscale, max_iter);
     } else if (family == BROT_FAM_MULTIBROT) {
@@ -2898,13 +3006,30 @@ static Pair p_mul(Pair a,Pair b) {
     double h=t+e;
     return (Pair){h,(t-h)+e};
 }
+// Only the suffix starting at the common jump can be read by Julia.
+// An exact optical repeat is sufficient for this transport alone.
+// The underlying Q orbit keeps its own stronger equality condition.
+static int lens_suffix(int start){
+    const int n=g_ref_len-start;
+    const float *z=optical_orbit+4*start;
+    for(int period=1;period<=6 && period<=n;period++){
+        int j=4*period;
+        while(j<4*n && ((OrbitWord){.f=z[j]}).u==((OrbitWord){.f=z[j-4*period]}).u)j++;
+        if(j<4*n)continue;
+        for(int i=0;i<4*period;i++)plate.lens[96+i]=z[i];
+        plate.lens[93]=(float)period;
+        return 1;
+    }
+    return 0;
+}
 static int refine_plate;
 BROT_EXPORT void ss_plate_refine(int refine){refine_plate=refine;}
 BROT_EXPORT OpticalCommand *ss_plate_prepare(void) {
     const double *u = g_uniforms;
     int family = (int)u[U_FAMILY];
     if (family==1 || family==2 || family==7) return 0;
-    ss_brot_prepare_scene();
+    int interior=0;
+    prepare_scene(&interior);
     plate.count=0;
     for (int i=0;i<16;i++) plate.lens[i]=(float)u[i];
     plate.lens[16]=(float)g_frame_nu0;
@@ -2913,7 +3038,17 @@ BROT_EXPORT OpticalCommand *ss_plate_prepare(void) {
     plate.lens[18]=(float)step;
     plate.lens[19]=0;
     plate.lens[89]=0;
-    if(family==0 && u[U_USE_PERTURB] && g_ref_len>1) {
+    plate.lens[92]=0;
+    plate.lens[93]=0;
+    if(interior) {
+        plate.lens[19]=-1;
+        plate.unchanged=plate.active=0;
+        return &plate;
+    }
+    const int julia=family==BROT_FAM_JULIA;
+    plate.lens[90]=(float)(u[U_JULIA_RE]-plate.lens[10]);
+    plate.lens[91]=(float)(u[U_JULIA_IM]-plate.lens[11]);
+    if(u[U_USE_PERTURB] && ((family==0 && g_ref_len>1) || (julia && g_ref_len>0))) {
         /* P(q) is the orbit perturbation on the entire unit screen disk.
          * P' = 2 Z P + P^2 + radius * dc/dpixel * q. Each stage retains
          * powers through N. Bound the omitted tail in the coefficient
@@ -2928,12 +3063,19 @@ BROT_EXPORT OpticalCommand *ss_plate_prepare(void) {
         if(deep)r=ss_ldexp(1.,ss_ilogb_pos(r)+1);
         Pair pr={0,0},pi={0,0};
         double ar[N+1]={0},ai[N+1]={0},mag[N+1]={0},err=0,norm=0;
+        // z0 = centre + r*step*q for Julia. Subsequent recurrences
+        // have no translation. Mandelbrot translates at every step.
+        const double translation=julia?0.:step*r;
+        if(julia)pr.hi=ar[1]=mag[1]=norm=step*r;
         double nr[N+1],ni[N+1];
         int k=0;
         for (;k<g_ref_len-1;k++){
             double x=g_ref_orbit[2*k], y=g_ref_orbit[2*k+1];
             double zm=ss_sqrt(x*x+y*y);
             if(zm+norm+err>=2.)break;
+            // At a critical point a tiny displacement squares. Keep its
+            // exponent separate instead of underflowing both derivatives.
+            if(julia && zm==0. && norm>0. && norm<1.e-12)break;
             double tail=0,upper=0;
             for(int j=1;j<=N;j++){
                 upper+=mag[N+1-j];
@@ -2948,10 +3090,10 @@ BROT_EXPORT OpticalCommand *ss_plate_prepare(void) {
             Pair nextR={0,0},nextI={0,0};
             if(deep){
                 Pair twoX={2*x,2*ref_lo[2*k]},twoY={2*y,2*ref_lo[2*k+1]};
-                nextR=p_add(p_add(p_mul(twoX,pr),p_mul(twoY,(Pair){-pi.hi,-pi.lo})),(Pair){step*r,0});
+                nextR=p_add(p_add(p_mul(twoX,pr),p_mul(twoY,(Pair){-pi.hi,-pi.lo})),(Pair){translation,0});
                 nextI=p_add(p_mul(twoX,pi),p_mul(twoY,pr));
                 nr[1]=nextR.hi;ni[1]=nextI.hi;
-            }else nr[1]+=step*r;
+            }else nr[1]+=translation;
             double ne=(2*(zm+norm)+err)*err+tail;
             const double scale=ss_max(ss_fabs(nr[1]),ss_fabs(ni[1]));
             const double linear=scale>0. ? scale*ss_sqrt((nr[1]/scale)*(nr[1]/scale)+(ni[1]/scale)*(ni[1]/scale)) : 0.;
@@ -2963,8 +3105,25 @@ BROT_EXPORT OpticalCommand *ss_plate_prepare(void) {
                 mag[j]=j==1?linear:ss_sqrt(nr[j]*nr[j]+ni[j]*ni[j]); norm+=mag[j];
             }
         }
-        if(k<1 || ss_fabs(ar[1])+ss_fabs(ai[1])<1.e-28) return 0;
-        plate.lens[19]=(float)g_ref_len;
+        int enclosed=0;
+        if(julia && k+1==(int)u[U_MAX_ITER]){
+            double x=g_ref_orbit[2*k],y=g_ref_orbit[2*k+1];
+            // All earlier disks passed the same bailout check. The final
+            // disk is also inside at the selected iteration limit.
+            if(ss_sqrt(x*x+y*y)+norm+err<2.-1.e-12){
+                enclosed=1;
+            }
+        }
+        if(!julia && (k<1 || ss_fabs(ar[1])+ss_fabs(ai[1])<1.e-28)) return 0;
+        if(julia && !enclosed && norm>0. && norm<1.e-8){
+            int shift=ss_ilogb_pos(norm);
+            for(int j=1;j<=N;j++){
+                ar[j]=ss_ldexp(ar[j],-shift);
+                ai[j]=ss_ldexp(ai[j],-shift);
+            }
+            plate.lens[92]=(float)shift;
+        }
+        plate.lens[19]=enclosed?-1.f:(float)g_ref_len;
         plate.lens[89]=(float)refine_plate;
         plate.lens[23]=(float)(step-(float)step);
         plate.lens[88]=(float)(1./r-(float)(1./r));
@@ -2975,7 +3134,15 @@ BROT_EXPORT OpticalCommand *ss_plate_prepare(void) {
             plate.lens[56+2*(j-1)]=(float)(ar[j]-(float)ar[j]);
             plate.lens[57+2*(j-1)]=(float)(ai[j]-(float)ai[j]);
         }
+        if(julia && (enclosed || lens_suffix(k))){
+            plate.unchanged=plate.active=0;
+            return &plate;
+        }
     } else if (u[U_LOG10_ZOOM]>2.25) return 0;
+    if(!g_ref_len){
+        plate.unchanged=plate.active=0;
+        return &plate;
+    }
     plate.unchanged=orbit_prefix;
     plate.active=g_ref_len>0?(uint32_t)g_ref_len:0;
     bind_plane(optical_orbit,256,g_ref_len>0?(uint32_t)(g_ref_len+255)/256:1,1,4,0);
