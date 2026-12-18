@@ -22,6 +22,7 @@ export class NativePlate {
       !this.gl!.getProgramParameter(this.linking, this.completion);
   }
   private revision = 0;
+  private checkedRevision = -1;
   get generation() { return this.revision; }
 
   attach(surface: OpticalCanvas): this {
@@ -90,6 +91,7 @@ export class NativePlate {
   private linear = false;
   submitted = 0;
   get available() { return !this.unavailable; }
+  get interrupted() { return this.lost || this.gl?.isContextLost() === true; }
 
   private init(ex: PlateMachine): void {
     const gl=this.gl!;
@@ -177,10 +179,12 @@ export class NativePlate {
       }
       this.orbitEpoch=orbitEpoch;
       gl.drawArrays(gl.TRIANGLES,0,3);
-      if (!this.submitted) {
-        const generation=this.revision;
+      if (this.checkedRevision!==this.revision) {
+        const generation=this.checkedRevision=this.revision;
         requestAnimationFrame(()=>{
-          if (this.gl===gl && generation===this.revision && !this.lost && gl.getError()!==gl.NO_ERROR) {
+          if (this.gl!==gl || generation!==this.revision || this.lost) return;
+          const error=gl.getError();
+          if (error!==gl.NO_ERROR && error!==gl.CONTEXT_LOST_WEBGL && !gl.isContextLost()) {
             this.unavailable=true;
             console.warn("Using native CPU optics after failed dispatch");
           }
@@ -190,6 +194,7 @@ export class NativePlate {
       this.submitted++;
       return true;
     } catch (e) {
+      if (this.lost || this.gl?.isContextLost()) return false;
       console.warn("Using native CPU optics",e);
       this.unavailable=true;
       return false;

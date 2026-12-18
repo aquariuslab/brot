@@ -1051,6 +1051,10 @@ export class SoftspaceBrotPool {
     backingH: number,
     input: BrotFrameInput,
   ): boolean {
+    // No surface can consume a frame while WebGL is lost. Keep the
+    // physical clock and any existing workers. Never open a second
+    // renderer for the interval before context restoration.
+    if (this.optics.interrupted) return false;
     if (!this.isWasmReady) return false;
 
     const { nativeW, nativeH } = this.computeTargetDims(input.cssWidth, input.cssHeight, input.dpr, 2);
@@ -1146,6 +1150,7 @@ export class SoftspaceBrotPool {
         return true;
       }
     }
+    if (this.optics.interrupted) return false;
     if (!this.workers.length) this.startLanes?.();
     if (!this.workers.length || this.readyCount !== this.workers.length) return false;
     const poseChanged = contentKey !== this.lastContentKey;
