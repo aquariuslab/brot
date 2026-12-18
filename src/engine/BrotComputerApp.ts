@@ -316,11 +316,39 @@ export class BrotComputerApp implements BrotComputerController {
     this.emitSnapshot();
     return true;
   }
-  private crossChange(dir:1|-1){
-    const v=this.visit!;
-    const result=v.ex.br_visit_cross(v.base,v.reg,dir);
-    if(result<0)throw Error("Brot visit cursor mismatch");
-    return result!==0;
+  // A browser's Math.sin/Math.cos are implementation-defined. Use the
+  // original operations for each requested coordinate. Preserve both
+  // existing laws and exact binary64 endpoints in the resident visit.
+  private juliaPair(steps:number,live:boolean,q0=0,q3=0): [number, number] {
+    if (live) {
+      const theta=steps*.006;
+      return [-.74543+.048*Math.cos(theta)+(q0||0)*.015,
+               .11301+.048*Math.sin(theta*1.27)+(q3||0)*.015];
+    }
+    const theta=steps*.015;
+    return [-.74543+.055*Math.cos(theta),.11301+.055*Math.sin(theta*1.31)];
+  }
+  private advanceJulia(count:number,live:boolean): void {
+    const v=this.reserveVisit();
+    // Reduce before adding so 53-bit jumps retain all low theta bits.
+    const next=(this.juliaThetaSteps+(count>>>0))>>>0;
+    const q=live?this.computer.vesselQ:undefined;
+    const [re,im]=this.juliaPair(next,live,q?.[0],q?.[3]);
+    if(!v.ex.br_visit_julia(v.base,v.reg,count,v.capacity,re,im,live?1:0))
+      throw Error("Brot Julia interval outside active branch");
+    this.juliaThetaSteps=next;
+    this.juliaRe=re;this.juliaIm=im;
+    this.phaseShift=readF64(this.curState,64);
+    this.simStep+=count;this.ringHead+=count;this.ringLen+=count;
+  }
+  // The native walk and this projection are a single synchronous operation.
+  // A live interior carries the original q pair in the two complex slots.
+  // Finish before unpacking, exposing a callback, pinning or editing.
+  private finishWalk(status:number): void {
+    if(status<2)return;
+    const r=this.curState;
+    const [re,im]=this.juliaPair(r[66],status===3,readF64(r,56),readF64(r,58));
+    writeF64(r,56,re);writeF64(r,58,im);
   }
   private advanceQuiet(n:number){
     const v=this.visit!;
@@ -495,13 +523,7 @@ export class BrotComputerApp implements BrotComputerController {
       } else if (this.ringRedo > 0) {
         if (this.replayRedoStep()) this.pool.invalidateScene();
       } else if (this.family === "julia" && !this.pointerDown) {
-        this.juliaThetaSteps = (this.juliaThetaSteps + 1) >>> 0;
-        const q0 = this.computer.vesselQ[0] || 0;
-        const q3 = this.computer.vesselQ[3] || 0;
-        const theta = this.juliaThetaSteps * 0.006;
-        this.juliaRe = -0.74543 + 0.048 * Math.cos(theta) + q0 * 0.015;
-        this.juliaIm = 0.11301 + 0.048 * Math.sin(theta * 1.27) + q3 * 0.015;
-        this.commitStateOp(false);
+        this.advanceJulia(1,true);
       } else {
         this.advanceQuiet(1);
       }
@@ -953,12 +975,7 @@ export class BrotComputerApp implements BrotComputerController {
   }
 
   private replayRedoStep(): boolean {
-    const visualChanged = this.crossChange(1);
-    this.ringHead++;
-    this.ringLen++;
-    this.ringRedo--;
-    this.unpackCurrentState(this.curState);
-    return visualChanged;
+    return this.crossSpan(1,1);
   }
 
   /**
@@ -970,6 +987,7 @@ export class BrotComputerApp implements BrotComputerController {
     const v=this.visit!;
     const changed=v.ex.br_visit_walk(v.base,v.reg,dir,count);
     if(changed<0)throw Error("Brot interval outside active branch");
+    this.finishWalk(changed);
     this.ringHead+=dir*count;this.ringLen+=dir*count;this.ringRedo-=dir*count;
     this.unpackCurrentState(this.curState);
     return changed!==0;
@@ -1030,18 +1048,10 @@ export class BrotComputerApp implements BrotComputerController {
       change=this.crossSpan(1,span)||change;
       count-=span;
     }
-    if(count&&this.family!=="julia"){
-      this.advancePhase(count);
+    if(count){
+      if(this.family==="julia")this.advanceJulia(count,false);
+      else this.advancePhase(count);
       change=true;
-    }else{
-      for(let i=0;i<count;i++){
-        this.juliaThetaSteps=(this.juliaThetaSteps+1)>>>0;
-        const theta=this.juliaThetaSteps*.015;
-        this.phaseShift=(this.phaseShift+.025)%(Math.PI*2);
-        this.juliaRe=-.74543+.055*Math.cos(theta);
-        this.juliaIm=.11301+.055*Math.sin(theta*1.31);
-        this.commitStateOp(true);
-      }
     }
     if(change)this.pool.invalidateScene();
     this.emitSnapshot();

@@ -80,7 +80,18 @@ enum { B_X=B_FLIGHT_SIZE, B_Y=B_X+2, B_BASE=B_Y+2, B_ANCHOR=B_BASE+2,
 _Static_assert(B_MAX_NEW>=2*B_GLIDE_SIZE+B_TICKET_SIZE && B_GLIDE_SIZE>=B_MAX_EDGE,"Brot reservation");
 static inline int br_glide(const BWord *e){return br_tag(e)==BR_GLIDE;}
 static inline int br_flight(const BWord *e){return br_tag(e)==BR_FLIGHT || br_glide(e);}
-static inline int br_run(const BWord *e){return br_tag(e)==BR_RUN || br_flight(e);}
+/* A Julia interval carries exact endpoint pairs, each expressed in the
+   engine that issued it. Explicit travel advances phase. The live path
+   instead reads q[0],q[3] at the corresponding independent parent tick. */
+#define BR_JULIA 0x20000000u
+#define BR_LIVE  0xa0000000u
+enum { B_J0=B_RUN_SIZE, B_J1=B_J0+4, B_JSIZE=B_J1+4,
+       B_ISSUE=B_JSIZE, B_LSIZE=B_ISSUE+2 };
+_Static_assert(B_LSIZE<=B_MAX_EDGE,"Julia fits ordinary reservation");
+static inline int br_live(const BWord *e){return br_tag(e)==BR_LIVE;}
+static inline int br_julia(const BWord *e){return br_tag(e)==BR_JULIA || br_live(e);}
+static inline unsigned br_jsize(const BWord *e){return br_live(e)?B_LSIZE:B_JSIZE;}
+static inline int br_run(const BWord *e){return br_tag(e)==BR_RUN || br_flight(e) || br_julia(e);}
 static inline double br_read(const BWord *p){
     BrPhase x={.w={p[0],p[1]}};
     return x.d;
@@ -290,7 +301,7 @@ static inline double br_drift(double z,double d,BWord n){
     return z;
 }
 static inline BrTime br_first(const BWord *e){
-    return br_tag(e)==BR_RUN?br_join(e[B_MASK],e[B_MASK+1]):br_stop(e)-(BWord)(e[B_STEP]-e[B_MASK]);
+    return !br_flight(e)?br_join(e[B_MASK],e[B_MASK+1]):br_stop(e)-(BWord)(e[B_STEP]-e[B_MASK]);
 }
 static inline void br_position(BWord *vessel,BWord *r,const BWord *e,BrTime at){
     if(br_flight(e)){
@@ -323,7 +334,12 @@ static inline void br_position(BWord *vessel,BWord *r,const BWord *e,BrTime at){
     }
     for(unsigned i=0;i<3;i++)r[64+i]=e[B_SEED+i];
     br_move(vessel,r,at);
-    br_phase(r,at-br_first(e));
+    if(br_live(e))r[66]+=(BWord)(at-br_first(e));
+    else br_phase(r,at-br_first(e));
+    if(br_julia(e)){
+        const BWord *z=e+(at==br_stop(e)?B_J1:B_J0);
+        for(unsigned i=0;i<4;i++)r[56+i]=z[i];
+    }
 }
 static inline int br_interior(const BWord *e,BrTime at){
     return br_run(e) && at>br_first(e) && at<br_stop(e);
@@ -332,6 +348,7 @@ static inline void br_end(BWord *e,const BWord *r,const BWord *v){
     unsigned j=br_flight(e)?50:64;
     br_set_stop(e,br_at(v,r));e[B_STOP]=r[j];e[B_STOP+1]=r[j+1];
     if(j==50)e[B_ITER]=r[52];
+    if(br_julia(e))for(unsigned i=0;i<4;i++)e[B_J1+i]=r[56+i];
 }
 static inline BWord br_prefix(BWord *v,const BWord *r){
     BWord next=v[B_REDO];
@@ -345,6 +362,12 @@ static inline BWord br_prefix(BWord *v,const BWord *r){
         if(!saved)continue;
         const BWord *old=v+saved;
         if(((old[B_MASK+2]^src[B_MASK+2])&(BR_TAG|BR_REL))!=0)continue;
+        if(br_julia(src)){
+            unsigned k=0;
+            while(k<4 && old[B_J0+k]==src[B_J0+k] && old[B_J1+k]==r[56+k])k++;
+            if(k<4)continue;
+            if(br_live(src) && (old[B_ISSUE]!=src[B_ISSUE] || old[B_ISSUE+1]!=src[B_ISSUE+1]))continue;
+        }
         unsigned j=br_flight(src)?50:64;
         if(j==50){
             if(old[B_ITER]!=r[52])continue;
@@ -364,7 +387,8 @@ static inline BWord br_prefix(BWord *v,const BWord *r){
            old[B_STOP]==r[j] && old[B_STOP+1]==r[j+1])return saved;
     }
     BWord off=v[B_USED],*e=v+off;
-    unsigned size=br_glide(src)?B_GLIDE_SIZE:br_flight(src)?B_FLIGHT_SIZE:B_RUN_SIZE;
+    unsigned size=br_glide(src)?B_GLIDE_SIZE:br_flight(src)?B_FLIGHT_SIZE:
+                  br_julia(src)?br_jsize(src):B_RUN_SIZE;
     for(unsigned i=0;i<size;i++)e[i]=src[i];
     if(br_glide(src)){
         e[B_CORR]=(BWord)(br_fixes(src)-e);
@@ -388,6 +412,8 @@ static inline void br_xor(BWord *r,const BWord *edge){
         return;
     }
     if(br_run(edge)){
+        if(br_julia(edge))for(unsigned i=0;i<4;i++)
+            r[56+i]^=edge[B_J0+i]^edge[B_J1+i];
         r[64]^=edge[B_SEED]^edge[B_STOP];
         r[65]^=edge[B_SEED+1]^edge[B_STOP+1];
         BWord t=edge[B_SEED+2];
@@ -600,6 +626,36 @@ SS_EXPORT int br_visit_phase(BWord *v,BWord *r,double ticks,BWord capacity){
     v[B_TIP]=v[B_HEAD]=off;br_publish(v,r);
     return 1;
 }
+/* Append one maximal Julia law. A cut, mode switch, hidden parent gap,
+   pin or observation of a different physical time starts its own child.
+   No loop proportional to unobserved time. The endpoint witness uses
+   the same ECMAScript library as the original visitor. */
+SS_EXPORT int br_visit_julia(BWord *v,BWord *r,double ticks,BWord capacity,
+                             double re,double im,int live){
+    if(!br_count(ticks)||!ticks||r[53]!=4||v[B_REDO]||br_at(v,r)!=br_tip(v)||
+       capacity<br_visit_need(v)||!(re>=-2. && re<=2. && im>=-2. && im<=2.))return 0;
+    BrTime n=(BrTime)ticks,t=br_at(v,r)+n;
+    if(t>BR_LIMIT || t-br_start(v)>BR_LIMIT || (live && (n!=1 || !issued)))return 0;
+    BWord off=v[B_HEAD],*e=v+off;
+    unsigned size=live?B_LSIZE:B_JSIZE;
+    BWord kind=live?BR_LIVE:BR_JULIA;
+    if(!off || br_tag(e)!=kind || off+size!=v[B_USED] || br_stop(e)!=br_at(v,r) ||
+       (live && (uint64_t)br_join(e[B_ISSUE],e[B_ISSUE+1])+
+                (uint64_t)(t-br_first(e))!=issued)){
+        off=v[B_USED];e=v+off;
+        e[B_PARENT]=v[B_HEAD];e[B_FORWARD]=0;
+        e[B_MASK]=r[B_CLOCK];e[B_MASK+1]=v[B_HI_AT];e[B_MASK+2]=kind;
+        for(unsigned i=0;i<3;i++)e[B_SEED+i]=r[64+i];
+        for(unsigned i=0;i<4;i++)e[B_J0+i]=r[56+i];
+        if(live){e[B_ISSUE]=(BWord)(issued-1);e[B_ISSUE+1]=(BWord)((issued-1)>>32);}
+        v[B_USED]+=size;v[B_EDGES]++;
+    }
+    if(live)r[66]++;else br_phase(r,n);
+    br_write(r+56,re);br_write(r+58,im);
+    br_move(v,r,t);br_end(e,r,v);
+    v[B_TIP]=v[B_HEAD]=off;br_publish(v,r);
+    return 1;
+}
 static inline void br_back(BWord *v,BWord off){
     v[off+B_FORWARD]=v[B_REDO];v[B_REDO]=off;v[B_HEAD]=v[off+B_PARENT];
 }
@@ -643,7 +699,8 @@ SS_EXPORT int br_visit_walk(BWord *v,BWord *r,int dir,double ticks){
                                                    br_correction(e,(BWord)(br_stop(e)-br_first(e))));
                         r[50]=e[B_STOP];r[51]=e[B_STOP+1];r[52]=e[B_ITER];br_move(v,r,at+k);
                     }else br_position(v,r,e,at+k);
-                }else{br_phase(r,k);br_move(v,r,at+k);}
+                }else if(br_julia(e))br_position(v,r,e,at+k);
+                else{br_phase(r,k);br_move(v,r,at+k);}
                 if(br_at(v,r)==br_stop(e))br_forward(v,off);
             }
             n-=k;
@@ -651,6 +708,21 @@ SS_EXPORT int br_visit_walk(BWord *v,BWord *r,int dir,double ticks){
             br_xor(r,e);
             if(back)br_back(v,off);else br_forward(v,off);
             br_move(v,r,at+dir);n--;
+        }
+    }
+    /* Only an interior landing needs the host's original pair of trig
+       operations. Finish synchronously before publishing the observation.
+       No read of the current parent may stand in for its historical tick. */
+    if(changed && v[B_REDO]){
+        const BWord *e=v+v[B_REDO];
+        if(br_julia(e)&&br_interior(e,br_at(v,r))){
+            if(!br_live(e))return 2;
+            uint64_t tick=(uint64_t)br_join(e[B_ISSUE],e[B_ISSUE+1])+
+                          (uint64_t)(br_at(v,r)-br_first(e));
+            double q0,q3;
+            ss_v12_julia_at(tick,&q0,&q3);
+            br_write(r+56,q0);br_write(r+58,q3);
+            return 3;
         }
     }
     return changed;

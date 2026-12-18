@@ -280,8 +280,7 @@ SS_EXPORT void ss_v12_init(void) {
     g_init_done = 1;
 }
 
-static void ss_v12_eval_modes(int64_t t_int) {
-    double oh[7];
+static inline void ss_v12_basis(int64_t t_int, double *oh) {
     for (int f = 0; f < 7; f++) {
         int32_t m = ss_pos_mod((int64_t)g_harm_h[f] * (t_int - (int64_t)SS_BR), SS_UNITS);
         double ang = SS_TWO_PI_D * (double)m / (double)SS_UNITS;
@@ -289,11 +288,16 @@ static void ss_v12_eval_modes(int64_t t_int) {
         ss_sincos_d(ang, &s, &c);
         oh[f] = g_harm_wm[f] * s;
     }
-    for (int j = 0; j < 12; j++) {
-        double acc = 0.0;
-        for (int f = 0; f < 7; f++) acc += g_cosjm[j][f] * oh[f];
-        g_q[j] = acc / SS_YR;
-    }
+}
+static inline double ss_v12_mode(int j, const double *oh) {
+    double acc = 0.0;
+    for (int f = 0; f < 7; f++) acc += g_cosjm[j][f] * oh[f];
+    return acc / SS_YR;
+}
+static void ss_v12_eval_modes(int64_t t_int) {
+    double oh[7];
+    ss_v12_basis(t_int,oh);
+    for (int j = 0; j < 12; j++) g_q[j] = ss_v12_mode(j,oh);
     for (int j = 0; j < 12; j++) {
         int jn = (j + 1) % 12;
         g_flux[j] = SS_XR * (g_q[j] - g_q[jn]);
@@ -301,14 +305,30 @@ static void ss_v12_eval_modes(int64_t t_int) {
     }
 }
 
-SS_EXPORT void ss_v12_set_sim_units(double sim_units, float time_sec) {
-    if (!g_init_done) ss_v12_init();
-    double u = sim_units;
+static inline double ss_v12_wrapped(double u) {
     /* Wrap to [0, 2250000) matching colony-optical-engine.mjs */
     double turns = (double)(int64_t)(u / 2250000.0);
     u -= turns * 2250000.0;
     if (u < 0.0) u += 2250000.0;
-    g_sim_units = u;
+    return u;
+}
+
+#ifdef SS_BROT
+/* The live clock computes (tick/60)*412.5. Reproduce that evaluation
+   order exactly, including values one ulp below an integer. This query
+   has no writes to issued, phase, energy, sectors or any parent mode. */
+static inline void ss_v12_julia_at(uint64_t tick,double *q0,double *q3){
+    double oh[7];
+    double t=(double)tick/60.;
+    ss_v12_basis((int64_t)ss_v12_wrapped(t*412.5),oh);
+    *q0=ss_v12_mode(0,oh);
+    *q3=ss_v12_mode(3,oh);
+}
+#endif
+
+SS_EXPORT void ss_v12_set_sim_units(double sim_units, float time_sec) {
+    if (!g_init_done) ss_v12_init();
+    g_sim_units = ss_v12_wrapped(sim_units);
     g_time_sec = time_sec;
     int64_t t_int = (int64_t)g_sim_units;
     ss_v12_eval_modes(t_int);
