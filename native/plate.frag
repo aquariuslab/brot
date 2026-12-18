@@ -72,9 +72,9 @@ vec3 silver(vec2 z,vec2 deriv,float n){
     float shear=.5+.5*side;
     float rise=(.57+.43*flute)*(.35+.65*light);
     float sky=.5+.5*cos(.52*t+1.2*side);
-    vec3 enamel=mix(vec3(.0011,.004,.012),vec3(.009,.07,.108),sky*sky);
-    vec3 steel=mix(vec3(.015,.042,.12),vec3(.14,.52,.58),shear);
-    vec3 brass=mix(vec3(.29,.051,.009),vec3(1.65,.77,.22),light);
+    vec3 enamel=mix(vec3(.0011,.0048,.016),vec3(.003,.063,.121),sky*sky);
+    vec3 steel=mix(vec3(.008,.035,.132),vec3(.088,.562,.565),shear);
+    vec3 brass=mix(vec3(.32,.049,.005),vec3(1.71,.642,.12),light);
     vec3 metal=u[0].y==1.?brass:mix(steel,vec3(1.1,1.3,1.5),light);
     float rim=pow(.5+.5*cos(ridgePhase-.6),12.)*fine;
     float spec=pow(max(0.,.84*facing+.54*side),14.);
@@ -89,9 +89,20 @@ vec3 silver(vec2 z,vec2 deriv,float n){
     float hot=(.55+.45*w)*(.73+.27*light);
     vec3 core=metal*(.47*glow+wire*hot)+vec3(1.,.925,.76)*edge*1.1;
     core+=metal*shallow*shallow*(.025+.33*spec)*hot;
+    // Resolve the next orders of the continuous potential only while
+    // their projected wavelengths span several display pixels.
+    float etch=smoothstep(8.,34.,d);
+    float facet=cos(2.*ridgePhase+.58*side);
+    float cut=pow(max(0.,facet),12.)*etch;
+    field+=steel*cut*(.018+.14*spec)*(.32+.68*shear);
+    field+=metal*(.045+.055*side)*rim*rim*shallow;
     rgb=field+core;
   }else rgb*=.63+.84*light2+.25*pow(max(0.,1.-abs(facing-.61)*1.35),6.);
-  return pow(1.-exp(-1.64*max(vec3(0.),rgb)*energy),vec3(.45454545));
+  vec3 radiance=max(vec3(0.),rgb)*energy*1.64;
+  vec3 c=radiance*(1.+.55*radiance)/(1.+radiance*(1.+.55*radiance));
+  vec3 code=mix(12.92*c,1.055*pow(c,vec3(1./2.4))-.055,step(vec3(.0031308),c));
+  float q=fract(52.982*fract(dot(gl_FragCoord.xy,vec2(.06711056,.00583715))));
+  return code+(q-.5)/255.;
 }
 void main(){
   int family=int(u[0].x),limit=int(u[2].x);
