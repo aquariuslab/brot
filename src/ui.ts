@@ -69,7 +69,10 @@ export function mountBrotUi(controller: BrotComputerController, mount: BrotUiMou
   const buttons = new Map<DockAction, HTMLButtonElement>();
   const specs = new Map<DockAction, DockButtonSpec>();
   dockEl.replaceChildren();
-  for (const spec of DOCK_BUTTONS) {
+  // The host supplies the available views. Standalone development keeps its local lens.
+  const tools = window.__aquariusStage && !window.__aquariusStage.machine
+    ? DOCK_BUTTONS.filter(b => b.action !== "computer") : DOCK_BUTTONS;
+  for (const spec of tools) {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "dock-btn";
@@ -190,7 +193,7 @@ export function mountBrotUi(controller: BrotComputerController, mount: BrotUiMou
       render(controller.getSnapshot());
       return;
     }
-    const spec = DOCK_BUTTONS.find((b) => b.key === ev.key.toLowerCase());
+    const spec = tools.find((b) => b.key === ev.key.toLowerCase());
     if (!spec) return;
     ev.preventDefault();
     if (ev.repeat) return;
