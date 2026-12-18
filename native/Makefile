@@ -17,7 +17,7 @@ wasm: $(WASM_OUT)
 $(OBJ): softspace_brot.c softspace_brot.h plate.h plate.frag
 	$(CLANG) $(WASM_CFLAGS) -c softspace_brot.c -o $(OBJ)
 
-vessel.o: softspace_vessel12_wasm.c machine.h
+vessel.o: softspace_vessel12_wasm.c machine.h brot_visit.h
 	$(CLANG) $(WASM_CFLAGS) -DSS_BROT -c $< -o $@
 
 $(WASM_OUT): $(OBJ) vessel.o

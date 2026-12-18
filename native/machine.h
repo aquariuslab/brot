@@ -83,6 +83,7 @@ SS_EXPORT float ss_v12_water(uint64_t step, int32_t visible, float rb,float rr,f
     return energy;
 }
 #elif defined(SS_BROT)
+#include "brot_visit.h"
 extern uint32_t ss_brot_build_ref_bla(int32_t,int32_t);
 extern double *ss_brot_ref_orbit_ptr(void);
 SS_EXPORT uint32_t ss_v12_reference(int family,int limit) {

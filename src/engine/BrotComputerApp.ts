@@ -5,6 +5,7 @@ import { sizePage } from "./display";
 import {
   SoftspaceBrotPool,
   type BrotBackendKind,
+  type BrotWasmExports,
   type BrotFrameInput,
   type PixelProbeResult,
 } from "./brotPool";
@@ -19,6 +20,7 @@ import {
   CURATED_LANDMARKS,
   FAMILY_ORDER,
   PALETTE_ORDER,
+  computeBaseHalfHeight,
   computePixelScaleExp,
   decimalStringToQ736,
   doubleExpToQ736,
@@ -150,6 +152,9 @@ export interface BrotComputerController {
   setPaused(paused: boolean): boolean;
   stepExact(n: number): void;
   stateDigest(): string;
+  pinFuture(): number;
+  savedFuture(index?: number): number;
+  openFuture(ticket: number): boolean;
   probePixel(nx: number, ny: number): PixelProbeResult;
   resize(): void;
   getSnapshot(): BrotComputerSnapshot;
@@ -175,6 +180,9 @@ export interface BrotComputerController {
 // [67]     simStep (i32)
 // =========================================================================
 
+type ResidentVisit = {
+  ex:BrotWasmExports; base:number; reg:number; capacity:number; meta:Uint32Array;
+};
 const STATE_WORDS = 68;
 
 const MIN_LOG10_ZOOM = -0.6;
@@ -230,8 +238,6 @@ export class BrotComputerApp implements BrotComputerController {
   private landmarkIndex = 0;
   private centerReQ = 0n;
   private centerImQ = 0n;
-  private centerReStr = "-0.75";
-  private centerImStr = "0.0";
   private log10Zoom = 0.0;
   private maxIter = 512;
   private juliaRe = -0.74543;
@@ -247,46 +253,70 @@ export class BrotComputerApp implements BrotComputerController {
   private paused = false;
 
   // Store only actual changes. Idle ticks are implicit in the signed cursor.
-  private readonly curState = new Uint32Array(STATE_WORDS);
-  private readonly tmpState = new Uint32Array(STATE_WORDS);
-  private readonly changes=new Map<number,Uint32Array>();
-  private readonly delta=new Uint32Array(STATE_WORDS);
-  private retainedHistoryBytes = 0;
-  // One bitmap word per 32 logical words. Dense changes keep the original
-  // layout. Record length makes the formats disjoint, including word 67.
-  private encodeChange(): Uint32Array {
-    const words = this.delta;
-    const masks = (words.length + 31) >>> 5;
-    let count = masks;
-    for (const word of words) if (word) count++;
-    if (count >= words.length) return words.slice();
-    const packed = new Uint32Array(count);
-    let cursor = masks;
-    for (let i = 0; i < words.length; i++) {
-      if (!words[i]) continue;
-      packed[i >>> 5] |= 1 << (i & 31);
-      packed[cursor++] = words[i];
-    }
-    return packed;
+  private curState: Uint32Array = new Uint32Array(68);
+  private tmpState: Uint32Array = new Uint32Array(68);
+  private visit: ResidentVisit | null = null;
+  private bindVisit(ex:BrotWasmExports) {
+    const base=ex.ss_brot_visit_ptr(4096);
+    if (!base) throw Error("Brot visit reservation failed");
+    const reg=ex.ss_v12_registers();
+    const v=this.visit={ex,base,reg,capacity:1024,meta:new Uint32Array(ex.memory.buffer,base,12)};
+    this.rebindVisit();
+    this.packCurrentState(this.curState);
+    ex.br_visit_init(v.base,v.reg);
   }
-  private decodeChange(record: Uint32Array): Uint32Array {
-    if (record.length === STATE_WORDS) return record;
-    const masks = (STATE_WORDS + 31) >>> 5;
-    let cursor = masks;
-    this.delta.fill(0);
-    for (let i = 0; i < masks; i++) {
-      for (let mask = record[i]; mask; mask &= mask - 1) {
-        const index = i * 32 + 31 - Math.clz32(mask & -mask);
-        this.delta[index] = record[cursor++];
-      }
-    }
-    return this.delta;
+  private rebindVisit() {
+    const v=this.visit!,mem=v.ex.memory.buffer;
+    this.curState=new Uint32Array(mem,v.reg,68);
+    this.tmpState=new Uint32Array(mem,v.reg+272,68);
+    v.meta=new Uint32Array(mem,v.base,12);
   }
-  private crossChange(dir:1|-1):boolean {
-    const change=this.changes.get(this.ringHead);
-    if(change)return this.pool.transition(this.curState,null,this.decodeChange(change),0);
-    this.curState[67]=(this.curState[67]+dir)>>>0;
-    return false;
+  private reserveVisit(){
+    const v=this.visit!;
+    const need=v.ex.br_visit_need(v.base);
+    if(need>v.capacity){
+      const bytes=Math.ceil(need*4/65536)*65536;
+      if(v.ex.ss_brot_visit_ptr(bytes)!==v.base) throw Error("Brot visit reservation failed");
+      v.capacity=bytes/4;
+    }
+    if(v.meta.buffer!==v.ex.memory.buffer)this.rebindVisit();
+    return v;
+  }
+  private get retainedHistoryBytes(){return this.visit ? (this.visit.meta[0]-12)*4 : 0;}
+  pinFuture(){
+    if(!this.visit || this.machineHeld || this.inNegBijection)return 0;
+    const v=this.reserveVisit();
+    return v.ex.br_visit_pin(v.base,v.reg,v.capacity);
+  }
+  savedFuture(index=0){
+    const v=this.visit;
+    return v ? v.ex.br_visit_ticket(v.base,index) : 0;
+  }
+  openFuture(ticket:number){
+    if(!Number.isInteger(ticket) || ticket<=0 || ticket>0xffffffff || !this.visit || this.machineHeld || this.pointerDown || this.activePointers.size)return false;
+    const v=this.reserveVisit();
+    if(!v.ex.br_visit_open(v.base,v.reg,ticket,v.capacity))return false;
+    this.unpackCurrentState(this.curState);
+    this.historyStart=v.meta[5]|0;
+    this.ringHead=this.ringLen=(this.simStep-this.historyStart)>>>0;
+    this.ringRedo=0;
+    this.inNegBijection=false;
+    this.interactionActiveUntilMs=0;
+    this.pool.invalidateScene();
+    this.computer.noteInput();
+    this.emitSnapshot();
+    return true;
+  }
+  private crossChange(dir:1|-1){
+    const v=this.visit!;
+    const result=v.ex.br_visit_cross(v.base,v.reg,dir);
+    if(result<0)throw Error("Brot visit cursor mismatch");
+    return result!==0;
+  }
+  private advanceQuiet(n:number){
+    const v=this.visit!;
+    if(!v.ex.br_visit_span(v.base,v.reg,n))throw Error("Brot visit span mismatch");
+    this.simStep+=n;this.ringHead+=n;this.ringLen+=n;
   }
   private ringHead = 0;
   private ringLen = 0;
@@ -313,7 +343,7 @@ export class BrotComputerApp implements BrotComputerController {
   private tap: { x: number; y: number; t: number; hint: boolean } | null = null;
   private dive: { anchor: {re: bigint; im: bigint; log: number};
     x: number; y: number; originPx: number; targetX: number; previousLog: number;
-    speed: number; elapsed: number } | null = null;
+    speed: number; elapsed: number; resident?: boolean } | null = null;
   private precisionLimit(): number {
     const p=computePixelScaleExp(this.family,this.cssW,this.cssH,this.backingH,0);
     return (Math.log2(p.mant)+p.exp+FRAC_BITS-PIXEL_GUARD_BITS)*Math.LOG10E*Math.LN2;
@@ -340,7 +370,10 @@ export class BrotComputerApp implements BrotComputerController {
 
     this.brotCtx = this.pool.optics.attach(this.brotCanvas);
     this.computer = new AquariusComputerCore(this.computerCanvas);
-    this.pool.onMachine = (ex,mod,bytes) => this.computer.bindMachine(ex,mod,bytes);
+    this.pool.onMachine = (ex,mod,bytes) => {
+      this.computer.bindMachine(ex,mod,bytes);
+      this.bindVisit(ex);
+    };
 
     // The two S7 landmarks share a single M(7,2) centre. Begin at the
     // wider one so holding the spiral can reach the other continuously.
@@ -419,7 +452,8 @@ export class BrotComputerApp implements BrotComputerController {
         const slide=(this.tap.y-finger.y)/(finger.y<=this.tap.y ? travel :
           Math.max(24,Math.min(travel,downRoom*.62)));
         const gain=Math.min(1,d.elapsed/.75);
-        const target=Math.min(9,Math.max(-9,3.6+8*slide))*gain;
+        const drive=Math.min(9,Math.max(-9,3.6+8*slide));
+        const target=drive*gain;
         d.speed+=(target-d.speed)*.18;
         // Translate in CSS pixels before the one normalization used
         // by picking. Dividing twice gives a different deep coordinate.
@@ -429,7 +463,7 @@ export class BrotComputerApp implements BrotComputerController {
         const log=Math.min(this.precisionLimit(),Math.max(MIN_LOG10_ZOOM,this.log10Zoom+d.speed/60));
         this.interactionActiveUntilMs=performance.now()+80;
         this.timeDirection=1;
-        this.placePoint(d.anchor,x,d.y,10**(log-d.anchor.log));
+        this.placePoint(d.anchor,x,d.y,10**(log-d.anchor.log),drive);
         continue;
       }
       if (this.paused) continue;
@@ -448,7 +482,7 @@ export class BrotComputerApp implements BrotComputerController {
         this.juliaIm = 0.11301 + 0.048 * Math.sin(theta * 1.27) + q3 * 0.015;
         this.commitStateOp(false);
       } else {
-        this.commitStateOp(false);
+        this.advanceQuiet(1);
       }
     }
   }
@@ -520,12 +554,6 @@ export class BrotComputerApp implements BrotComputerController {
   // Exact 68-Word N2 Involutory Bitwise XOR Ring Operations
   // =========================================================================
 
-  private canonicalCenterStrings(): void {
-    const digits = Math.max(24, Math.ceil(Math.max(0, this.log10Zoom)) + 30);
-    this.centerReStr = q736ToDecimalString(this.centerReQ, digits);
-    this.centerImStr = q736ToDecimalString(this.centerImQ, digits);
-  }
-
   private packCurrentState(dst: Uint32Array): void {
     q736ToWords(this.centerReQ, dst, 0);
     q736ToWords(this.centerImQ, dst, BIG_WORDS);
@@ -563,30 +591,19 @@ export class BrotComputerApp implements BrotComputerController {
     this.phaseShift = readF64(src, 64);
     this.juliaThetaSteps = src[66] >>> 0;
     this.simStep = src[67] | 0;
-    this.canonicalCenterStrings();
   }
 
   /** Commit current mutated logical fields as one exact N2 XOR ring entry and increment simStep. */
-  private commitStateOp(invalidate = true, keepMetroDensity = false): void {
-    this.simStep += 1;
+  private commitStateOp(invalidate=true,keepMetroDensity=false){
+    const v=this.reserveVisit();
+    this.simStep++;
     this.packCurrentState(this.tmpState);
-    if (this.ringRedo) {
-      for (const [step, record] of this.changes) {
-        if (step < this.ringHead) continue;
-        this.retainedHistoryBytes -= record.byteLength;
-        this.changes.delete(step);
-      }
-    }
-    if (this.pool.transition(this.curState, this.tmpState, this.delta, 0)) {
-      const record = this.encodeChange();
-      this.changes.set(this.ringHead, record);
-      this.retainedHistoryBytes += record.byteLength;
-    }
-    this.ringHead++;
-    this.ringLen++;
-    this.ringRedo = 0;
-    this.inNegBijection = false;
-    if (invalidate) this.pool.invalidateScene(keepMetroDensity);
+    if(this.dive)this.dive.resident=false;
+    if(v.ex.br_visit_commit(v.base,v.reg,v.capacity)<0)throw Error("Brot visit admission failed");
+    this.historyStart=v.meta[5]|0;
+    this.ringHead++;this.ringLen++;
+    this.ringRedo=0;this.inNegBijection=false;
+    if(invalidate)this.pool.invalidateScene(keepMetroDensity);
   }
 
   private applyLandmarkFields(spec: LandmarkSpec, idx: number): void {
@@ -604,7 +621,6 @@ export class BrotComputerApp implements BrotComputerController {
     this.metroSeedBase = seedForLandmark(spec.family, spec.id);
     this.phaseShift = 0.0;
     this.juliaThetaSteps = 0;
-    this.canonicalCenterStrings();
   }
 
   // =========================================================================
@@ -741,7 +757,6 @@ export class BrotComputerApp implements BrotComputerController {
     if (typeof params.exposure === "number" && Number.isFinite(params.exposure)) {
       this.exposure = Math.max(0.25, Math.min(3.0, params.exposure));
     }
-    this.canonicalCenterStrings();
     this.commitStateOp(true);
     this.computer.noteInput();
     this.emitSnapshot();
@@ -786,9 +801,53 @@ export class BrotComputerApp implements BrotComputerController {
     this.placePoint(this.pointAt(cx, cy), cx, cy, factor);
   }
 
-  private placePoint(anchor: { re: bigint; im: bigint; log: number }, x: number, y: number, scale: number) {
+  private placePoint(anchor: { re: bigint; im: bigint; log: number }, x: number, y: number, scale: number, drive?: number) {
     if (this.machineHeld || !this.computer.isCoreReady) return;
     const nextZoom = Math.max(MIN_LOG10_ZOOM, Math.min(this.precisionLimit(), anchor.log + Math.log10(scale)));
+    // An exact centered flight changes only zoom, the iteration ceiling
+    // and signed time. Leave both 736-bit coordinates in the parent.
+    const d=this.dive;
+    if (drive!==undefined && d && x===.5 && y===.5 && this.family==="mandelbrot" &&
+        this.centerReQ===anchor.re && this.centerImQ===anchor.im && !this.inNegBijection &&
+        !this.ringRedo && nextZoom!==this.log10Zoom) {
+      const v=this.reserveVisit();
+      if (v.ex.br_visit_flight(v.base,v.reg,v.capacity,d.elapsed,d.speed,drive,nextZoom)) {
+        this.interactionActiveUntilMs=performance.now()+120;
+        this.log10Zoom=nextZoom;
+        this.maxIter=this.curState[52];
+        this.simStep++;this.ringHead++;this.ringLen++;
+        this.pool.invalidateScene();
+        this.computer.noteInput();
+        this.emitSnapshot();
+        return;
+      }
+    }
+    if (drive!==undefined && d && d.anchor===anchor && (x!==.5 || y!==.5) &&
+        this.family==="mandelbrot" && !this.inNegBijection && !this.ringRedo &&
+        nextZoom!==this.log10Zoom) {
+      const v=this.reserveVisit();
+      if(!d.resident){
+        q736ToWords(anchor.re,this.tmpState,0);
+        q736ToWords(anchor.im,this.tmpState,BIG_WORDS);
+        d.resident=true;
+      }
+      const px=(x-.5)*this.backingW,py=(.5-y)*this.backingH;
+      const base=Math.log2(2*computeBaseHalfHeight(this.family,this.cssW,this.cssH)/Math.max(1,this.backingH));
+      const {mant,exp}=computePixelScaleExp(this.family,this.cssW,this.cssH,this.backingH,nextZoom);
+      if(v.ex.br_visit_steer(v.base,v.reg,v.capacity,d.elapsed,d.speed,drive,px,py,base,nextZoom,mant,exp)){
+        // Preserve the original optical coordinates for the current aperture.
+        this.centerReQ=anchor.re-doubleExpToQ736(px*mant,exp);
+        this.centerImQ=anchor.im-doubleExpToQ736(py*mant,exp);
+        this.interactionActiveUntilMs=performance.now()+120;
+        this.log10Zoom=nextZoom;
+        this.maxIter=this.curState[52];
+        this.simStep++;this.ringHead++;this.ringLen++;
+        this.pool.invalidateScene();
+        this.computer.noteInput();
+        this.emitSnapshot();
+        return;
+      }
+    }
     const [dx, dy] = this.offsetAt(x, y, nextZoom);
     const re = anchor.re - dx, im = anchor.im - dy;
     if (re === this.centerReQ && im === this.centerImQ && nextZoom === this.log10Zoom) return;
@@ -802,7 +861,6 @@ export class BrotComputerApp implements BrotComputerController {
         256*Math.ceil((512+Math.max(0,nextZoom)*80)/256)));
       if (adaptiveIter > this.maxIter) this.maxIter = adaptiveIter;
     }
-    this.canonicalCenterStrings();
     this.commitStateOp(true);
     this.computer.noteInput();
     this.emitSnapshot();
@@ -820,7 +878,6 @@ export class BrotComputerApp implements BrotComputerController {
       const imSign = this.family === "burning_ship" ? -1 : 1;
       this.centerImQ += doubleExpToQ736(imSign * dny * this.backingH * ps.mant, ps.exp);
     }
-    this.canonicalCenterStrings();
     this.commitStateOp(true);
     this.computer.noteInput();
     this.emitSnapshot();
@@ -887,39 +944,34 @@ export class BrotComputerApp implements BrotComputerController {
    * replays every recorded gesture back to the first visit state, then steps smoothly past t = 0 into
    * unbounded signed negative time via an exact 0-byte-history modular bijection.
    */
-  rewindSteps(steps = 1): boolean {
-    if (this.machineHeld || !this.computer.isCoreReady) return false;
-    const take = Math.trunc(steps);
-    if (take <= 0) return false;
-    let visualChanged = false;
-    let ringPopped = 0;
-    for (let s = 0; s < take; s++) {
-      if (this.ringLen > 0) {
-        this.ringHead--;
-        this.ringLen--;
-        this.ringRedo++;
-        ringPopped++;
-        if (this.crossChange(-1)) visualChanged = true;
-      } else {
-        if (ringPopped > 0) {
-          this.unpackCurrentState(this.curState);
-          ringPopped = 0;
-        }
-        if (!this.inNegBijection) {
-          this.inNegBijection = true;
-          this.historyStart = this.simStep;
-        }
-        if (this.applyNegBijectionStep(-1)) visualChanged = true;
-      }
+  private crossSpan(dir: 1|-1,count: number){
+    const v=this.visit!;
+    const changed=v.ex.br_visit_walk(v.base,v.reg,dir,count);
+    if(changed<0)throw Error("Brot interval outside active branch");
+    this.ringHead+=dir*count;this.ringLen+=dir*count;this.ringRedo-=dir*count;
+    this.unpackCurrentState(this.curState);
+    return changed!==0;
+  }
+  private advancePhase(count: number){
+    const v=this.reserveVisit();
+    if(!v.ex.br_visit_phase(v.base,v.reg,count,v.capacity))throw Error("Brot phase out of range");
+    this.ringHead+=count;this.ringLen+=count;
+    this.unpackCurrentState(this.curState);
+  }
+  rewindSteps(steps=1){
+    if(this.machineHeld||!this.computer.isCoreReady)return false;
+    const n=Math.trunc(steps);
+    if(!Number.isSafeInteger(n)||n<=0)return false;
+    const span=Math.min(this.ringLen,n);
+    let change=span>0&&this.crossSpan(-1,span);
+    if(n>span){
+      if(!this.inNegBijection)this.historyStart=this.simStep;
+      this.simStep-=n-span-1;
+      this.applyNegBijectionStep(-1);
+      change=true;
     }
-    if (ringPopped > 0) {
-      this.unpackCurrentState(this.curState);
-    }
-    if (visualChanged) {
-      this.pool.invalidateScene();
-    }
-    this.computer.noteInput();
-    this.emitSnapshot();
+    if(change)this.pool.invalidateScene();
+    this.computer.noteInput();this.emitSnapshot();
     return true;
   }
 
@@ -934,32 +986,40 @@ export class BrotComputerApp implements BrotComputerController {
   }
 
   /** Deterministic signed exact step (N2 involutory proof: stepExact(+N) then stepExact(-N) restores exact digest). */
-  stepExact(n: number): void {
-    if (this.machineHeld || !this.computer.isCoreReady) return;
-    const k = Math.trunc(n);
-    if (k > 0) {
-      let visualChanged = false;
-      for (let i = 0; i < k; i++) {
-        if (this.inNegBijection && this.simStep < this.historyStart) {
-          if (this.applyNegBijectionStep(1)) visualChanged = true;
-        } else if (this.ringRedo > 0) {
-          if (this.replayRedoStep()) visualChanged = true;
-        } else {
-          this.juliaThetaSteps = (this.juliaThetaSteps + 1) >>> 0;
-          const theta = this.juliaThetaSteps * 0.015;
-          this.phaseShift = (this.phaseShift + 0.025) % (Math.PI * 2);
-          if (this.family === "julia") {
-            this.juliaRe = -0.74543 + 0.055 * Math.cos(theta);
-            this.juliaIm = 0.11301 + 0.055 * Math.sin(theta * 1.31);
-          }
-          this.commitStateOp(true);
-        }
-      }
-      if (visualChanged) this.pool.invalidateScene();
-      this.emitSnapshot();
-    } else if (k < 0) {
-      this.rewindSteps(-k);
+  stepExact(n:number){
+    if(this.machineHeld||!this.computer.isCoreReady)return;
+    let count=Math.trunc(n);
+    if(!Number.isSafeInteger(count)||!count)return;
+    if(!this.pointerDown && !this.activePointers.size)this.interactionActiveUntilMs=0;
+    if(count<0){this.rewindSteps(-count);return;}
+    let change=false;
+    if(this.inNegBijection&&this.simStep<this.historyStart){
+      const span=Math.min(count,this.historyStart-this.simStep);
+      this.simStep+=span-1;
+      this.applyNegBijectionStep(1);
+      count-=span;
+      change=true;
     }
+    if(count&&this.ringRedo>0){
+      const span=Math.min(count,this.ringRedo);
+      change=this.crossSpan(1,span)||change;
+      count-=span;
+    }
+    if(count&&this.family!=="julia"){
+      this.advancePhase(count);
+      change=true;
+    }else{
+      for(let i=0;i<count;i++){
+        this.juliaThetaSteps=(this.juliaThetaSteps+1)>>>0;
+        const theta=this.juliaThetaSteps*.015;
+        this.phaseShift=(this.phaseShift+.025)%(Math.PI*2);
+        this.juliaRe=-.74543+.055*Math.cos(theta);
+        this.juliaIm=.11301+.055*Math.sin(theta*1.31);
+        this.commitStateOp(true);
+      }
+    }
+    if(change)this.pool.invalidateScene();
+    this.emitSnapshot();
   }
 
   /** 128-bit deterministic hex digest over the full canonical 68-word N2 state + ring cursor + Metropolis counter. */
@@ -995,6 +1055,10 @@ export class BrotComputerApp implements BrotComputerController {
   }
 
   getSnapshot(): BrotComputerSnapshot {
+    // Capture the exact values for this observation. The required decimal
+    // precision changes with depth even when the anchor stays fixed.
+    const {centerReQ,centerImQ,log10Zoom}=this;
+    const digits=Math.max(24,Math.ceil(Math.max(0,log10Zoom))+30);
     const lmList = CURATED_LANDMARKS[this.family];
     const lm = lmList[this.landmarkIndex] ?? lmList[0];
 
@@ -1005,7 +1069,8 @@ export class BrotComputerApp implements BrotComputerController {
       ...poolSlab,
       n2CurrentState: this.curState.byteLength,
       n2NextState: this.tmpState.byteLength,
-      n2XorScratch: this.delta.byteLength,
+      n2Origin: STATE_WORDS*4,
+      n2VisitHeader: 48,
     };
     let workingSlabBytes = 0;
     for (const v of Object.values(slabBreakdown)) workingSlabBytes += v;
@@ -1026,8 +1091,8 @@ export class BrotComputerApp implements BrotComputerController {
       palette: this.palette,
       paletteIndex: paletteIndexOf(this.palette),
 
-      centerRe: this.centerReStr,
-      centerIm: this.centerImStr,
+      get centerRe(){return q736ToDecimalString(centerReQ,digits);},
+      get centerIm(){return q736ToDecimalString(centerImQ,digits);},
       log10Zoom: this.log10Zoom,
       diving: this.dive!==null,
       zoomLabel: formatZoomLabel(this.log10Zoom),
@@ -1045,7 +1110,7 @@ export class BrotComputerApp implements BrotComputerController {
 
       workingSlabBytes,
       retainedHistoryBytes: this.retainedHistoryBytes,
-      retainedChanges: this.changes.size,
+      retainedChanges: this.visit?.meta[6] ?? 0,
       workingSlabKb: Number((workingSlabBytes / 1024).toFixed(1)),
       slabBreakdown,
       fps: Number(this.measuredFps.toFixed(1)),
@@ -1107,8 +1172,6 @@ export class BrotComputerApp implements BrotComputerController {
       landmarkId: (CURATED_LANDMARKS[this.family][this.landmarkIndex] ?? CURATED_LANDMARKS[this.family][0]).id,
       centerReQ: this.centerReQ,
       centerImQ: this.centerImQ,
-      centerReStr: this.centerReStr,
-      centerImStr: this.centerImStr,
       log10Zoom: this.log10Zoom,
       maxIter: this.maxIter,
       juliaRe: this.juliaRe,
@@ -1139,9 +1202,10 @@ export class BrotComputerApp implements BrotComputerController {
     this.centerReQ=pose.centerReQ;
     this.centerImQ=pose.centerImQ;
     this.log10Zoom=pose.log10Zoom;
-    this.canonicalCenterStrings();
     this.commitStateOp(true);
     this.computer.noteInput();
+    // Release is its own exact coordinate, even between display callbacks.
+    this.emitSnapshot();
   }
 
   private pair() {

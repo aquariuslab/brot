@@ -497,6 +497,9 @@ static float g_metro_prop_im[METRO_TRAJ_MAX];
 #define TM_RESERVE_MAX_BYTES   (4U * 1024U * 1024U)
 
 #if defined(__wasm__)
+/* One role per instance. The reference machine has no strip workers
+   in its address space. Their separate instances keep the output arena. */
+static int visit_role;
 static uintptr_t g_rgba_base = 0;
 static uintptr_t g_tm_base   = 0;
 static uintptr_t g_dens_base = 0;
@@ -518,7 +521,18 @@ static void init_dyn_bases(void) {
     }
 }
 
+BROT_EXPORT uint32_t *ss_brot_visit_ptr(uint32_t byte_len) {
+    if (visit_role<0) return (uint32_t *)0;
+    init_dyn_bases();
+    if (byte_len > UINT32_MAX-g_rgba_base || !wasm_ensure_end(g_rgba_base+byte_len))
+        return (uint32_t *)0;
+    visit_role=1;
+    return (uint32_t *)g_rgba_base;
+}
+
 BROT_EXPORT uint32_t *ss_brot_rgba_ptr(uint32_t byte_len) {
+    if (visit_role>0) return (uint32_t *)0;
+    visit_role=-1;
     init_dyn_bases();
     if (byte_len > RGBA_RESERVE_MAX_BYTES) return (uint32_t *)0;
     if (!wasm_ensure_end(g_rgba_base + (uintptr_t)byte_len)) return (uint32_t *)0;
@@ -526,6 +540,8 @@ BROT_EXPORT uint32_t *ss_brot_rgba_ptr(uint32_t byte_len) {
 }
 
 BROT_EXPORT float *ss_brot_tonemap_slab_ptr(uint32_t float_count) {
+    if (visit_role>0) return (float *)0;
+    visit_role=-1;
     init_dyn_bases();
     uintptr_t bytes = (uintptr_t)float_count * 4U;
     if (bytes > TM_RESERVE_MAX_BYTES) return (float *)0;
@@ -534,6 +550,8 @@ BROT_EXPORT float *ss_brot_tonemap_slab_ptr(uint32_t float_count) {
 }
 
 BROT_EXPORT float *ss_brot_density_ptr(uint32_t float_count) {
+    if (visit_role>0) return (float *)0;
+    visit_role=-1;
     init_dyn_bases();
     uintptr_t bytes = (uintptr_t)float_count * 4U;
     if (!wasm_ensure_end(g_dens_base + bytes)) return (float *)0;

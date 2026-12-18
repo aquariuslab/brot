@@ -22,7 +22,7 @@ export class AquariusComputerCore {
   private module: WebAssembly.Module | null = null;
   private bytes: ArrayBuffer | null = null;
   private held = false;
-  private readonly lens = new Float64Array(41);
+  private lens: Float64Array = new Float64Array(41);
 
   private workers: Worker[] = [];
   private workersReady = 0;
@@ -221,7 +221,9 @@ export class AquariusComputerCore {
   refresh(): void {
     const ex = this.coreEx;
     if (!ex) return;
-    this.lens.set(new Float64Array(ex.memory.buffer, ex.ss_v12_read(), 41));
+    const offset=ex.ss_v12_read();
+    if(this.lens.buffer!==ex.memory.buffer || this.lens.byteOffset!==offset)
+      this.lens=new Float64Array(ex.memory.buffer,offset,41);
     this.simUnitsVal = this.lens[0];
     for (let i = 0; i < 12; i++) {
       this.vesselQ[i] = this.lens[5+i];
@@ -257,6 +259,8 @@ export class AquariusComputerCore {
     const focusRing = this.cameraPreset === "ring" ? 1 : 0;
     if (this.workersReady > 0 && this.workers.length > 0) {
       const lanes = this.workers.length;
+      // Never post a view backed by the entire vessel to a cutaway worker.
+      const childLens=this.lens.slice();
       this.activeFrameId++;
       this.activeW = rw;
       this.activeH = rh;
@@ -273,7 +277,7 @@ export class AquariusComputerCore {
           height: rh,
           y0,
           y1,
-          lens: this.lens,
+          lens: childLens,
           yaw: this.yaw,
           pitch: this.pitch,
           dist: this.dist,

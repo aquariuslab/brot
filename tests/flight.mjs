@@ -29,12 +29,14 @@ try{
     const ret=draw.apply(this,args)
     if(this.canvas.id==='brot-viewport'&&this.sample){
       const W=this.drawingBufferWidth,H=this.drawingBufferHeight
+      const app=window.__aquariusBrot
+      const moving=!!app && (app.pointerDown || performance.now()<app.interactionActiveUntilMs)
       const data=[]
       {
        const buf=new Uint8Array(W*H*4)
        this.readPixels(0,0,W,H,this.RGBA,this.UNSIGNED_BYTE,buf)
        if(!debug){
-        const record={t:performance.now(),u:this.sample,W,H,data}
+        const record={t:performance.now(),u:this.sample,W,H,moving,data}
         counts.push(record)
         record.pending=crypto.subtle.digest("SHA-256",buf).then(d=>{
          record.hash=Array.from(new Uint8Array(d),b=>b.toString(16).padStart(2,"0")).join("")
@@ -47,7 +49,7 @@ try{
         data.push(buf[at+2]?buf[at]+256*buf[at+1]:-1)
        }
       }
-      counts.push({t:performance.now(),u:this.sample,W,H,data})
+      counts.push({t:performance.now(),u:this.sample,W,H,moving,data})
     }
     return ret
   }
@@ -75,7 +77,9 @@ try{
   const c=diff(result.probes.map(q=>q.it))
   const reports=result.plates.map(f=>[f.u[1],f.u[2],diff(f.data)])
   console.log(depth,'frames',result.rendered,'draws',result.count,'native misses',JSON.stringify(c.slice(0,4)),'optical',JSON.stringify(reports).slice(0,170),result.last)
-  if(depth!==list[0] && !result.plates.some(f=>f.u[1]===0))throw Error('Missing flight pass at '+depth)
+  // A live grip and the held coordinate both require the refined lens.
+  A.ok(result.plates.length && result.plates.every(f=>f.u[1]===1),'full optics at '+depth)
+  if(depth!==list[0])A.ok(result.plates.some(f=>f.moving),'observed while moving at '+depth)
   if(instrument&&(!reports.length||reports.some(f=>f[2].length)||c.length))bad++
   for(const f of result.plates)A.deepEqual([f.W,f.H],[1170,2532])
   if(!instrument){

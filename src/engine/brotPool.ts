@@ -37,8 +37,6 @@ export interface BrotFrameInput {
   readonly landmarkId: string;
   readonly centerReQ: bigint;
   readonly centerImQ: bigint;
-  readonly centerReStr: string;
-  readonly centerImStr: string;
   readonly log10Zoom: number;
   readonly maxIter: number;
   readonly juliaRe: number;
@@ -52,7 +50,7 @@ export interface BrotFrameInput {
   readonly isAnimating?: boolean;
 }
 
-interface BrotWasmExports extends PlateMachine {
+export interface BrotWasmExports extends PlateMachine {
   readonly memory: WebAssembly.Memory;
   ss_brot_uniforms_ptr(): number;
   ss_brot_center_re_ptr(): number;
@@ -66,6 +64,19 @@ interface BrotWasmExports extends PlateMachine {
   ss_brot_working_slab_bytes(): number;
   ss_plate_refine(refine: number): void;
   ss_v12_registers(): number;
+  ss_brot_visit_ptr(bytes:number): number;
+  br_visit_init(base:number,reg:number): void;
+  br_visit_need(base:number): number;
+  br_visit_commit(base:number,reg:number,capacity:number): number;
+  br_visit_steer(base:number,reg:number,capacity:number,t:number,speed:number,drive:number,x:number,y:number,log2Base:number,log:number,mant:number,exp:number): number;
+  br_visit_flight(base:number,reg:number,capacity:number,t:number,speed:number,drive:number,observed:number): number;
+  br_visit_pin(base:number,reg:number,capacity:number): number;
+  br_visit_ticket(base:number,index:number): number;
+  br_visit_open(base:number,reg:number,ticket:number,capacity:number): number;
+  br_visit_cross(base:number,reg:number,direction:number): number;
+  br_visit_walk(base:number,reg:number,direction:number,count:number): number;
+  br_visit_phase(base:number,reg:number,count:number,capacity:number): number;
+  br_visit_span(base:number,reg:number,count:number): number;
   ss_v12_transition(inverse: number): number;
   ss_v12_reference(family: number, maxIter: number): number;
   ss_brot_prepare_scene(): void;
@@ -247,8 +258,16 @@ export class SoftspaceBrotPool {
   readonly uniforms = new Float64Array(UNIFORM_SLOTS);
   readonly centerReWords = new Uint32Array(BIG_WORDS);
   readonly centerImWords = new Uint32Array(BIG_WORDS);
-  readonly refOrbit = new Float64Array(REF_MAX_LEN * 2);
-  readonly blaBytes = new Uint8Array(BLA_MAX_NODES * BLA_NODE_BYTES);
+  // The vessel owns both tables. Borrow its current memory only at the
+  // point of observation. A memory.grow can invalidate an earlier view.
+  get refOrbit(): Float64Array {
+    const m = this.mainEx;
+    return m ? new Float64Array(m.memory.buffer,m.ss_brot_ref_orbit_ptr(),REF_MAX_LEN*2) : new Float64Array(0);
+  }
+  get blaBytes(): Uint8Array {
+    const m = this.mainEx;
+    return m ? new Uint8Array(m.memory.buffer,m.ss_brot_bla_ptr(),BLA_MAX_NODES*BLA_NODE_BYTES) : new Uint8Array(0);
+  }
 
   // Reference orbit & BLA state telemetry
   private refCacheKey = "";
@@ -297,6 +316,7 @@ export class SoftspaceBrotPool {
   private lastContentKey = "";
   private lastUniformHash = 0;
   private lastRefSentKey = "";
+  private lastRefSentEpoch = -1;
   private sceneGen = 0;
   private lastDispatchedW = 0;
   private lastDispatchedH = 0;
@@ -347,8 +367,10 @@ export class SoftspaceBrotPool {
       brotUniforms: this.uniforms.byteLength,
       centerReLimbs: this.centerReWords.byteLength,
       centerImLimbs: this.centerImWords.byteLength,
-      deepRefOrbit: this.refOrbit.byteLength,
-      deepBlaTable: this.blaBytes.byteLength,
+      // Separate host allocations only. ss_brot_working_slab_bytes
+      // already includes g_ref_orbit and g_bla_nodes.
+      deepRefOrbit: 0,
+      deepBlaTable: 0,
       nativeOrbitAndTables: this.mainEx?.ss_brot_working_slab_bytes() ?? 0,
     };
   }
@@ -493,20 +515,6 @@ export class SoftspaceBrotPool {
   }
 
   readonly optics = new NativePlate();
-  transition(current: Uint32Array, next: Uint32Array | null, ring: Uint32Array, offset: number): boolean {
-    const ex = this.mainEx;
-    if (!ex) throw new Error("No native state machine");
-    const port = new Uint32Array(ex.memory.buffer,ex.ss_v12_registers(),204);
-    port.set(current);
-    const delta = ring.subarray(offset,offset+68);
-    if (next) port.set(next,68);
-    else port.set(delta,136);
-    if (!ex.ss_v12_transition(next ? 0 : 1)) return false;
-    current.set(port.subarray(0,68));
-    if (next) delta.set(port.subarray(136,204));
-    return delta.subarray(0,67).some(v=>v!==0);
-  }
-
   onMachine?: (machine: BrotWasmExports, mod: WebAssembly.Module, bytes: ArrayBuffer) => void;
   private startLanes?: () => void;
   private async boot(): Promise<void> {
@@ -682,12 +690,6 @@ export class SoftspaceBrotPool {
         const freshU = new Float64Array(this.mainEx.memory.buffer, this.mainEx.ss_brot_uniforms_ptr(), UNIFORM_SLOTS);
         this.blaNodesVal = Math.round(freshU[U_BLA_NODES]);
         this.blaLevelsVal = Math.round(freshU[U_BLA_LEVELS]);
-        this.refOrbit.set(
-          new Float64Array(this.mainEx.memory.buffer, this.mainEx.ss_brot_ref_orbit_ptr(), REF_MAX_LEN * 2),
-        );
-        this.blaBytes.set(
-          new Uint8Array(this.mainEx.memory.buffer, this.mainEx.ss_brot_bla_ptr(), BLA_MAX_NODES * BLA_NODE_BYTES),
-        );
         this.refEscaped=this.refOrbitLenVal<refLimit;
         this.refEpoch++;
         this.refCacheKey = key;
@@ -1096,7 +1098,8 @@ export class SoftspaceBrotPool {
       this.metroNeedsTonemap = false;
     }
 
-    const refine = !input.isInteractive && input.family==="mandelbrot" && input.log10Zoom>=12;
+    // A stationary grip cannot change the observed orbit or its light.
+    const refine = input.family==="mandelbrot" && input.log10Zoom>=12;
     const contentKey = [
       ctx.generation,Number(refine),
       input.family,
@@ -1157,7 +1160,7 @@ export class SoftspaceBrotPool {
         this.restStageDispatched = 0;
         this.dispatchEscapeFrame(input, 0);
       } else if (input.isAnimating) {
-        // Autonomous Live Julia breathing renders at full 1:1 CSS Stage 1 (zero upscaled mush)
+        // Julia uses the same device raster throughout motion
         // without resetting sceneGen; pausing immediately refines cleanly to native Stage 2.
         this.restStageDispatched = 1;
         this.dispatchEscapeFrame(input, 1);
@@ -1206,7 +1209,10 @@ export class SoftspaceBrotPool {
     const uHash = hashF64(this.uniforms);
     let dirtyMask = DIRTY_NONE;
     if (uHash !== this.lastUniformHash) dirtyMask |= DIRTY_UNIFORMS;
-    if (refChanged || this.refCacheKey !== this.lastRefSentKey) dirtyMask |= DIRTY_REF_BLA;
+    // A GPU observation or probe can replace the orbit while a worker
+    // retains an earlier iteration limit at the same centre and bound.
+    if (refChanged || this.refCacheKey !== this.lastRefSentKey ||
+        this.refEpoch !== this.lastRefSentEpoch) dirtyMask |= DIRTY_REF_BLA;
 
     const contentChanged = dirtyMask !== DIRTY_NONE;
     if (
@@ -1229,6 +1235,7 @@ export class SoftspaceBrotPool {
       this.workerPrepGen++;
       this.lastUniformHash = uHash;
       this.lastRefSentKey = this.refCacheKey;
+      this.lastRefSentEpoch = this.refEpoch;
     }
 
     this.lastDispatchedW = rw;
@@ -1255,12 +1262,15 @@ export class SoftspaceBrotPool {
     this.frameInFlight = true;
 
     const sendUniforms = (dirtyMask & DIRTY_UNIFORMS) !== 0 ? this.uniforms : null;
+    // Only worker dispatch needs an isolated copy. A subarray here would
+    // let structured clone serialize the entire vessel backing store.
     const sendRef =
       (dirtyMask & DIRTY_REF_BLA) !== 0 && this.refOrbitLenVal > 0
-        ? this.refOrbit.subarray(0, this.refOrbitLenVal * 2)
+        ? this.refOrbit.slice(0, this.refOrbitLenVal * 2)
         : null;
     const sendBla =
-      (dirtyMask & DIRTY_REF_BLA) !== 0 && this.blaNodesVal > 0 ? this.blaBytes : null;
+      (dirtyMask & DIRTY_REF_BLA) !== 0 && this.blaNodesVal > 0
+        ? this.blaBytes.slice(0,this.blaNodesVal * BLA_NODE_BYTES) : null;
 
     for (let i = 0; i < nWorkers; i++) {
       const recycleBuffer = this.activeUsesShared ? undefined : this.transferRing.takeForLane(i);
