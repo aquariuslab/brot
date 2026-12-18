@@ -517,7 +517,7 @@ export class SoftspaceBrotPool {
   }
 
   readonly optics = new NativePlate();
-  onMachine?: (machine: BrotWasmExports, mod: WebAssembly.Module, bytes: ArrayBuffer) => void;
+  onMachine?: (machine: BrotWasmExports, mod: WebAssembly.Module, bytes: ProgramSource) => void;
   private startLanes?: () => void;
   private async boot(): Promise<void> {
     // Back detaches the stage while bytes may still be arriving. Keep
@@ -526,10 +526,11 @@ export class SoftspaceBrotPool {
     try {
       const base = typeof document !== "undefined" ? document.baseURI : window.location.href;
       const workerUrl = new URL("space/softspace-brot-worker.js", base).href;
-      const {mod,bytes} = await compileProgram("space/softspace_brot.wasm");
+      const program=await (stage?.acquire() ?? compileProgram("space/softspace_brot.wasm"));
+      const {mod,bytes}=program;
       if (this.disposed) return;
 
-      const mainInst = await (stage?.instantiate(bytes) ?? WebAssembly.instantiate(mod, {}));
+      const mainInst = "instance" in program ? program.instance : await WebAssembly.instantiate(mod, {});
       if(this.disposed)return;
       this.mainEx = mainInst.exports as unknown as BrotWasmExports;
       this.onMachine?.(this.mainEx, mod, bytes);

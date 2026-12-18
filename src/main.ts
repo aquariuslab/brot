@@ -2,10 +2,13 @@ import { BrotComputerApp, type BrotComputerController } from "./engine/BrotCompu
 import { mountBrotUi, type BrotUiHandle } from "./ui";
 
 declare global {
+  // The cutaway needs a byte copy only where a compiled module cannot
+  // be posted to a worker. A site member stays in its original bank.
+  type ProgramSource = Pick<ArrayBuffer, "byteLength" | "slice">;
   interface Window {
     __aquariusStage?: {
       memory:WebAssembly.Memory;
-      instantiate(bytes:ArrayBuffer):Promise<WebAssembly.Instance>;
+      acquire():Promise<{mod:WebAssembly.Module,bytes:ProgramSource,instance:WebAssembly.Instance}>;
       register(name:string, boot:()=>MountedStage):void;
     };
 

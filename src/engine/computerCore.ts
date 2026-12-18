@@ -20,7 +20,7 @@ export class AquariusComputerCore {
   private ctx: CanvasRenderingContext2D | null = null;
   private coreEx: Record<string, any> | null = null;
   private module: WebAssembly.Module | null = null;
-  private bytes: ArrayBuffer | null = null;
+  private bytes: ProgramSource | null = null;
   private held = false;
   private lens: Float64Array = new Float64Array(41);
 
@@ -136,7 +136,7 @@ export class AquariusComputerCore {
     };
   }
 
-  bindMachine(ex: Record<string, any>, mod: WebAssembly.Module, bytes: ArrayBuffer): void {
+  bindMachine(ex: Record<string, any>, mod: WebAssembly.Module, bytes: ProgramSource): void {
     if (this.coreEx || this.disposed) return;
     ex.ss_v12_init();
     this.coreEx=ex;
@@ -148,7 +148,7 @@ export class AquariusComputerCore {
     if (this.visibleVal) this.spawnWorkers(mod, bytes);
   }
 
-  private spawnWorkers(mod: WebAssembly.Module, bytes: ArrayBuffer): void {
+  private spawnWorkers(mod: WebAssembly.Module, bytes: ProgramSource): void {
     const cores = typeof navigator !== "undefined" && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 4;
     const count = Math.max(2, Math.min(4, cores >= 8 ? 3 : 2));
     for (let i = 0; i < count; i++) {
