@@ -1123,6 +1123,23 @@ export class BrotComputerApp implements BrotComputerController {
   // Direct Canvas Input on #brot-viewport Only (Zero Keyboard Listeners Here)
   // =========================================================================
 
+  // A dive may be partway between two ticks at the instant a finger
+  // lifts or a second finger lands. Store that pose as one reversible
+  // camera change. The clock and the iteration budget stay untouched.
+  private finishDive(): void {
+    if (!this.dive) return;
+    const pose=this.displayInput(true,false);
+    this.dive=null;
+    if (pose.log10Zoom===this.log10Zoom && pose.centerReQ===this.centerReQ &&
+        pose.centerImQ===this.centerImQ) return;
+    this.centerReQ=pose.centerReQ;
+    this.centerImQ=pose.centerImQ;
+    this.log10Zoom=pose.log10Zoom;
+    this.canonicalCenterStrings();
+    this.commitStateOp(true);
+    this.computer.noteInput();
+  }
+
   private pair() {
     const [a, b] = [...this.activePointers.values()];
     const rect = this.brotCanvas.getBoundingClientRect();
@@ -1135,6 +1152,8 @@ export class BrotComputerApp implements BrotComputerController {
 
   private readonly onPointerDown = (e: PointerEvent): void => {
     if (e.button !== 0 || this.activePointers.size >= 2 || this.machineHeld || !this.computer.isCoreReady) return;
+    if (this.activePointers.has(e.pointerId)) return;
+    if (this.activePointers.size === 1) this.finishDive();
     this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
     this.pointerDown = true;
     this.pointerLastX = e.clientX;
@@ -1142,7 +1161,6 @@ export class BrotComputerApp implements BrotComputerController {
     this.pointerShift = e.shiftKey;
     try { this.brotCanvas.setPointerCapture(e.pointerId); } catch { /* synthetic event */ }
     if (this.activePointers.size === 2) {
-      this.dive = null;
       this.tap = null;
       this.lastClickMs = -Infinity;
       const p = this.pair();
@@ -1205,7 +1223,7 @@ export class BrotComputerApp implements BrotComputerController {
         this.zoomAt((e.clientX - box.left) / box.width, (e.clientY - box.top) / box.height, 4);
       }
     }
-    this.dive = null;
+    this.finishDive();
     this.pinch = null;
     this.tap = null;
     const [remaining] = this.activePointers.values();
