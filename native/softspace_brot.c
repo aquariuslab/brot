@@ -511,11 +511,50 @@ static uint32_t g_metro_last_accepted = 0;
 
 /* Scratch orbit trajectory buffers for Metropolis-Hastings (max 16384 iterations) */
 #define METRO_TRAJ_MAX 16384
+#ifdef __wasm__
+/* A visit cannot launch density work in its own instance. Attached
+   writers keep their original per-lane trajectory banks. The packed
+   optical row remains separate from the aperture prefixes. */
+typedef struct {
+    double aperture, re[4], im[4], low_r, low_i;
+    uint32_t k, signs;
+} BrPrefix;
+static union {
+    struct {float cur_re[METRO_TRAJ_MAX],cur_im[METRO_TRAJ_MAX],
+                  prop_re[METRO_TRAJ_MAX],prop_im[METRO_TRAJ_MAX];} metro;
+    struct {
+        float row[1024];
+        uint16_t index[4096];
+        BrPrefix prefix[2560];
+        uint32_t used,length;
+        double high[18],low[18];
+    } disk;
+} br_store;
+_Static_assert(sizeof(br_store)==262144,"trajectory bank");
+#define DISK br_store.disk
+static __attribute__((noinline)) BrPrefix *br_prefix(double aperture,int create){
+    uint32_t bucket=(uint32_t)(f64_to_u64(aperture)*UINT64_C(11400714819323198485)>>52);
+    while(DISK.index[bucket]){
+        BrPrefix *p=DISK.prefix+DISK.index[bucket]-1;
+        if(p->aperture==aperture)return p;
+        bucket=(bucket+1)&4095;
+    }
+    if(!create)return 0;
+    if(DISK.used==2560){
+        __builtin_memset(DISK.index,0,sizeof(DISK.index));
+        DISK.used=0;
+        bucket=(uint32_t)(f64_to_u64(aperture)*UINT64_C(11400714819323198485)>>52);
+    }
+    BrPrefix *p=DISK.prefix+DISK.used;
+    DISK.index[bucket]=++DISK.used;p->aperture=aperture;
+    return p;
+}
+#else
 static float g_metro_cur_re[METRO_TRAJ_MAX];
 static float g_metro_cur_im[METRO_TRAJ_MAX];
 static float g_metro_prop_re[METRO_TRAJ_MAX];
 static float g_metro_prop_im[METRO_TRAJ_MAX];
-
+#endif
 
 #if defined(__wasm__)
 /* The mounted cutaway uses the parent observer. Borrow its unused 4 MiB
@@ -615,10 +654,10 @@ BROT_EXPORT uint32_t br_lane_field(uint32_t slot,uint32_t start,uint32_t n,uint3
 #define g_probe_out (*(lane_addr ? &br_private->probe_out : &g_probe_out))
 #define g_last_rebases (*(lane_addr ? &br_private->last_rebases : &g_last_rebases))
 #define g_metro_last_accepted (*(lane_addr ? &br_private->metro_last_accepted : &g_metro_last_accepted))
-#define g_metro_cur_re (*(lane_addr ? &br_private->metro_cur_re : &g_metro_cur_re))
-#define g_metro_cur_im (*(lane_addr ? &br_private->metro_cur_im : &g_metro_cur_im))
-#define g_metro_prop_re (*(lane_addr ? &br_private->metro_prop_re : &g_metro_prop_re))
-#define g_metro_prop_im (*(lane_addr ? &br_private->metro_prop_im : &g_metro_prop_im))
+#define g_metro_cur_re (*(lane_addr ? &br_private->metro_cur_re : &br_store.metro.cur_re))
+#define g_metro_cur_im (*(lane_addr ? &br_private->metro_cur_im : &br_store.metro.cur_im))
+#define g_metro_prop_re (*(lane_addr ? &br_private->metro_prop_re : &br_store.metro.prop_re))
+#define g_metro_prop_im (*(lane_addr ? &br_private->metro_prop_im : &br_store.metro.prop_im))
 #endif
 
 /* Dynamic linear-memory output buffers (RGBA strip + tone-map strip + Metropolis density) */
@@ -942,6 +981,25 @@ BROT_EXPORT uint32_t ss_brot_build_ref_bla(int32_t family, int32_t max_iter) {
         int j=36;
         while(j<4*ref_len && ((OrbitWord){.f=optical_orbit[j]}).u==((OrbitWord){.f=optical_orbit[j-8]}).u)j++;
         known_run=j/4;
+        if(visit_role>0){
+            // The 32-bit optical repeat alone cannot authorize a lens
+            // jump. Check every binary64 real, imaginary and low word.
+            int m=18;
+            while(m<2*ref_len && f64_to_u64(g_ref_orbit[m])==f64_to_u64(g_ref_orbit[m-4])
+                  && f64_to_u64(ref_lo[m])==f64_to_u64(ref_lo[m-4]))m++;
+            DISK.length=(uint32_t)(m/2);
+            if(m>=48){
+                int i=0;
+                while(i<18 && f64_to_u64(g_ref_orbit[i])==f64_to_u64(DISK.high[i])
+                      && f64_to_u64(ref_lo[i])==f64_to_u64(DISK.low[i]))i++;
+                if(i<18){
+                    DISK.used=0;
+                    __builtin_memset(DISK.index,0,sizeof(DISK.index));
+                    __builtin_memcpy(DISK.high,g_ref_orbit,sizeof(DISK.high));
+                    __builtin_memcpy(DISK.low,ref_lo,sizeof(DISK.low));
+                }
+            }
+        }
     }
 build_bounds:
 #endif
@@ -3770,6 +3828,28 @@ BROT_EXPORT OpticalCommand *ss_plate_prepare(void) {
         if(julia)pr.hi=ar[1]=mag[1]=norm=step*r;
         double nr[N+1],ni[N+1];
         int k=0;
+        const int share=deep && !julia && visit_role>0 && !lane_addr && translation>0.;
+        int extent=share?1:N;
+        BrPrefix *p=share && DISK.length>=24?br_prefix(translation,0):0;
+        int pending=share && DISK.length>=24 && !p;
+        if(p && p->k<=DISK.length && p->k<(uint32_t)g_ref_len){
+            // Every degree after four was zero in both components. Thus
+            // the discarded tail and its propagated error were exactly 0.
+            k=(int)p->k; extent=4;
+            pr=(Pair){p->re[0],p->low_r};pi=(Pair){p->im[0],p->low_i};
+            double m=ss_max(ss_fabs(pr.hi),ss_fabs(pi.hi));
+            for(int j=1;j<=4;j++){
+                double x=ar[j]=p->re[j-1],y=ai[j]=p->im[j-1];
+                mag[j]=j==1?(m>0.?m*ss_sqrt((x/m)*(x/m)+(y/m)*(y/m)):0.):ss_sqrt(x*x+y*y);
+                norm+=mag[j];
+            }
+            for(int j=5;j<=N;j++){
+                uint32_t b=p->signs>>(2*(j-5));
+                if(b&1)ar[j]=-0.;
+                if(b&2)ai[j]=-0.;
+                if(b&3)extent=j;
+            }
+        }
         for (;k<g_ref_len-1;k++){
             double x=g_ref_orbit[2*k], y=g_ref_orbit[2*k+1];
             double zm=ss_sqrt(x*x+y*y);
@@ -3777,15 +3857,26 @@ BROT_EXPORT OpticalCommand *ss_plate_prepare(void) {
             // At a critical point a tiny displacement squares. Keep its
             // exponent separate instead of underflowing both derivatives.
             if(julia && zm==0. && norm>0. && norm<1.e-12)break;
+            // At j>=2*extent+2 all products have a zero factor.
+            // The term t=extent+1 has two positive-zero factors in
+            // both components, forcing each running sum to +0.
+            int top=2*extent+1<N?2*extent+1:N;
             double tail=0,upper=0;
-            for(int j=1;j<=N;j++){
+            for(int j=1;j<=top;j++){
                 upper+=mag[N+1-j];
                 tail+=mag[j]*upper;
                 nr[j]=2*(x*ar[j]-y*ai[j]);
                 ni[j]=2*(x*ai[j]+y*ar[j]);
-                for(int t=1;t<j;t++){
-                    nr[j]+=ar[t]*ar[j-t]-ai[t]*ai[j-t];
-                    ni[j]+=ar[t]*ai[j-t]+ai[t]*ar[j-t];
+                // Terms t and j-t have the same two rounded products.
+                // Add their values in the original left-to-right order.
+                double rr[9],ii[9];
+                for(int t=1;t<=j/2;t++){
+                    rr[t]=ar[t]*ar[j-t]-ai[t]*ai[j-t];
+                    ii[t]=ar[t]*ai[j-t]+ai[t]*ar[j-t];
+                    nr[j]+=rr[t];ni[j]+=ii[t];
+                }
+                for(int t=(j-1)/2;t>0;t--){
+                    nr[j]+=rr[t];ni[j]+=ii[t];
                 }
             }
             Pair nextR={0,0},nextI={0,0};
@@ -3799,9 +3890,29 @@ BROT_EXPORT OpticalCommand *ss_plate_prepare(void) {
             const double scale=ss_max(ss_fabs(nr[1]),ss_fabs(ni[1]));
             const double linear=scale>0. ? scale*ss_sqrt((nr[1]/scale)*(nr[1]/scale)+(ni[1]/scale)*(ni[1]/scale)) : 0.;
             if(ne>(deep?2e-18:((refine_plate || u[U_LOG10_ZOOM]<12.)?2e-14:2e-10))*linear || linear>8.)break;
+            if(extent<N){
+                extent=top;
+                while(extent>1 && !(f64_to_u64(nr[extent])|f64_to_u64(ni[extent])))extent--;
+            }
+            if(pending && extent>4){
+                int j=5;
+                while(j<=extent && !nr[j] && !ni[j])j++;
+                if(j<=extent){
+                    pending=0;
+                    if(k>=24 && (uint32_t)k<=DISK.length){
+                        p=br_prefix(translation,1);
+                        p->k=(uint32_t)k;p->low_r=pr.lo;p->low_i=pi.lo;
+                        for(int i=1;i<=4;i++){p->re[i-1]=ar[i];p->im[i-1]=ai[i];}
+                        p->signs=0;
+                        for(int i=N;i>=5;i--)
+                            p->signs=p->signs*4u+(uint32_t)(f64_to_u64(ar[i])>>63)+
+                               2u*(uint32_t)(f64_to_u64(ai[i])>>63);
+                    }
+                }
+            }
             pr=nextR;pi=nextI;
             err=ne;norm=0;
-            for(int j=1;j<=N;j++) {
+            for(int j=1;j<=top;j++) {
                 ar[j]=nr[j]; ai[j]=ni[j];
                 mag[j]=j==1?linear:ss_sqrt(nr[j]*nr[j]+ni[j]*ni[j]); norm+=mag[j];
             }
@@ -3848,7 +3959,7 @@ BROT_EXPORT OpticalCommand *ss_plate_prepare(void) {
     if(family==0 && visit_role>0 && !lane_addr && cut>9 && g_ref_len-cut+9<=256){
         /* The main visit never executes a Metropolis batch. Reuse an
            inactive trajectory for a head, two words and the full tail. */
-        float *p=g_metro_prop_re;
+        float *p=DISK.row;
         int n=g_ref_len-cut+9;
         int first=packed_before?4*n:0;
         if(!packed_cached){
