@@ -912,6 +912,20 @@ BROT_EXPORT uint32_t ss_brot_build_ref_bla(int32_t family, int32_t max_iter) {
     const int tail=family==0 && max_iter==9 && g_uniforms[63]==2.;
 #ifdef __wasm__
     packed_cached=0;
+    // A newly chosen return still has a finite approach. Receive its
+    // reference once in the existing orbit slab, including residuals.
+    if(!lane_addr && family==0 && max_iter>9 && max_iter<=BROT_REF_MAX_LEN/2 &&
+       g_uniforms[63]==max_iter){
+        known_len=known_run=0;
+        orbit_prefix=0;
+        ref_len=max_iter;
+        for(int j=0;j<ref_len;j++){
+            br_offer_orbit(j,g_ref_orbit[2*j],g_ref_orbit[2*j+1]);
+            ref_lo[2*j]=g_ref_orbit[2*ref_len+2*j];
+            ref_lo[2*j+1]=g_ref_orbit[2*ref_len+2*j+1];
+        }
+        goto build_bounds;
+    }
     if(!tail && !lane_addr && family==0 && known_len && (known_exit || max_iter<=known_len)) {
         int j=0;
         while(j<BROT_BIG_WORDS && known_re[j]==g_center_re[j] && known_im[j]==g_center_im[j])j++;
@@ -1404,6 +1418,10 @@ static Pair p_mul(Pair a,Pair b) {
 // The transported displacement and its derivative have already crossed
 // the indicated number of complete returns. Keep the local escape clock
 // separate from the absolute order to retain the whole final budget.
+static inline int return_slot(int k){
+    const int terminal=g_ref_len-2;
+    return k<terminal?k:terminal+((k-terminal)&1);
+}
 static EvalResult eval_return(double a,double b,int32_t limit){
     const double *u=g_uniforms;
     double x=a+u[61],y=b+u[62];
@@ -1414,7 +1432,7 @@ static EvalResult eval_return(double a,double b,int32_t limit){
     Pair dy=p_add(p_mul(wi,(Pair){x,0}),p_mul(wr,(Pair){y,0}));
     double pr=wr.hi,pi=wi.hi;
     for(int k=7;k<limit;k++){
-        int q=2*(7+((k-7)&1));
+        int q=2*return_slot(k);
         Pair a0={g_ref_orbit[q],0},b0={g_ref_orbit[q+1],0};
 #ifdef __wasm__
         if(!lane_addr){a0.lo=ref_lo[q];b0.lo=ref_lo[q+1];}
@@ -5359,7 +5377,7 @@ BROT_EXPORT OpticalCommand *ss_plate_prepare(void) {
            until the disk opens or the admitted local budget is exhausted. */
         int stop=nested?(int)u[U_MAX_ITER]-1:g_ref_len-1;
         for (;k<stop;k++){
-            int slot=nested?7+((k-7)&1):k;
+            int slot=nested?return_slot(k):k;
             double x=g_ref_orbit[2*slot], y=g_ref_orbit[2*slot+1];
             double zm=ss_sqrt(x*x+y*y);
             if(zm+norm+err>=2.)break;
@@ -5467,9 +5485,15 @@ BROT_EXPORT OpticalCommand *ss_plate_prepare(void) {
             // The local pair begins at k. The absolute prefix can have
             // either parity. Deliver the next two values in pixel order,
             // independently of the iteration used for colour.
-            plate.lens[93]=2;
+            if(k<g_ref_len-2){
+                // Emit the same nonperiodic prefix as the CPU lens.
+                // Negative period names the start of the final cycle.
+                plate.lens[93]=(float)(2-g_ref_len);
+                plate.lens[94]=0;
+                plate.lens[117]=(float)s;
+            }else plate.lens[93]=2;
             for(int n=0;n<2;n++){
-                int slot=7+((k-7+n)&1);
+                int slot=return_slot(k+n);
                 for(int i=0;i<4;i++)plate.lens[96+4*n+i]=optical_orbit[4*slot+i];
             }
             plate.lens[89]=1;

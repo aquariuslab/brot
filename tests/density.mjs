@@ -184,3 +184,70 @@ for(const [depth,x] of [[140,.66],[169,.66],[170,.56],[170,.66],[170,.74],[171,.
     assert.equal(getEventListeners(window,type).length,0,type)
   console.log('second filament',depth,x,steps,extra,orders.join('/'))
 }
+
+// Lift while the previous turn still has a non-repeating approach.
+// Probe the same rays after signed travel and a completely cold reopen.
+{
+  history.state=null
+  Object.assign(rect,{width:430,height:931,bottom:931})
+  window.devicePixelRatio=3
+  globalThis.innerHeight=rect.height
+  const a=await open(),c=a.computer
+  a.setPaused(true);c.due();if(!c.ticks)c.advance()
+  c.due=()=>1;c.advance=()=>true;c.untilNextTick=()=>0
+  const addresses=[],visits=[]
+  const point=(x,y)=>({button:0,pointerId:1,pointerType:'touch',clientX:x,clientY:y})
+  function sample(b){
+    return [[.23,.29],[.5,.5],[.57,.47],[.66,.65]].map(([x,y])=>{
+      const p=b.probePixel(x,y)
+      assert(p.escaped)
+      return p.iter
+    })
+  }
+  for(const [x,y,zoom,rise,end=x] of [
+    [249,428,40,2,250],[245,431,54,4],[245,431,60.08,1,246],
+    [279,420,166.61,100],[284,438,170.11,5,285],[284,438,276.88,104],
+    [255,451,283.19,180,254],[307,535,501,180,310],[252,437,715,150,246],
+  ]){
+    a.onPointerDown(point(x,y));a.tap.t-=500;a.advanceDue()
+    a.onPointerMove(point(end,y-rise))
+    for(let i=0;i<3000&&a.log10Zoom<zoom;i++){
+      const prev=a.log10Zoom
+      a.advanceDue()
+      assert(a.log10Zoom>prev,'stalled after lift at '+prev)
+    }
+    const {anchor,targetX:u,y:v}=a.dive
+    a.onPointerUp(point(end,y-rise))
+    assert(a.log10Zoom>=zoom-.2)
+    if(zoom<276)continue
+    const hit=a.pointAt(u,v)
+    assert.deepEqual([hit.re,hit.im],[anchor.re,anchor.im])
+    addresses.push([hit.re,hit.im].join(','))
+    visits.push([a.simStep,a.curState.slice(),sample(a)])
+  }
+  assert.equal(new Set(addresses).size,4)
+  for(const [at,words,orders] of [...visits.slice(0,-1).reverse(),...visits.slice(1)]){
+    a.stepExact(at-a.simStep)
+    assert.deepEqual(a.curState,words)
+    assert.deepEqual(sample(a),orders)
+  }
+  a.saveEntry();a.dispose();performance.timeOrigin++
+  const b=await open()
+  assert.deepEqual(b.curState,visits.at(-1)[1])
+  assert.deepEqual(sample(b),visits.at(-1)[2])
+  assert.equal(b.visit.ex.memory.buffer.byteLength,bytes)
+  // Fresh outward pinches take the signed point back to its parent.
+  // Check both sides of the boundary where the scaled camera ends.
+  const deep=b.simStep
+  for(const z of [714,580,509,501,500,475,420,362,338,298,289,282,281,278,276,259,217,209,208.01,208,200,184,120,96,60,35.5]){
+    b.zoomAt(.51,.47,10**(z-b.log10Zoom))
+    assert(Math.abs(b.log10Zoom-z)<1e-7)
+    const order=[[.5,.5],[.31,.3],[.68,.6],[.1,.7],[.88,.19]].map(([x,y])=>b.probePixel(x,y).iter)
+    assert(new Set(order).size>=3,'lost detail at '+z)
+  }
+  const wide=b.curState.slice(),travel=b.simStep-deep
+  b.stepExact(-travel);assert.deepEqual(b.curState,visits.at(-1)[1])
+  b.stepExact(travel);assert.deepEqual(b.curState,wide)
+  b.dispose()
+  console.log('four distinct returns after lift',visits.map(x=>x[2]))
+}

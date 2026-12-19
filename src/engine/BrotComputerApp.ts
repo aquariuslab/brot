@@ -1,6 +1,6 @@
 import {densityOrigin,densityShift,densityOnset,holdDensity} from "./caustic";
 import {acquire} from "./branch";
-import {readCoordinate,returnEntry,opticalOrigin,atRoot,chart,coordinate,origin,onset,rechart,shift} from "./returnMap";
+import {widen,descend,readCoordinate,returnEntry,opticalOrigin,atRoot,chart,coordinate,origin,onset,rechart,shift} from "./returnMap";
 // Eight-family explorer with Q32.736 gesture anchors and 68-word XOR history.
 // The D12 reference orbit feeds the optical pass and the cutaway reads its state.
 
@@ -737,7 +737,7 @@ export class BrotComputerApp implements BrotComputerController {
           const a=this.pool.aim(d.targetX,d.y,this.buildFrameInput(true));
           if(a){
             const point=this.pointAt(a.u,a.v);
-            const target=this.family==="mandelbrot" ? acquire(point.re,point.im,point.log) : undefined;
+            const target=this.family==="mandelbrot" ? (point.log>onset?descend:acquire)(point.re,point.im,point.log) : undefined;
             d.anchor=target??point;d.resident=false;
             if(target)d.follow=false;
           }
@@ -1059,8 +1059,13 @@ export class BrotComputerApp implements BrotComputerController {
          coordinate(false,im,z,0,true,local.im)!==params.centerIm))throw RangeError("outside the orbit chart");
       const next=symbolic?z:Math.min(z,this.precisionLimit({re,im,log:prior}));
       if(local&&!symbolic){
-        re=rechart(re,local.re,prior,next,this.lift());
-        im=rechart(im,local.im,prior,next,this.lift());
+        const point={re,im,log:prior};
+        const back=this.family==="mandelbrot"?widen(point,next):point;
+        if(back!==point){re=back.re;im=back.im;}
+        else {
+          re=rechart(re,local.re,prior,next,this.lift());
+          im=rechart(im,local.im,prior,next,this.lift());
+        }
       }
       if(this.family==="mandelbrot"&&local&&next>onset){
         const {mant,exp}=computePixelScaleExp(this.family,this.cssW,this.cssH,this.backingH,next);
@@ -1150,7 +1155,9 @@ export class BrotComputerApp implements BrotComputerController {
     }
     const a=this.pool.aim(x,y,this.buildFrameInput(true));
     const u=a?.u??x,v=a?.v??y;
-    return {anchor:this.pointAt(u,v),u,v,follow:!isMetropolisFamily(this.family)};
+    const point=this.pointAt(u,v);
+    const branch=a && this.family==="mandelbrot" && point.log>onset && descend(point.re,point.im,point.log);
+    return {anchor:branch||point,u,v,follow:!branch&&!isMetropolisFamily(this.family)};
   }
 
   private pointAt(x: number, y: number) {
@@ -1169,6 +1176,7 @@ export class BrotComputerApp implements BrotComputerController {
     if (this.machineHeld || !this.computer.isCoreReady || !this.canAppend()) return;
     const nextZoom=destination??Math.max(MIN_LOG10_ZOOM,Math.min(this.precisionLimit(anchor),anchor.log+Math.log10(scale)));
     const d=this.dive;
+    if(this.family==="mandelbrot")anchor=widen(anchor,nextZoom);
     const relative=this.basis(anchor.re,anchor.im,anchor.log);
     const root=this.family==="mandelbrot"?atRoot(anchor.re,anchor.im):relative?.re===anchor.re&&relative.im===anchor.im;
     if(destination!==undefined && d &&
@@ -1561,7 +1569,8 @@ export class BrotComputerApp implements BrotComputerController {
     }
     if(d.previousLog===this.log10Zoom&&target===d.targetX)return input;
     const log=v!.ex.br_hold_display(v!.reg,this.computer.untilNextTick());
-    const a=d.anchor,relative=this.basis(a.re,a.im,a.log);
+    const a=this.family==="mandelbrot"?widen(d.anchor,log):d.anchor;
+    const relative=this.basis(a.re,a.im,a.log);
     const [dx,dy]=this.offsetAt(target,d.y,log,!!relative);
     const re=(relative?rechart(a.re,relative.re,a.log,log,this.lift()):a.re)-dx;
     const im=(relative?rechart(a.im,relative.im,a.log,log,this.lift()):a.im)-dy;

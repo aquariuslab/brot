@@ -617,7 +617,10 @@ void main(){
           int period=int(u[23].y);
           if(period==1)ref=u[24];
           else if(period>1)ref=u[24+(j-start)%period];
-          else ref=referenceAt(j);
+          else if(period<0){
+            int t=j-int(u[29].y);
+            ref=referenceAt(t < -period?t:-period+((t+period)&1));
+          }else ref=referenceAt(j);
         }
         // Shared binary exponent for a tiny dynamical displacement and
         // its derivative. Carry until the two-float continuation can take it.

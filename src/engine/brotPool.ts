@@ -1,5 +1,5 @@
 import {densityOrigin,densityOnset,densityOrbit} from "./caustic";
-import {returnMap,coordinate,shift,origin,chart,opticalOrigin} from "./returnMap";
+import {isChild,returnMap,coordinate,shift,origin,chart,opticalOrigin} from "./returnMap";
 // Build the high-precision reference once per view, then submit the native optical pass.
 // SIMD workers handle CPU fallback and the two Metropolis families.
 
@@ -794,20 +794,23 @@ export class SoftspaceBrotPool {
         prior[2]===im && prior[3]===bound && prior[4]===jr && prior[5]===ji ? prior :
         [famIdx,re,im,bound,jr,ji] as const;
       const tangent=input.family==="burning_ship" || input.family==="multibrot" || input.family==="tricorn";
-      const needed=nested?9:Math.min(REF_MAX_LEN*(tangent && this.optics.available?2:1),u[U_MAX_ITER]);
+      const bridge=nested && isChild(base) && u[63]>2 ? base.head.orbit : undefined;
+      const needed=nested?(bridge?bridge.length/4:9):Math.min(REF_MAX_LEN*(tangent && this.optics.available?2:1),u[U_MAX_ITER]);
       // A rewind can restore a lower iteration limit inside the same
       // octave. A longer reference must not start that frame past its limit.
       if (key !== this.refCacheKey || needed < this.refOrbitLenVal ||
           (!this.refEscaped && needed > this.refOrbitLenVal)) {
         u[U_DC_BOUND_MANT]=1;
         u[U_DC_BOUND_EXP]=bound;
-        q736ToWords(re, this.centerReWords, 0);
-        q736ToWords(im, this.centerImWords, 0);
+        const source=base && isChild(base) ? base.core : undefined;
+        q736ToWords(source?.re??re, this.centerReWords, 0);
+        q736ToWords(source?.im??im, this.centerImWords, 0);
         const mem = this.mainEx.memory.buffer;
         new Float64Array(mem, this.mainEx.ss_brot_uniforms_ptr(), UNIFORM_SLOTS).set(u);
         new Uint32Array(mem, this.mainEx.ss_brot_center_re_ptr(), BIG_WORDS).set(this.centerReWords);
         new Uint32Array(mem, this.mainEx.ss_brot_center_im_ptr(), BIG_WORDS).set(this.centerImWords);
 
+        if(bridge)new Float64Array(mem,this.mainEx.ss_brot_ref_orbit_ptr(),bridge.length).set(bridge);
         const refLimit=needed;
         this.refOrbitLenVal = input.family==="newton"
           ? this.mainEx.br_rational(rationalOrbit(new Float64Array(mem,this.mainEx.ss_brot_ref_orbit_ptr(),refLimit*2),re,im,input.power,input.novaFlag))
