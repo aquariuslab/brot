@@ -1,5 +1,6 @@
+import {powerMap,powerKind,powerLens} from "./powerMap";
 import {densityOrigin,densityOnset,densityOrbit} from "./caustic";
-import {isChild,returnMap,coordinate,shift,origin,chart,opticalOrigin} from "./returnMap";
+import {carryOrder,isChild,returnMap,coordinate,onset,shift,origin,chart,opticalOrigin} from "./returnMap";
 // Build the high-precision reference once per view, then submit the native optical pass.
 // SIMD workers handle CPU fallback and the two Metropolis families.
 
@@ -734,10 +735,11 @@ export class SoftspaceBrotPool {
     const usePert = this.shouldUsePerturbation(input.family, input.log10Zoom);
     const baseHalfH = computeBaseHalfHeight(input.family, input.cssWidth, input.cssHeight);
     const ps = computePixelScaleExp(input.family, input.cssWidth, input.cssHeight, rh, input.log10Zoom,
-      isMetropolisFamily(input.family)&&input.log10Zoom>densityOnset?this.mainEx?.br_visit_fraction:undefined);
+      (isMetropolisFamily(input.family)&&input.log10Zoom>densityOnset)||(powerKind(input.family)&&input.log10Zoom>onset)?this.mainEx?.br_visit_fraction:undefined);
     const base=input.family==="mandelbrot" ? opticalOrigin(input.centerReQ,input.centerImQ,input.log10Zoom) : undefined;
+    const tail=powerLens(input.family,input.log10Zoom,input.centerReQ,input.centerImQ);
     const nested=!!base;
-    const re=base?.re??input.centerReQ, im=base?.im??input.centerImQ;
+    const re=base?.re??tail?.re??input.centerReQ, im=base?.im??tail?.im??input.centerImQ;
 
     u[U_FAMILY] = famIdx;
     u[U_PALETTE] = palIdx;
@@ -778,6 +780,7 @@ export class SoftspaceBrotPool {
       q736ToWords(input.centerImQ,words,BIG_WORDS);
     }
     if(nested)returnMap(u,input.centerReQ,input.centerImQ);
+    if(tail)carryOrder(u,powerMap(u,tail,input.centerReQ,input.centerImQ,shift(input.log10Zoom)));
     let refChanged = false;
     if (usePert && this.mainEx) {
       // One orbit serves every pixel in a centered flight. A wider
@@ -787,7 +790,7 @@ export class SoftspaceBrotPool {
       // In the dynamical plane the pixel moves z0. The orbit depends on
       // both components of C at this exact instant, independent of scale.
       const julia=input.family==="julia";
-      const bound=nested?-704:julia?0:8*Math.ceil(dcLog2/8);
+      const bound=tail?-705:nested?-704:julia?0:8*Math.ceil(dcLog2/8);
       const jr=julia?input.juliaRe:(input.family==="multibrot"||input.family==="newton")?input.power:0, ji=julia?input.juliaIm:+input.novaFlag;
       const prior=this.refCacheKey;
       const key=prior && prior[0]===famIdx && prior[1]===re &&
@@ -795,7 +798,7 @@ export class SoftspaceBrotPool {
         [famIdx,re,im,bound,jr,ji] as const;
       const tangent=input.family==="burning_ship" || input.family==="multibrot" || input.family==="tricorn";
       const bridge=nested && isChild(base) && u[63]>2 ? base.head.orbit : undefined;
-      const needed=nested?(bridge?bridge.length/4:9):Math.min(REF_MAX_LEN*(tangent && this.optics.available?2:1),u[U_MAX_ITER]);
+      const needed=tail?1:nested?(bridge?bridge.length/4:9):Math.min(REF_MAX_LEN*(tangent && this.optics.available?2:1),u[U_MAX_ITER]);
       // A rewind can restore a lower iteration limit inside the same
       // octave. A longer reference must not start that frame past its limit.
       if (key !== this.refCacheKey || needed < this.refOrbitLenVal ||
@@ -859,20 +862,21 @@ export class SoftspaceBrotPool {
     const py = Math.min(H - 1, Math.max(0, Math.floor(cy * H)));
 
     const ps = computePixelScaleExp(input.family, input.cssWidth, input.cssHeight, H, input.log10Zoom,
-      isMetropolisFamily(input.family)&&input.log10Zoom>densityOnset?this.mainEx?.br_visit_fraction:undefined);
+      (isMetropolisFamily(input.family)&&input.log10Zoom>densityOnset)||(powerKind(input.family)&&input.log10Zoom>onset)?this.mainEx?.br_visit_fraction:undefined);
     const dxPx = px + 0.5 - 0.5 * W;
     const dyPx = input.family === "burning_ship" ? py + 0.5 - 0.5 * H : 0.5 * H - (py + 0.5);
 
     const density=isMetropolisFamily(input.family);
     const critical=density && input.log10Zoom>densityOnset ? densityOrigin(input.centerReQ,input.centerImQ):undefined;
-    const nested=!!critical || (input.family==="mandelbrot" && chart(input.centerReQ,input.centerImQ,input.log10Zoom));
+    const tail=powerLens(input.family,input.log10Zoom,input.centerReQ,input.centerImQ);
+    const nested=!!tail||!!critical || (input.family==="mandelbrot" && chart(input.centerReQ,input.centerImQ,input.log10Zoom));
     const exp=ps.exp+(nested?shift(input.log10Zoom):0);
     const dcReQ=doubleExpToQ736((density?-dyPx:dxPx)*ps.mant,exp);
     const dcImQ=doubleExpToQ736((density?dxPx:dyPx)*ps.mant,exp);
     const cReQ = input.centerReQ + dcReQ;
     const cImQ = input.centerImQ + dcImQ;
     const fracDigits = Math.max(45, Math.ceil(Math.max(0, input.log10Zoom)) + 28);
-    const base=critical??(nested?origin(input.centerReQ,input.centerImQ):undefined);
+    const base=tail??critical??(nested?origin(input.centerReQ,input.centerImQ):undefined);
     const re = coordinate(true,cReQ,input.log10Zoom,fracDigits,nested,base?.re);
     const im = coordinate(false,cImQ,input.log10Zoom,fracDigits,nested,base?.im);
 

@@ -909,6 +909,18 @@ BROT_EXPORT uint32_t ss_brot_build_ref_bla(int32_t family, int32_t max_iter) {
     if (max_iter > reserve) max_iter = reserve;
 
     int32_t ref_len = 0;
+    if(g_uniforms[63]==-1. && family==3){
+        g_ref_orbit[0]=g_uniforms[43];g_ref_orbit[1]=g_uniforms[44];
+#ifdef __wasm__
+        if(!lane_addr){
+            known_len=known_run=packed_cached=orbit_prefix=0;
+            optical_orbit[0]=(float)g_ref_orbit[0];optical_orbit[1]=(float)g_ref_orbit[1];
+        }
+#endif
+        g_ref_len=1;g_uniforms[U_REF_LEN]=1.;
+        g_uniforms[U_BLA_NODES]=g_uniforms[U_BLA_LEVELS]=0.;
+        return 1;
+    }
     const int tail=family==0 && max_iter==9 && g_uniforms[63]==2.;
 #ifdef __wasm__
     packed_cached=0;
@@ -1759,6 +1771,12 @@ static EvalResult eval_burning_ship_double(double cr, double ci, double pixel_sc
     return res;
 }
 
+// Keep the low limb when a folded pixel crosses an axis.
+static Pair ship_fold(Pair r,Pair d){
+    if(r.hi<0.){r=(Pair){-r.hi,-r.lo};d=(Pair){-d.hi,-d.lo};}
+    if(r.hi+d.hi>=0.)return d;
+    return p_add((Pair){-2.*r.hi,-2.*r.lo},(Pair){-d.hi,-d.lo});
+}
 static EvalResult eval_burning_ship_perturb(double dx_m, double dy_m, double ps_mant, int32_t ps_exp, int32_t max_iter) {
     EvalResult res = {max_iter, 0, 0.0, 0.0, 0.0, 0.0, 0};
     int32_t ref_len = g_ref_len;
@@ -1773,6 +1791,19 @@ static EvalResult eval_burning_ship_perturb(double dx_m, double dy_m, double ps_
     double c_re0 = g_ref_orbit[ref_len > 1 ? 2 : 0];
     double c_im0 = g_ref_orbit[ref_len > 1 ? 3 : 1];
 
+    const int fixed=g_uniforms[63]==-1.;
+    Pair dx,dy;
+    if(fixed){
+        const double *u=g_uniforms;
+        double k=ss_ldexp(1.,(int)u[50]);
+        Pair x=p_add((Pair){dx_m,0},(Pair){u[61],u[47]});
+        Pair y=p_add((Pair){dy_m,0},(Pair){u[62],u[48]});
+        jxx=u[56]*k;jyx=u[57]*k;jxy=u[58]*k;jyy=u[59]*k;
+        dx=p_add(p_mul((Pair){jxx,u[39]*k},x),p_mul((Pair){jxy,u[41]*k},y));
+        dy=p_add(p_mul((Pair){jyx,u[40]*k},x),p_mul((Pair){jyy,u[42]*k},y));
+        dr=dx.hi;di=dy.hi;
+        pscale=dcr=dci=0.;c_re0=u[4];c_im0=u[5];
+    }
     for (int32_t n = 0; n < max_iter; ++n) {
         double X = g_ref_orbit[ref_idx * 2];
         double Y = g_ref_orbit[ref_idx * 2 + 1];
@@ -1812,7 +1843,7 @@ static EvalResult eval_burning_ship_perturb(double dx_m, double dy_m, double ps_
             return res;
         }
 
-        if (z2 < dr * dr + di * di || ref_idx + 1 >= ref_len) {
+        if (!fixed && (z2 < dr * dr + di * di || ref_idx + 1 >= ref_len)) {
             dr = x; di = y;
             ref_idx = 0;
             X = g_ref_orbit[0];
@@ -1829,6 +1860,17 @@ static EvalResult eval_burning_ship_perturb(double dx_m, double dy_m, double ps_
         double njyy = 2.0 * sx * ay * jxy + 2.0 * ax * sy * jyy + pscale;
         jxx = njxx; jxy = njxy; jyx = njyx; jyy = njyy;
 
+        if(fixed){
+            Pair a={X,g_uniforms[45]},b={Y,g_uniforms[46]};
+            Pair u=ship_fold(a,dx),v=ship_fold(b,dy);
+            if(X<0.)a=(Pair){-a.hi,-a.lo};
+            if(Y<0.)b=(Pair){-b.hi,-b.lo};
+            Pair r=p_add(p_add(a,a),u),s=p_add(p_add(b,b),v);
+            dx=p_add(p_mul(r,u),p_mul(s,(Pair){-v.hi,-v.lo}));
+            dy=p_add(p_mul(r,v),p_mul(s,u));
+            dr=dx.hi;di=dy.hi;
+            continue;
+        }
         double aX = ss_fabs(X), aY = ss_fabs(Y);
         double ux = diffabs(X, dr);
         double uy = diffabs(Y, di);
@@ -5285,6 +5327,32 @@ static void tangent_disk(const double *u,int family,double step){
         plate.lens[26]=(float)ss_ldexp(bx,-e);plate.lens[27]=(float)ss_ldexp(by,-e);
     }
 }
+// Eight balanced radix-8192 limbs fit the ship's 64 spare lens words.
+// The shader uses these only when the local columns exhaust two floats.
+static void ship_words(float *dst,double hi,double lo,double scale){
+    Pair x={hi*scale,lo*scale};
+    for(int j=0;j<8;j++){
+        int d=(int)(x.hi+(x.hi<0.?-.5:.5));
+        dst[j]=(float)d;
+        x=p_add(x,(Pair){-d,0});
+        x.hi*=8192.;x.lo*=8192.;
+    }
+}
+static void ship_guard(const double *u,double start){
+    double radius=u[2]+u[3]+ss_fabs(u[61])+ss_fabs(u[62]);
+    int k=0;
+    while(radius>8192.){k++;radius*=.5;}
+    int blocks=(-(int)u[50]-k)/13;
+    double scale=ss_ldexp(1.,(int)u[50]+k+blocks*13),unit=ss_ldexp(1.,-k);
+    for(int j=0;j<2;j++){
+        ship_words(plate.lens+32+8*j,u[43+j],u[45+j],1.);
+        ship_words(plate.lens+48+8*j,u[61+j],u[47+j],unit);
+    }
+    for(int j=0;j<4;j++)ship_words(plate.lens+64+8*j,u[56+j],u[39+j],scale);
+    plate.lens[102]=(float)blocks;
+    plate.lens[103]=(float)unit;
+    plate.lens[104]=(float)start;
+}
 static int refine_plate;
 BROT_EXPORT void ss_plate_refine(int refine){refine_plate=refine;}
 BROT_EXPORT OpticalCommand *ss_plate_prepare(void) {
@@ -5513,7 +5581,31 @@ BROT_EXPORT OpticalCommand *ss_plate_prepare(void) {
         plate.lens[19]=(float)g_ref_len;
         plate.lens[92]=(float)u[U_PSCALE_EXP];
         plate.lens[20]=0.f;
-        if(family!=7 && step<1.e-16)tangent_disk(u,family,step);
+        if(family==3 && u[63]==-1.){
+            double start=u[60]-u[55];
+            plate.lens[8]=(float)(start+u[8]);
+            plate.lens[16]=(float)(start+g_frame_nu0);
+            plate.lens[18]=0.f;
+            plate.lens[20]=(float)(start+u[28]);plate.lens[21]=(float)u[27];
+            ship_guard(u,start);
+            plate.lens[100]=(float)u[29];plate.lens[101]=(float)u[30];
+            for(int i=0;i<4;i++){
+                float hi=(float)u[23+i];
+                plate.lens[24+i]=hi;plate.lens[28+i]=(float)(u[23+i]-hi);
+                plate.lens[112+i]=(float)u[51+i];
+            }
+            plate.lens[116]=1;
+            for(int j=0;j<2;j++){
+                float hi=(float)u[61+j];
+                plate.lens[118+j]=hi;plate.lens[110+j]=(float)(u[61+j]-hi);
+            }
+            for(int j=0;j<2;j++){
+                float hi=(float)u[43+j];
+                plate.lens[96+j]=hi;plate.lens[98+j]=(float)(u[43+j]-hi);
+            }
+            plate.unchanged=plate.active=0;
+            return &plate;
+        }else if(family!=7 && step<1.e-16)tangent_disk(u,family,step);
     } else if (u[U_LOG10_ZOOM]>2.25) return 0;
     if(!g_ref_len){
         plate.unchanged=plate.active=0;

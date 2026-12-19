@@ -164,6 +164,18 @@ function power(first:C,lambda:C,count:number){
   }
   return a;
 }
+export function carryOrder(u:Float64Array,skip:number){
+  // Fringes have period six. The sky factor 0.52 = 13/25 makes
+  // the full integer period 150. Carry the remaining absolute order
+  // into the material hash and the two independent angular phases.
+  const order=skip<16384?0:skip-skip%150;
+  const n=BigInt(order);
+  u[51]=order%65536;u[52]=Math.floor(order/65536)%65536;
+  if(u[63]===-1){
+    u[29]=angular(n,1345n);u[30]=angular(n,460n);
+  }
+  u[53]=angular(n,1274n);u[54]=angular(n,2511n);u[55]=order;
+}
 export function returnMap(u:Float64Array,re:bigint,im:bigint){
   const mant=u[15],exp=u[16],z=u[6];
   const {dx,dy,count,first,lambda,point,remaining,skip,orbit}=returnEntry(mant,exp,z,u[2],u[3],re,im);
@@ -175,13 +187,7 @@ export function returnMap(u:Float64Array,re:bigint,im:bigint){
     u[idx+2]=Number(m-BigInt(hi))*factor;
   };
   put(56,a.x);put(57,a.y);
-  // Fringes have period six. The sky factor 0.52 = 13/25 makes
-  // the full integer period 150. Carry the remaining absolute order
-  // into the material hash and the two independent angular phases.
-  const order=skip<16384?0:skip-skip%150;
-  const n=BigInt(order);
-  u[51]=order%65536;u[52]=Math.floor(order/65536)%65536;
-  u[53]=angular(n,1274n);u[54]=angular(n,2511n);u[55]=order;
+  carryOrder(u,skip);
   u[60]=skip;u[61]=dx;u[62]=dy;u[63]=1;
   // The local budget counts only the continuation after the return.
   u[8]=Math.min(100000,Math.max(remaining,u[8]-skip));

@@ -1,3 +1,4 @@
+import {powerKind,powerOrigin,powerAcquire,powerSkip,powerLens} from "./powerMap";
 import {densityOrigin,densityShift,densityOnset,holdDensity} from "./caustic";
 import {acquire} from "./branch";
 import {loadAddress,widen,descend,readCoordinate,returnEntry,opticalOrigin,atRoot,chart,coordinate,origin,onset,rechart,shift} from "./returnMap";
@@ -238,7 +239,7 @@ function admitVisit(v:Uint32Array, r:Uint32Array):boolean {
   const zoom=view.getFloat64(200,true);
   const density=r[53]===1||r[53]===2;
   if(!(zoom>=-1 && zoom<2**50 && (density ? zoom<=densityOnset||densityOrigin(wordsToQ736(r,0),wordsToQ736(r,BIG_WORDS)) :
-      zoom<=256 || r[53]===0))||r[53]>=FAMILY_ORDER.length||r[54]>=PALETTE_ORDER.length||r[52]>100000)return false;
+      zoom<=256 || r[53]===0 || !!powerKind(FAMILY_ORDER[r[53]])))||r[53]>=FAMILY_ORDER.length||r[54]>=PALETTE_ORDER.length||r[52]>100000)return false;
   for(const pos of [56,58,60,64])if(!Number.isFinite(view.getFloat64(4*pos,true)))return false;
   const pins=new Set<number>(),ends=new Map<number,number>(),fixes=new Map<number,number>();
   for(let i=v[7];i;i=v[i]){
@@ -299,6 +300,8 @@ function admitVisit(v:Uint32Array, r:Uint32Array):boolean {
     const x=wordsToQ736(r,0),y=wordsToQ736(r,BIG_WORDS);
     return loadAddress(x,y,()=>v,ends)&&(zoom<=256||chart(x,y,zoom));
   }
+  const k=powerKind(FAMILY_ORDER[r[53]]);
+  if(k&&zoom>256)return !!powerOrigin(k,wordsToQ736(r,0),wordsToQ736(r,BIG_WORDS),true);
   return true;
 }
 
@@ -539,18 +542,29 @@ export class BrotComputerApp implements BrotComputerController {
   private dive: { anchor: {re: bigint; im: bigint; log: number};
     x: number; y: number; originPx: number; targetX: number; previousLog: number;
     speed: number; elapsed: number; resident?: boolean; follow:boolean; nextFocus:number } | null = null;
+  private powerKind(){return powerKind(this.family);}
   private nested():boolean {
+    if(this.powerKind())return this.log10Zoom>onset&&!!this.basis(this.centerReQ,this.centerImQ,this.log10Zoom);
     if(isMetropolisFamily(this.family))return this.log10Zoom>densityOnset && !!densityOrigin(this.centerReQ,this.centerImQ);
     return this.family==="mandelbrot" && chart(this.centerReQ,this.centerImQ,this.log10Zoom);
   }
   private basis(re:bigint,im:bigint,z:number) {
     if(isMetropolisFamily(this.family))return densityOrigin(re,im);
-    return this.family==="mandelbrot"?origin(re,im,z>onset):undefined;
+    return this.family==="mandelbrot"?origin(re,im,z>onset):powerOrigin(this.powerKind(),re,im,z>onset);
   }
   private lift(){
     return isMetropolisFamily(this.family)?densityShift:shift;
   }
   private reportedBudget():number {
+    if(this.powerKind()){
+      const {centerReQ:r,centerImQ:i,log10Zoom:z}=this;
+      const p=powerLens(this.family,z,r,i);
+      if(p){
+        const {mant,exp}=computePixelScaleExp(this.family,this.cssW,this.cssH,this.backingH,z,z>onset?this.visit?.ex.br_visit_fraction:undefined);
+        const {k}=powerSkip(p,r,i,shift(z),mant,exp,this.backingW,this.backingH);
+        return Math.max(this.maxIter,p.prefix+k+2048);
+      }
+    }
     if(this.family!=="mandelbrot" || !opticalOrigin(this.centerReQ,this.centerImQ,this.log10Zoom))return this.maxIter;
     const z=this.log10Zoom;
     const {mant,exp}=computePixelScaleExp(this.family,this.cssW,this.cssH,this.backingH,z);
@@ -565,6 +579,14 @@ export class BrotComputerApp implements BrotComputerController {
       if(base){
         const bits=Math.log2(Math.max(Math.abs(Number(a-base.re)),Math.abs(Number(b-base.im))));
         return Math.max(onset,z,(640+114+shift(z)-bits)/Math.LOG2E/Math.LN10);
+      }
+    }
+    if(this.powerKind()){
+      const z=anchor?.log??this.log10Zoom,p=this.basis(a,b,z);
+      if(p){
+        const d=Math.max(Math.abs(Number(a-p.re)),Math.abs(Number(b-p.im)));
+        if(!d)return Infinity;
+        return Math.max(onset,z,(640+114+shift(z)-Math.log2(d))/Math.LOG2E/Math.LN10);
       }
     }
     if(isMetropolisFamily(this.family)){
@@ -748,7 +770,7 @@ export class BrotComputerApp implements BrotComputerController {
             const point=this.pointAt(a.u,a.v);
             const target=this.family==="mandelbrot" ? (point.log>onset
               ? descend(point.re,point.im,point.log,false,this.signedVisit)
-              : acquire(point.re,point.im,point.log)) : undefined;
+              : acquire(point.re,point.im,point.log)) : powerAcquire(this.powerKind(),point.re,point.im,point.log);
             d.anchor=target??point;d.resident=false;
             if(target)d.follow=false;
           }
@@ -1121,7 +1143,7 @@ export class BrotComputerApp implements BrotComputerController {
   // deep absolute coordinates as JavaScript numbers. A moving pinch midpoint
   // is a translation too, even when the distance between fingers is constant.
   private offsetAt(x: number, y: number, log: number, nested=this.nested()): [bigint, bigint] {
-    const { mant, exp } = computePixelScaleExp(this.family, this.cssW, this.cssH, this.backingH, log, this.family==="mandelbrot" || (isMetropolisFamily(this.family)&&log>densityOnset) ?this.visit?.ex.br_visit_fraction:undefined);
+    const { mant, exp } = computePixelScaleExp(this.family, this.cssW, this.cssH, this.backingH, log, this.family==="mandelbrot" || (isMetropolisFamily(this.family)&&log>densityOnset) || (this.powerKind()&&log>onset) ?this.visit?.ex.br_visit_fraction:undefined);
     const u = doubleExpToQ736((x - 0.5) * this.backingW * mant, exp+(nested?this.lift()(log):0));
     const v = doubleExpToQ736((y - 0.5) * this.backingH * mant, exp+(nested?this.lift()(log):0));
     if (isMetropolisFamily(this.family)) return [v, u];
@@ -1171,6 +1193,24 @@ export class BrotComputerApp implements BrotComputerController {
         if(held)return held;
       }
     }
+    if(this.powerKind()&&this.log10Zoom>5){
+      const {centerReQ:re,centerImQ:im,log10Zoom:log}=this;
+      let p=powerOrigin(this.powerKind(),re,im,log>onset);
+      const v=this.visit;
+      if(!p&&log<=onset&&v){
+        const anchor=v.ex.br_hold_anchor(v.base);
+        if(anchor){
+          const a=new Uint32Array(v.ex.memory.buffer,anchor,2*BIG_WORDS);
+          p=powerOrigin(this.powerKind(),wordsToQ736(a,0),wordsToQ736(a,BIG_WORDS),true);
+        }
+      }
+      if(p){
+        const [a,b]=this.offsetAt(1,1,log);
+        const u=.5+.5*Number(p.re-re)/Number(a),v=.5+.5*Number(p.im-im)/Number(b);
+        if(u>=0&&u<=1&&v>=0&&v<=1&&Math.hypot((u-x)*rect.width,(v-y)*rect.height)<=9)
+          return {anchor:{re:p.re,im:p.im,log},u,v,follow:false};
+      }
+    }
     if(isMetropolisFamily(this.family)){
       const [halfRe,halfIm]=this.offsetAt(1,1,this.log10Zoom);
       const p=this.pointAt(x,y);
@@ -1212,7 +1252,7 @@ export class BrotComputerApp implements BrotComputerController {
     if(destination!==undefined && d &&
        !this.inNegBijection && !this.ringRedo && nextZoom!==this.log10Zoom){
       const centered=x===.5 && y===.5;
-      const limit=this.family==="mandelbrot"?onset:isMetropolisFamily(this.family)?densityOnset:Infinity;
+      const limit=this.family==="mandelbrot"||this.powerKind()?onset:isMetropolisFamily(this.family)?densityOnset:Infinity;
       const within=root||Math.max(this.log10Zoom,nextZoom)<=limit;
       if(centered ? (within||!relative)&&this.centerReQ===anchor.re&&this.centerImQ===anchor.im : within){
         const v=this.reserveVisit();
@@ -1225,8 +1265,8 @@ export class BrotComputerApp implements BrotComputerController {
         // Keep the scale selected by each plate. A browser rounding
         // difference is carried by the existing signed scale witness.
         const scale=this.family==="mandelbrot" || centered ? undefined :
-          computePixelScaleExp(this.family,this.cssW,this.cssH,this.backingH,nextZoom,nextZoom>densityOnset?v.ex.br_visit_fraction:undefined);
-        if(scale&&relative)scale.exp+=densityShift(nextZoom);
+          computePixelScaleExp(this.family,this.cssW,this.cssH,this.backingH,nextZoom,(isMetropolisFamily(this.family)&&nextZoom>densityOnset)||(this.powerKind()&&nextZoom>onset)?v.ex.br_visit_fraction:undefined);
+        if(scale&&relative)scale.exp+=this.lift()(nextZoom);
         if(v.ex.br_hold_commit(v.base,v.reg,v.capacity,nextZoom,base,this.backingW,this.backingH,
                               scale?.mant??0,scale?.exp??0)){
           if(!centered){
@@ -1271,7 +1311,7 @@ export class BrotComputerApp implements BrotComputerController {
     if (this.machineHeld || !this.computer.isCoreReady || !this.canAppend()) return;
     if (!Number.isFinite(dnx) || !Number.isFinite(dny)) return;
     const ps = computePixelScaleExp(this.family, this.cssW, this.cssH, this.backingH, this.log10Zoom,
-      isMetropolisFamily(this.family)&&this.log10Zoom>densityOnset?this.visit?.ex.br_visit_fraction:undefined);
+      (isMetropolisFamily(this.family)&&this.log10Zoom>densityOnset)||(this.powerKind()&&this.log10Zoom>onset)?this.visit?.ex.br_visit_fraction:undefined);
     if(this.nested())ps.exp+=shift(this.log10Zoom);
     if (isMetropolisFamily(this.family)) {
       this.centerReQ -= doubleExpToQ736(dny * this.backingH * ps.mant, ps.exp);

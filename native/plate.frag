@@ -181,8 +181,8 @@ vec3 silver(vec2 z,vec2 deriv,float n,float gain){
       if(u[0].x!=0.){
         // Narrow clusters carry the angular information of an entire
         // neighbourhood. Retain the escape phase between the fine lines.
-        float ridgeLight=.5+.5*cos(1.345*nu+.63*side);
-        float prism=.5+.5*cos(.46*nu+1.3*facing);
+        float ridgeLight=.5+.5*cos(1.345*nu+.63*side+(u[29].x>0.?u[25].x:0.));
+        float prism=.5+.5*cos(.46*nu+1.3*facing+(u[29].x>0.?u[25].y:0.));
         float depth=1./(1.+d*2.);
         vec3 tint=mix(vec3(.17,.41,1.),vec3(1.,.48,.21),prism*prism);
         vec3 veil=vec3(.06,.13,.32)+tint*(.15+.73*pow(ridgeLight,3.));
@@ -497,6 +497,98 @@ vec3 basins(vec2 pos,vec2 point,int limit){
   return nwLight(d,turn,wave,normal,angle,reach);
 }
 
+// A folded tangent near a filament can amplify both float limbs past
+// the last reliable escape. Re-evaluate only that address with seven
+// fractional digits of radix 8192, normalized in blocks of thirteen bits.
+struct Ship {ivec4 a;ivec4 b;};
+Ship shipRead(int j){return Ship(ivec4(u[j]),ivec4(u[j+1]));}
+Ship shipCarry(ivec4 a,ivec4 b){
+  for(int t=0;t<2;t++){
+    ivec4 u0=(a+4096)>>13,v=(b+4096)>>13;
+    a+=ivec4(u0.yzw,v.x)-ivec4(0,u0.yzw)*8192;
+    b+=ivec4(v.yzw,0)-v*8192;
+  }
+  return Ship(a,b);
+}
+Ship shipAdd(Ship x,Ship y){return shipCarry(x.a+y.a,x.b+y.b);}
+Ship shipSum(Ship x,Ship y){return Ship(x.a+y.a,x.b+y.b);}
+Ship shipSub(Ship x,Ship y){return Ship(x.a-y.a,x.b-y.b);}
+Ship shipSign(Ship x,int h){return Ship(h*x.a,h*x.b);}
+Ship shipMul(Ship x,Ship y){
+  ivec4 r=x.a,s=x.b,p=y.a,q=y.b;
+  ivec4 a=r.x*p+r.y*ivec4(0,p.xyz)+r.z*ivec4(0,0,p.xy)+r.w*ivec4(0,0,0,p.x);
+  ivec4 b=r.x*q+r.y*ivec4(p.w,q.xyz)+r.z*ivec4(p.zw,q.xy)+r.w*ivec4(p.yzw,q.x)
+         +s.x*p+s.y*ivec4(0,p.xyz)+s.z*ivec4(0,0,p.xy)+s.w*ivec4(0,0,0,p.x);
+  int tail=r.y*q.w+r.z*q.z+r.w*q.y+s.x*q.x+s.y*p.w+s.z*p.z+s.w*p.y;
+  b.w+=tail>>13;
+  return Ship(a,b);
+}
+Ship shipDown(Ship x,int n){
+  ivec4 p=x.a,q=x.b;
+  if(n>=8)return Ship(ivec4(0),ivec4(0));
+  if((n&4)!=0){q=p;p=ivec4(0);}
+  if((n&2)!=0){q=ivec4(p.zw,q.xy);p=ivec4(0,0,p.xy);}
+  if((n&1)!=0){q=ivec4(p.w,q.xyz);p=ivec4(0,p.xyz);}
+  return Ship(p,q);
+}
+float shipValue(Ship x){
+  return dot(vec4(x.a),vec4(1.,1./8192.,1./67108864.,1./549755813888.));
+}
+Ship shipPosition(Ship x,float p){
+  float a=floor(p),b=(p-a)*8192.,c=floor(b);
+  return shipCarry(x.a+ivec4(a,c,(b-c)*8192.,0.),x.b);
+}
+int shipGuard(vec2 pos,int limit,out vec2 z,out vec2 dz,out vec2 dy){
+  Ship r=shipRead(8),s=shipRead(10);
+  Ship x=shipPosition(shipRead(12),pos.x*u[25].w);
+  Ship y=shipPosition(shipRead(14),pos.y*u[25].w);
+  Ship dx=shipAdd(shipMul(shipRead(16),x),shipMul(shipRead(20),y));
+  Ship di=shipAdd(shipMul(shipRead(18),x),shipMul(shipRead(22),y));
+  int e=int(u[25].z);
+  ivec2 side=ivec2(sign(u[24].xy));
+  dz=u[6].xy*exp2(u[5].y);dy=u[6].zw*exp2(u[5].y);
+  int i=int(u[26].x);
+  // Carry only the two outputs. Balanced radix digits keep even the
+  // three-product complex multiply inside a signed 32-bit accumulator.
+  int orient=side.x*side.y;
+  for(;e>0 && i<limit;i++){
+    if(max(abs(dx.a.x),abs(di.a.x))>=512){
+      dx=shipDown(dx,1);di=shipDown(di,1);e--;
+      if(e==0)break;
+    }
+    Ship q=shipDown(dx,e),w=shipDown(di,e);
+    z=u[24].xy+vec2(shipValue(q),shipValue(w));
+    if(dot(z,z)>4.)return i;
+    if(any(notEqual(ivec2(sign(z)),side)))break;
+    if(i>=int(u[5].x)){
+      dz=cmul(2.*abs(z),sign(z)*dz);dy=cmul(2.*abs(z),sign(z)*dy);
+    }
+    Ship p=shipSum(shipSign(r,2),q),v=shipSum(shipSign(s,2),w);
+    Ship a=shipMul(p,dx),b=shipMul(v,di);
+    Ship c=shipMul(shipSum(p,v),shipSum(dx,di));
+    dx=shipCarry(a.a-b.a,a.b-b.b);
+    di=shipCarry(orient*(c.a-a.a-b.a),orient*(c.b-a.b-b.b));
+  }
+  // At the first fold or the last block the true orbit fits directly.
+  // Its parameter is the difference between the fixed image and its
+  // square. Keep all seven fractional limbs to the first escape.
+  Ship cr=shipAdd(r,shipSign(shipMul(shipSum(r,s),shipSub(r,s)),-1));
+  Ship ci=shipAdd(s,shipSign(shipMul(r,s),-2*orient));
+  x=shipAdd(r,shipDown(dx,e));y=shipAdd(s,shipDown(di,e));
+  for(;i<limit;i++){
+    z=vec2(shipValue(x),shipValue(y));
+    if(dot(z,z)>4.)break;
+    vec2 h=sign(z);
+    if(i>=int(u[5].x)){
+      dz=cmul(2.*abs(z),h*dz);dy=cmul(2.*abs(z),h*dy);
+    }
+    Ship a=shipMul(shipSum(x,y),shipSub(x,y));
+    Ship b=shipMul(x,y);
+    x=shipAdd(a,cr);y=shipAdd(shipSign(b,2*int(h.x*h.y)),ci);
+  }
+  return i;
+}
+
 void main(){
   int family=int(u[0].x),limit=int(u[2].x);
   vec2 pos=fp(gl_FragCoord.xy+pixelOrigin)-.5*u[0].zw;
@@ -513,7 +605,33 @@ void main(){
     if(q*(q+c.x-.25)<.25*c.y*c.y || dot(c+vec2(1,0),c+vec2(1,0))<.0625){pixel=vec4(0,0,0,1);return;}
   }
   if(u[4].w<0.){pixel=vec4(0,0,0,1);return;}
-  if(u[4].w>.5 && (family==3 || family==5 || family==6)){
+  if(family==3 && u[29].x>0.){
+    // The stationary ship returns to its own image. Preserve both
+    // tangent columns, fold both axes and carry the low pixel limb.
+    vec4 p=add2(vec4(pos,0.,0.),vec4(u[29].zw,u[27].zw));
+    float k=exp2(u[5].y);
+    vec4 a=vec4(u[6].xy,u[7].xy),b=vec4(u[6].zw,u[7].zw);
+    vec4 delta=k*add2(mul2(a,vec4(p.x,0.,p.z,0.)),mul2(b,vec4(p.y,0.,p.w,0.)));
+    vec4 r=u[24];
+    vec2 s=sign(r.xy);
+    dz=k*a.xy;dy=k*b.xy;exponent=0.;
+    bool refineShip=false;
+    for(i=int(u[5].x);i<limit;i++){
+      z=add2(r,delta).xy;
+      if(dot(z,z)>4.)break;
+      vec2 h=sign(z);
+      dz=cmul(2.*abs(z),h*dz);dy=cmul(2.*abs(z),h*dy);
+      vec4 change=add2(h.xyxy*delta,(h-s).xyxy*r);
+      delta=mul2(add2(2.*s.xyxy*r,change),change);
+      if(max(max(abs(dz.x),abs(dz.y)),max(abs(dy.x),abs(dy.y)))>1048576.){
+        refineShip=true;
+        break;
+      }
+    }
+    // Let adjacent addresses finish their fast pass before the single
+    // selective return. Its inputs are independent of the fast orbit.
+    if(refineShip)i=shipGuard(pos,limit,z,dz,dy);
+  }else if(u[4].w>.5 && (family==3 || family==5 || family==6)){
     // The critical orbit is shared. Each address carries only its local
     // parameter difference and the two columns of the tangent map.
     int j=0,last=int(u[4].w)-1;
