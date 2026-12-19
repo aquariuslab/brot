@@ -882,9 +882,10 @@ BROT_EXPORT uint32_t ss_brot_build_ref_bla(int32_t family, int32_t max_iter) {
     if (max_iter > BROT_REF_MAX_LEN) max_iter = BROT_REF_MAX_LEN;
 
     int32_t ref_len = 0;
+    const int tail=family==0 && max_iter==9 && g_uniforms[63]==2.;
 #ifdef __wasm__
     packed_cached=0;
-    if(!lane_addr && family==0 && known_len && (known_exit || max_iter<=known_len)) {
+    if(!tail && !lane_addr && family==0 && known_len && (known_exit || max_iter<=known_len)) {
         int j=0;
         while(j<BROT_BIG_WORDS && known_re[j]==g_center_re[j] && known_im[j]==g_center_im[j])j++;
         if(j==BROT_BIG_WORDS){
@@ -937,12 +938,16 @@ BROT_EXPORT uint32_t ss_brot_build_ref_bla(int32_t family, int32_t max_iter) {
         }
         double dr = big_to_double(&zr);
         double di = big_to_double(&zi);
+        /* A local period-two return supplies its own pair. The full
+           prefix and return count are included in the absolute order. */
+        int pair=43+4*(n-7);
+        if(tail&&n>=7){dr=g_uniforms[pair];di=g_uniforms[pair+1];}
         g_ref_orbit[n * 2]     = dr;
         g_ref_orbit[n * 2 + 1] = di;
 #ifdef __wasm__
         br_offer_orbit((uint32_t)n,dr,di);
-        ref_lo[2*n]=big_tail(&zr,dr);
-        ref_lo[2*n+1]=big_tail(&zi,di);
+        ref_lo[2*n]=tail&&n>=7?g_uniforms[pair+2]:big_tail(&zr,dr);
+        ref_lo[2*n+1]=tail&&n>=7?g_uniforms[pair+3]:big_tail(&zi,di);
 #endif
         ref_len = n + 1;
         if (dr * dr + di * di > 4.0) {
@@ -975,7 +980,7 @@ BROT_EXPORT uint32_t ss_brot_build_ref_bla(int32_t family, int32_t max_iter) {
     if(!lane_addr && family==0){
         __builtin_memcpy(known_re,g_center_re,sizeof(known_re));
         __builtin_memcpy(known_im,g_center_im,sizeof(known_im));
-        known_len=ref_len;known_exit=ref_len<max_iter;
+        known_len=tail?0:ref_len;known_exit=ref_len<max_iter;
         /* Factor only the four words read by the lens. The Q orbit and
            both residuals have their own, much longer nonperiodic tails. */
         int j=36;

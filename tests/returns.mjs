@@ -1,15 +1,16 @@
 import {readFileSync} from 'node:fs'
 import {strict as A} from 'node:assert'
 import {buildSync} from 'esbuild'
-const compiled=buildSync({entryPoints:['src/engine/returnMap.ts'],bundle:true,format:'esm',write:false})
-const {returnMap,shift,rootR,rootI,coordinate,readCoordinate}=await import('data:text/javascript;base64,'+Buffer.from(compiled.outputFiles[0].contents).toString('base64'))
+const compiled=buildSync({stdin:{contents:"export * from './returnMap';export {acquire} from './branch'",resolveDir:'src/engine',loader:'ts'},bundle:true,format:'esm',write:false})
+const {returnMap,shift,rootR,rootI,coordinate,readCoordinate,acquire,origin}=await import('data:text/javascript;base64,'+Buffer.from(compiled.outputFiles[0].contents).toString('base64'))
 import {computePixelScaleExp,computeBaseHalfHeight,q736ToWords,doubleExpToQ736} from '../src/engine/landmarks.ts'
 const wasm=readFileSync('./public/space/softspace_brot.wasm')
 const m=new WebAssembly.Instance(new WebAssembly.Module(wasm)).exports
 m.ss_v12_init();m.ss_brot_visit_ptr(4096)
 const mem=m.memory.buffer,u=new Float64Array(mem,m.ss_brot_uniforms_ptr(),64)
 const w=1206,h=2622
-function view(z,pan=0,r=0,W=w,H=h){
+function view(z,pan=0,r=0,W=w,H=h,base={re:rootR,im:rootI}){
+ const {re:rootR,im:rootI}=base
  const {mant,exp}=computePixelScaleExp('mandelbrot',W,H,H,z)
  const x=doubleExpToQ736(pan*mant,exp+shift(z)),y=doubleExpToQ736(r*mant,exp+shift(z))
  u.fill(0);u.set([0,1,W,H,0,0,z,computeBaseHalfHeight('mandelbrot',W,H),Math.min(100000,256*Math.ceil((512+z*80)/256)),1,0,0,2,1.12,0,mant,exp,0,0,0,1,-704])
@@ -28,16 +29,17 @@ function view(z,pan=0,r=0,W=w,H=h){
  }
  return {lens,cmd,skip,mant,exp,x,y,probe,plane:new Float32Array(mem,cmd[1],1024)}
 }
-function exact(z,b){
+function exact(z,b,base={re:rootR,im:rootI,prefix:7}){
+ const {re:rootR,im:rootI,prefix}=base
  const Q=BigInt(-b.exp+164),unit=1n<<Q
  const prod=(x,y,a,c)=>[(x*a-y*c)>>Q,(x*c+y*a)>>Q]
  let x=rootR<<(Q-736n),y=rootI<<(Q-736n)
  for(let pass=0;pass<8;pass++){
    let a=0n,c=0n,d=0n,e=0n,l
-   for(let i=1;i<=9;i++){
+   for(let i=1;i<=prefix+2;i++){
      let f=prod(a,c,d,e),g=prod(a,c,a,c)
      d=unit+2n*f[0];e=2n*f[1];a=g[0]+x;c=g[1]+y
-     if(i===7)l=[a,c,d,e]
+     if(i===prefix)l=[a,c,d,e]
    }
    a-=l[0];c-=l[1];d-=l[2];e-=l[3]
    const q=d*d+e*e,xx=((a*d+c*e)<<Q)/q,yy=((c*d-a*e)<<Q)/q
@@ -84,3 +86,58 @@ for(const z of [208,208.001,209.33,220,245,256,300,312.25,400,512,768,999,1024,1
  }
 }
 console.log('independent bigint escape orders',verified,'and exact address round trips through 10^1000000000')
+
+// Four independent holds at the same magnification, each on a different
+// filament. Recover a previous address after replacing the cached chart.
+// The reference below iterates the entire prefix and every later return.
+const seeds=[
+ [
+  48.164666808448295,
+  "-455588179730780205445631860721151127409304704902253033380414123666925330364000271412098611425603516593401548874238119680799670895093544371111038012115649255717691102473230579783490100124520376079425369514195361854044017545",
+  "128441206699651184192631999366007703378663186380740329194867858173217916867254760516855759676454872862846845383742731047592383179131728578930819165444952323943040753500816453444630044993918509411274530173827062331782755254"
+ ],
+ [
+  48.164666808448295,
+  "-455588179730780205445631860721151127766813227560371619478484847077541427876535713679354838843185249649516065149704608314997746921175311793135304602716529490252030676834627342038506636562585450233834670358758789996068246409",
+  "128441206699651184192631999366007702762247573929043944704047731435120815127568357812660918166588418108703976375305723824759324841415320878126532557216315040737175595823117647592556455821178386669359060703026372412194714550"
+ ],
+ [
+  48.164666808448295,
+  "-455588179730780205445631860721151128507874294260165494017314654621986594459568270000670050848637644825520053339006766170352508586713102057852245329821796598191350619782083199005369500872297147610575287091242566270177809289",
+  "128441206699651184192631999366007703633632604099017431641369556487959272964175196972157684125025687417928442071169823457364755400469029684663550288066055817129785733897156396964771763327962708770267301489631547877779600310"
+ ],
+ [
+  48.164666808448295,
+  "-455588179730780205445631860721151127146889994393110391575284281830691291246182529132493005103599454510648441878877324048463637069634531333324130361943717620987770259008099457624330680053994648304864392130039136323156874121",
+  "128441206699651184192631999366007701997596037754475263009041337732807041177106713291229801969858339694144423276343223663149787275677805953610806275619697970330645795065021181682517646147139926710230766412256877926625604534"
+ ]
+]
+const local=seeds.map(([log,x,y])=>{
+ const t=acquire(BigInt(x),BigInt(y),log)
+ A.ok(t)
+ const p=origin(t.re,t.im)
+ A.ok(p.prefix>7)
+ return p
+})
+A.equal(new Set(local.map(p=>p.re)).size,4)
+let n=0
+for(const z of [208.001,210,256,361.5,512,1024,1e5,1e9]){
+ for(const p of local){
+   const b=view(z,142.25,-335.125,w,h,p)
+   A.equal(m.memory.buffer,original)
+   const restored=origin(p.re+b.x,p.im+b.y,true)
+   A.deepEqual(restored,p)
+   for(const [real,v]of [[true,p.re+b.x],[false,p.im+b.y]]){
+     const label=coordinate(real,v,z,0,true,real?p.re:p.im)
+     A.equal(readCoordinate(real,label,z),v)
+     A.throws(()=>readCoordinate(real,label,z+2),RangeError)
+   }
+   if(z>1024)continue
+   const ref=exact(z,b,p)
+   for(const [x,y]of [[0,0],[603,1311],[108,20],[1041,2412],[194,1831],[620,1195],[816,500],[460,1646]]){
+     A.equal(b.probe(x,y).iter,ref(x,y),'local escape order at '+[z,p.prefix,x,y])
+     n++
+   }
+ }
+}
+console.log('local return agreement',n,'prefix lengths',local.map(p=>p.prefix))

@@ -1,4 +1,5 @@
-import {readCoordinate,returnEntry,atRoot,chart,coordinate,rootR,rootI,onset,rechart,shift} from "./returnMap";
+import {acquire} from "./branch";
+import {readCoordinate,returnEntry,atRoot,chart,coordinate,origin,onset,rechart,shift} from "./returnMap";
 // Eight-family explorer with Q32.736 gesture anchors and 68-word XOR history.
 // The D12 reference orbit feeds the optical pass and the cutaway reads its state.
 
@@ -533,16 +534,16 @@ export class BrotComputerApp implements BrotComputerController {
     if(!this.nested())return this.maxIter;
     const z=this.log10Zoom;
     const {mant,exp}=computePixelScaleExp(this.family,this.cssW,this.cssH,this.backingH,z);
-    const {count}=returnEntry(mant,exp,z,this.backingW,this.backingH,this.centerReQ,this.centerImQ);
-    return Math.max(this.maxIter,2*count+2048);
+    const {skip}=returnEntry(mant,exp,z,this.backingW,this.backingH,this.centerReQ,this.centerImQ);
+    return Math.max(this.maxIter,skip+2048);
   }
   private precisionLimit(anchor?:{re:bigint,im:bigint,log:number}): number {
     const a=anchor?.re??this.centerReQ,b=anchor?.im??this.centerImQ;
     if(this.family==="mandelbrot"){
+      const z=anchor?.log??this.log10Zoom,base=origin(a,b,z>onset);
       if(atRoot(a,b))return Number.POSITIVE_INFINITY;
-      const z=anchor?.log??this.log10Zoom;
-      if(chart(a,b,onset+1)){
-        const bits=Math.log2(Math.max(Math.abs(Number(a-rootR)),Math.abs(Number(b-rootI))));
+      if(base){
+        const bits=Math.log2(Math.max(Math.abs(Number(a-base.re)),Math.abs(Number(b-base.im))));
         return Math.max(onset,z,(640+114+shift(z)-bits)/Math.LOG2E/Math.LN10);
       }
     }
@@ -713,10 +714,13 @@ export class BrotComputerApp implements BrotComputerController {
             get nextFocus(){return ex.br_hold_read(4)},get originPx(){return ex.br_hold_read(5)}};
         }
         const d=this.dive;
-        if(ex.br_hold_focus_due(reg)){
+        if(d.follow && ex.br_hold_focus_due(reg)){
           const a=this.pool.aim(d.targetX,d.y,this.buildFrameInput(true));
           if(a){
-            d.anchor=this.pointAt(a.u,a.v);d.resident=false;
+            const point=this.pointAt(a.u,a.v);
+            const target=acquire(point.re,point.im,point.log);
+            d.anchor=target??point;d.resident=false;
+            if(target)d.follow=false;
           }
           ex.br_hold_focus(reg,a?1:0);
         }
@@ -1021,21 +1025,22 @@ export class BrotComputerApp implements BrotComputerController {
     if (this.machineHeld || !this.computer.isCoreReady || !this.canAppend()) return;
     if(params.centerRe!==undefined||params.centerIm!==undefined||Number.isFinite(params.log10Zoom)){
       const z=Number.isFinite(params.log10Zoom)?Math.max(MIN_LOG10_ZOOM,params.log10Zoom!):this.log10Zoom;
-      const symbolic=params.centerRe?.startsWith("s7.")||params.centerIm?.startsWith("s7.");
-      if(symbolic && !(params.centerRe?.startsWith("s7.")&&params.centerIm?.startsWith("s7.")))
-        throw RangeError("an s7 address needs both axes");
+      const label=(x?:string)=>x?.startsWith("m.")?"m":x?.startsWith("s7.")?"s7":"";
+      const symbolic=label(params.centerRe);
+      if(symbolic!==label(params.centerIm))throw RangeError("an orbit address needs both axes");
       let re=params.centerRe===undefined?this.centerReQ:readCoordinate(true,params.centerRe,z);
       let im=params.centerIm===undefined?this.centerImQ:readCoordinate(false,params.centerIm,z);
       const moving=this.nested() && !symbolic;
       if(moving && (params.centerRe!==undefined)!==(params.centerIm!==undefined))
         throw RangeError("a change of chart needs both axes");
       const prior=moving&&params.centerRe===undefined?this.log10Zoom:0;
-      const local=this.family==="mandelbrot" && chart(re,im,onset+1);
-      if(symbolic&&!local)throw RangeError("outside the s7 chart");
+      const local=this.family==="mandelbrot" && origin(re,im,!!symbolic||prior>onset);
+      if(symbolic&&(!local||coordinate(true,re,z,0,true,local.re)!==params.centerRe||
+         coordinate(false,im,z,0,true,local.im)!==params.centerIm))throw RangeError("outside the orbit chart");
       const next=symbolic?z:Math.min(z,this.precisionLimit({re,im,log:prior}));
       if(local&&!symbolic){
-        re=rechart(re,rootR,prior,next);
-        im=rechart(im,rootI,prior,next);
+        re=rechart(re,local.re,prior,next);
+        im=rechart(im,local.im,prior,next);
       }
       if(local&&next>onset){
         const {mant,exp}=computePixelScaleExp(this.family,this.cssW,this.cssH,this.backingH,next);
@@ -1112,7 +1117,7 @@ export class BrotComputerApp implements BrotComputerController {
     const nextZoom=destination??Math.max(MIN_LOG10_ZOOM,Math.min(this.precisionLimit(anchor),anchor.log+Math.log10(scale)));
     const d=this.dive;
     const root=this.family==="mandelbrot"&&atRoot(anchor.re,anchor.im);
-    const relative=this.family==="mandelbrot"&&chart(anchor.re,anchor.im,onset+1);
+    const relative=this.family==="mandelbrot"&&origin(anchor.re,anchor.im,anchor.log>onset);
     if(destination!==undefined && d && this.family==="mandelbrot" &&
        !this.inNegBijection && !this.ringRedo && nextZoom!==this.log10Zoom){
       const centered=x===.5 && y===.5;
@@ -1143,9 +1148,9 @@ export class BrotComputerApp implements BrotComputerController {
         }
       }
     }
-    const [dx,dy]=this.offsetAt(x,y,nextZoom,relative);
-    const re=(relative?rechart(anchor.re,rootR,anchor.log,nextZoom):anchor.re)-dx;
-    const im=(relative?rechart(anchor.im,rootI,anchor.log,nextZoom):anchor.im)-dy;
+    const [dx,dy]=this.offsetAt(x,y,nextZoom,!!relative);
+    const re=(relative?rechart(anchor.re,relative.re,anchor.log,nextZoom):anchor.re)-dx;
+    const im=(relative?rechart(anchor.im,relative.im,anchor.log,nextZoom):anchor.im)-dy;
     if (re === this.centerReQ && im === this.centerImQ && nextZoom === this.log10Zoom) return;
     this.interactionActiveUntilMs = performance.now()+120;
     this.centerReQ = re;
@@ -1375,6 +1380,7 @@ export class BrotComputerApp implements BrotComputerController {
     // Capture the exact values for this observation. The required decimal
     // precision changes with depth even when the anchor stays fixed.
     const {centerReQ,centerImQ,log10Zoom}=this,nested=this.nested();
+    const center=nested?origin(centerReQ,centerImQ):undefined;
     const digits=Math.max(24,Math.ceil(Math.max(0,log10Zoom))+30);
     const lmList = CURATED_LANDMARKS[this.family];
     const lm = lmList[this.landmarkIndex] ?? lmList[0];
@@ -1404,8 +1410,8 @@ export class BrotComputerApp implements BrotComputerController {
       palette: this.palette,
       paletteIndex: paletteIndexOf(this.palette),
 
-      get centerRe(){return coordinate(true,centerReQ,log10Zoom,digits,nested);},
-      get centerIm(){return coordinate(false,centerImQ,log10Zoom,digits,nested);},
+      get centerRe(){return coordinate(true,centerReQ,log10Zoom,digits,nested,center?.re);},
+      get centerIm(){return coordinate(false,centerImQ,log10Zoom,digits,nested,center?.im);},
       log10Zoom: this.log10Zoom,
       diving: this.dive!==null,
       zoomLabel: formatZoomLabel(this.log10Zoom),
@@ -1493,10 +1499,10 @@ export class BrotComputerApp implements BrotComputerController {
     }
     if(d.previousLog===this.log10Zoom&&target===d.targetX)return input;
     const log=v!.ex.br_hold_display(v!.reg,this.computer.untilNextTick());
-    const a=d.anchor,relative=chart(a.re,a.im,onset+1);
-    const [dx,dy]=this.offsetAt(target,d.y,log,relative);
-    const re=(relative?rechart(a.re,rootR,a.log,log):a.re)-dx;
-    const im=(relative?rechart(a.im,rootI,a.log,log):a.im)-dy;
+    const a=d.anchor,relative=origin(a.re,a.im,a.log>onset);
+    const [dx,dy]=this.offsetAt(target,d.y,log,!!relative);
+    const re=(relative?rechart(a.re,relative.re,a.log,log):a.re)-dx;
+    const im=(relative?rechart(a.im,relative.im,a.log,log):a.im)-dy;
     return {...input, centerReQ:re,centerImQ:im,log10Zoom:log};
   }
 

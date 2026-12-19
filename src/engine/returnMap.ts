@@ -2,16 +2,24 @@
 // original q32.736 address. A chart stores the integer displacement in
 // the same 25 words per axis, with a binary exponent from the zoom.
 import {CURATED_LANDMARKS,decimalStringToQ736,q736ToDecimalString} from "./landmarks";
+import {recover} from "./branch";
 const spec=CURATED_LANDMARKS.mandelbrot[3];
 export const rootR=decimalStringToQ736(spec.centerRe);
 export const rootI=decimalStringToQ736(spec.centerIm);
 export const onset=208;
 export const shift=(z:number)=>z>onset?Math.floor(z*Math.LOG2E*Math.LN10)-640:0;
-export const atRoot=(x:bigint,y:bigint)=>x===rootR&&y===rootI;
-export function chart(x:bigint,y:bigint,z:number) {
-  // keep a signed guard for every relative offset in the address.
+const original={re:rootR,im:rootI,prefix:7} as const;
+export function origin(x:bigint,y:bigint,cold=false) {
   const a=x-rootR,b=y-rootI;
-  return z>onset && (a<0n?-a:a)<(1n<<150n) && (b<0n?-b:b)<(1n<<150n);
+  if((a<0n?-a:a)<(1n<<150n)&&(b<0n?-b:b)<(1n<<150n))return original;
+  return recover(x,y,cold);
+}
+export function atRoot(x:bigint,y:bigint){
+  const point=origin(x,y);
+  return point?.re===x&&point.im===y;
+}
+export function chart(x:bigint,y:bigint,z:number) {
+  return z>onset && !!origin(x,y,true);
 }
 export function rechart(v:bigint,root:bigint,source:number,target:number) {
   const d=v-root;
@@ -24,14 +32,24 @@ export function rechart(v:bigint,root:bigint,source:number,target:number) {
   return root+(d<0n?-n:n);
 }
 export function readCoordinate(real:boolean,text:string,z:number) {
+  if(text.startsWith("m.")){
+    const m=/^m\.(re|im)(-?\d{1,224})([+-]\d{1,46})\*2\^-(\d{1,16})$/.exec(text);
+    if(!m||m[1]!== (real?"re":"im")||z<=onset||+m[4]!==736+shift(z))
+      throw RangeError("incompatible orbit address");
+    return BigInt(m[2])+BigInt(m[3]);
+  }
   if(!text.startsWith("s7."))return decimalStringToQ736(text);
   const match=/^s7\.(re|im)([+-]\d{1,46})\*2\^-(\d{1,16})$/.exec(text);
   if(!match || match[1]!== (real?"re":"im") || z<=onset || +match[3]!==736+shift(z))
     throw RangeError("incompatible s7 address");
   return (real?rootR:rootI)+BigInt(match[2]);
 }
-export function coordinate(real:boolean,q:bigint,z:number,digits:number,nested:boolean) {
+export function coordinate(real:boolean,q:bigint,z:number,digits:number,nested:boolean,base?:bigint) {
   if(!nested)return q736ToDecimalString(q,digits);
+  if(base!==undefined&&base!==(real?rootR:rootI)){
+    const d=q-base;
+    return "m."+(real?"re":"im")+base+(d<0n?"":"+")+d+"*2^-"+(736+shift(z));
+  }
   const delta=q-(real?rootR:rootI);
   return "s7."+(real?"re":"im")+(delta<0n?"":"+")+delta+"*2^-"+(736+shift(z));
 }
@@ -53,10 +71,14 @@ function product(a:C,b:C):C{
   const k=Math.floor(Math.log2(Math.max(Math.abs(Number(v.x)),Math.abs(Number(v.y)))))-192;
   return {x:v.x>>BigInt(k),y:v.y>>BigInt(k),e:a.e+b.e+k};
 }
-function start() {
-  const c=fix(rootR>>544n,rootI>>544n),unit=fix(one,0n);
+type Point=NonNullable<ReturnType<typeof origin>>;
+function start(point:Point) {
+  const c=fix(point.re>>544n,point.im>>544n),unit=fix(one,0n);
   let z=fix(0n,0n),d=z;
-  for(let i=0;i<7;i++){
+  if("x" in point){
+    z=fix(point.x>>672n,point.y>>672n);
+    d=fix(point.d>>672n,point.e>>672n);
+  }else for(let i=0;i<7;i++){
     d=add(mul(add(z,z),d),unit);
     z=add(mul(z,z),c);
   }
@@ -65,24 +87,35 @@ function start() {
   const lambda=fix(4n*(c.x+one),4n*c.y);
   const h=ratio(add(add(next,next),unit),fix(lambda.x-one,lambda.y));
   const rate=Math.log2(Math.hypot(Number(lambda.x),Number(lambda.y)))-192;
-  return {lambda,first:add(d,h),rate};
+  const first=add(d,h);
+  const bits=point===original?0:Math.ceil(Math.log2(Math.hypot(Number(first.x),Number(first.y)))-192);
+  return {lambda,first,rate,bits};
 }
-const {lambda,first,rate}=start();
+const base=start(original);
+let prior:Point,local:typeof base;
+function dynamics(point:Point){
+  if(point===original)return base;
+  if(point!==prior){prior=point;local=start(point);}
+  return local;
+}
 const tau=6283185307179586476925286766559005768394338798750211641949889n;
 function angular(delta:bigint,freq:bigint) {
   return Number((delta*freq*(10n**57n))%tau)*1e-60;
 }
 export function returnEntry(mant:number,exp:number,z:number,w:number,h:number,re:bigint,im:bigint){
+  const point=origin(re,im,true);
+  if(!point)throw RangeError("unresolved return point");
+  const {lambda,first,rate,bits}=dynamics(point);
   const unit=2**(-736-shift(z)-exp)/mant;
-  const dx=Number(re-rootR)*unit,dy=Number(im-rootI)*unit;
+  const dx=Number(re-point.re)*unit,dy=Number(im-point.im)*unit;
   const disk=Math.max(1,w+h+Math.abs(dx)+Math.abs(dy));
-  const count=Math.max(1,Math.floor((-exp-Math.log2(disk)-108)/rate));
+  const count=Math.max(1,Math.floor((-exp-Math.log2(disk)-108-bits)/rate));
   if(!Number.isSafeInteger(2*count+100000))throw RangeError("return order exceeds the exact integer range");
-  return {dx,dy,count};
+  return {dx,dy,count,first,lambda,point,skip:2*count+point.prefix-7};
 }
 export function returnMap(u:Float64Array,re:bigint,im:bigint){
   const mant=u[15],exp=u[16],z=u[6];
-  const {dx,dy,count}=returnEntry(mant,exp,z,u[2],u[3],re,im);
+  const {dx,dy,count,first,lambda,point,skip}=returnEntry(mant,exp,z,u[2],u[3],re,im);
   let a=first,b=lambda;
   for(let k=count;k>=1;k=Math.floor(k/2)){
     if(k%2)a=product(a,b);
@@ -98,14 +131,24 @@ export function returnMap(u:Float64Array,re:bigint,im:bigint){
   // Fringes have period six. The sky factor 0.52 = 13/25 makes
   // the full integer period 150. Carry the remaining absolute order
   // into the material hash and the two independent angular phases.
-  const skip=2*count,order=skip<16384?0:skip-skip%150;
+  const order=skip<16384?0:skip-skip%150;
   const n=BigInt(order);
   u[51]=order%65536;u[52]=Math.floor(order/65536)%65536;
   u[53]=angular(n,1274n);u[54]=angular(n,2511n);u[55]=order;
   u[60]=skip;u[61]=dx;u[62]=dy;u[63]=1;
   // The local budget counts only the continuation after the return.
   u[8]=Math.min(100000,Math.max(2048,u[8]-skip));
-  u[4]=Number(rootR)*2**-736;u[5]=Number(rootI)*2**-736;
+  if("x" in point){
+    // Preserve the two cycle points as non-overlapping binary64 pairs.
+    const split=(slot:number,x:bigint)=>{
+      const hi=Number(x);
+      u[slot]=hi*2**-864;u[slot+2]=Number(x-BigInt(hi))*2**-864;
+    };
+    split(43,point.x);split(44,point.y);
+    split(47,-(1n<<864n)-point.x);split(48,-point.y);
+    u[63]=2;
+  }
+  u[4]=Number(point.re)*2**-736;u[5]=Number(point.im)*2**-736;
   u[16]=-1024; // the remaining additive dc is below the optical precision.
   return skip;
 }

@@ -1,4 +1,4 @@
-import {returnMap,coordinate,shift,rootR,rootI,chart} from "./returnMap";
+import {returnMap,coordinate,shift,origin,chart} from "./returnMap";
 // Build the high-precision reference once per view, then submit the native optical pass.
 // SIMD workers handle CPU fallback and the two Metropolis families.
 
@@ -719,7 +719,8 @@ export class SoftspaceBrotPool {
     const baseHalfH = computeBaseHalfHeight(input.family, input.cssWidth, input.cssHeight);
     const ps = computePixelScaleExp(input.family, input.cssWidth, input.cssHeight, rh, input.log10Zoom);
     const nested=input.family==="mandelbrot" && chart(input.centerReQ,input.centerImQ,input.log10Zoom);
-    const re=nested?rootR:input.centerReQ, im=nested?rootI:input.centerImQ;
+    const base=nested?origin(input.centerReQ,input.centerImQ):undefined;
+    const re=base?.re??input.centerReQ, im=base?.im??input.centerImQ;
 
     u[U_FAMILY] = famIdx;
     u[U_PALETTE] = palIdx;
@@ -831,8 +832,9 @@ export class SoftspaceBrotPool {
     const cReQ = input.centerReQ + dcReQ;
     const cImQ = input.centerImQ + dcImQ;
     const fracDigits = Math.max(45, Math.ceil(Math.max(0, input.log10Zoom)) + 28);
-    const re = coordinate(true,cReQ,input.log10Zoom,fracDigits,nested);
-    const im = coordinate(false,cImQ,input.log10Zoom,fracDigits,nested);
+    const base=nested?origin(input.centerReQ,input.centerImQ):undefined;
+    const re = coordinate(true,cReQ,input.log10Zoom,fracDigits,nested,base?.re);
+    const im = coordinate(false,cImQ,input.log10Zoom,fracDigits,nested,base?.im);
 
     if (!this.mainEx) {
       return { re, im, iter: 0, escaped: false, smooth: 0 };
