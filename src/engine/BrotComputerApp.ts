@@ -1,4 +1,4 @@
-import {powerKind,powerOrigin,powerAcquire,powerSkip,powerLens} from "./powerMap";
+import {powerKind,powerOrigin,powerAcquire,powerSkip,powerLens,powerLoad,powerDescend,powerWiden} from "./powerMap";
 import {densityOrigin,densityShift,densityOnset,holdDensity} from "./caustic";
 import {acquire} from "./branch";
 import {loadAddress,widen,descend,readCoordinate,returnEntry,opticalOrigin,atRoot,chart,coordinate,origin,onset,rechart,shift} from "./returnMap";
@@ -301,7 +301,10 @@ function admitVisit(v:Uint32Array, r:Uint32Array):boolean {
     return loadAddress(x,y,()=>v,ends)&&(zoom<=256||chart(x,y,zoom));
   }
   const k=powerKind(FAMILY_ORDER[r[53]]);
-  if(k&&zoom>256)return !!powerOrigin(k,wordsToQ736(r,0),wordsToQ736(r,BIG_WORDS),true);
+  if(k&&zoom>208){
+    const x=wordsToQ736(r,0),y=wordsToQ736(r,BIG_WORDS);
+    return powerLoad(x,y,()=>v,ends)&&(zoom<=256||!!powerOrigin(k,x,y,true));
+  }
   return true;
 }
 
@@ -770,7 +773,9 @@ export class BrotComputerApp implements BrotComputerController {
             const point=this.pointAt(a.u,a.v);
             const target=this.family==="mandelbrot" ? (point.log>onset
               ? descend(point.re,point.im,point.log,false,this.signedVisit)
-              : acquire(point.re,point.im,point.log)) : powerAcquire(this.powerKind(),point.re,point.im,point.log);
+              : acquire(point.re,point.im,point.log)) : this.powerKind()&&point.log>onset
+              ? powerDescend(point.re,point.im,point.log,this.signedVisit)
+              : powerAcquire(this.powerKind(),point.re,point.im,point.log);
             d.anchor=target??point;d.resident=false;
             if(target)d.follow=false;
           }
@@ -925,6 +930,8 @@ export class BrotComputerApp implements BrotComputerController {
     this.log10Zoom = readF64(src, 50);
     this.maxIter = src[52] >>> 0;
     this.family = FAMILY_ORDER[src[53] % FAMILY_ORDER.length] ?? "mandelbrot";
+    if(this.powerKind()&&!powerLoad(this.centerReQ,this.centerImQ,this.signedVisit))
+      throw RangeError("missing ship return");
     if(this.family==="mandelbrot"&&!loadAddress(this.centerReQ,this.centerImQ,this.signedVisit))
       throw RangeError("missing signed parent glide");
     this.palette = PALETTE_ORDER[src[54] % PALETTE_ORDER.length] ?? "obsidian_silver";
@@ -1098,6 +1105,7 @@ export class BrotComputerApp implements BrotComputerController {
       if(moving && (params.centerRe!==undefined)!==(params.centerIm!==undefined))
         throw RangeError("a change of chart needs both axes");
       const prior=moving&&params.centerRe===undefined?this.log10Zoom:0;
+      if(this.powerKind()&&!powerLoad(re,im,this.signedVisit))throw RangeError("missing ship return");
       if(this.family==="mandelbrot"&&!loadAddress(re,im,this.signedVisit))
         throw RangeError("missing signed parent glide");
       const local=this.basis(re,im,symbolic?z:prior);
@@ -1107,7 +1115,7 @@ export class BrotComputerApp implements BrotComputerController {
       const next=symbolic?z:Math.min(z,this.precisionLimit({re,im,log:prior}));
       if(local&&!symbolic){
         const point={re,im,log:prior};
-        const back=this.family==="mandelbrot"?widen(point,next,this.signedVisit):point;
+        const back=this.family==="mandelbrot"?widen(point,next,this.signedVisit):this.powerKind()?powerWiden(point,next,this.signedVisit):point;
         if(back!==point){re=back.re;im=back.im;}
         else {
           re=rechart(re,local.re,prior,next,this.lift());
@@ -1227,7 +1235,8 @@ export class BrotComputerApp implements BrotComputerController {
     const branch=a && this.family==="mandelbrot" && (point.log>onset
       ? descend(point.re,point.im,point.log,false,this.signedVisit)
       : point.log+1.25>onset&&this.precisionLimit(point)===onset&&descend(point.re,point.im,point.log,true,this.signedVisit));
-    return {anchor:branch||point,u,v,follow:!branch&&!isMetropolisFamily(this.family)};
+    const ship=a && this.powerKind()&&point.log>onset && powerDescend(point.re,point.im,point.log,this.signedVisit);
+    return {anchor:ship||branch||point,u,v,follow:!ship&&!branch&&!isMetropolisFamily(this.family)};
   }
 
   private pointAt(x: number, y: number) {
@@ -1247,6 +1256,7 @@ export class BrotComputerApp implements BrotComputerController {
     const nextZoom=destination??Math.max(MIN_LOG10_ZOOM,Math.min(this.precisionLimit(anchor),anchor.log+Math.log10(scale)));
     const d=this.dive;
     if(this.family==="mandelbrot")anchor=widen(anchor,nextZoom,this.signedVisit);
+    else if(this.powerKind())anchor=powerWiden(anchor,nextZoom,this.signedVisit);
     const relative=this.basis(anchor.re,anchor.im,anchor.log);
     const root=this.family==="mandelbrot"?atRoot(anchor.re,anchor.im):relative?.re===anchor.re&&relative.im===anchor.im;
     if(destination!==undefined && d &&
@@ -1639,7 +1649,7 @@ export class BrotComputerApp implements BrotComputerController {
     }
     if(d.previousLog===this.log10Zoom&&target===d.targetX)return input;
     const log=v!.ex.br_hold_display(v!.reg,this.computer.untilNextTick());
-    const a=this.family==="mandelbrot"?widen(d.anchor,log):d.anchor;
+    const a=this.family==="mandelbrot"?widen(d.anchor,log):this.powerKind()?powerWiden(d.anchor,log,this.signedVisit):d.anchor;
     const relative=this.basis(a.re,a.im,a.log);
     const [dx,dy]=this.offsetAt(target,d.y,log,!!relative);
     const re=(relative?rechart(a.re,relative.re,a.log,log,this.lift()):a.re)-dx;

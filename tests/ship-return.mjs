@@ -35,7 +35,7 @@ async function open(){
 const finger=(x,y)=>({button:0,pointerId:1,pointerType:'touch',clientX:x*width,clientY:y*height})
 // independent root solve. the derivative here comes from four displacements.
 // each sampled parameter then runs all steps from z0=0.
-const Q=3000n,U=1n<<Q
+const Q=4096n,U=1n<<Q
 const abs=x=>x<0n?-x:x
 function run(n,a,b,solve=false){
  let x=0n,y=0n
@@ -47,13 +47,14 @@ function run(n,a,b,solve=false){
  }
  return n
 }
-function root(p){
- const n=p.prefix,delta=1n<<(Q/2n)
- let a=p.re<<(Q-736n),b=p.im<<(Q-736n)
+function root(p,a=p.re<<(Q-736n),b=p.im<<(Q-736n)){
+ const gain=p.path?.last.e||64
+ const n=p.prefix,delta=1n<<((Q-BigInt(gain))/2n)
+ const x0=a,y0=b
  const f=(x,y)=>run(n,x,y,true)
- for(let j=0;j<5;j++){
+ for(let j=0;j<6;j++){
    const [u,v]=f(a,b)
-   if(abs(u)+abs(v)<1n<<380n)break
+   if(abs(u)+abs(v)<1n<<BigInt(gain+20))break
    const [xx,xy]=f(a+delta,b),[yx,yy]=f(a,b+delta)
    const [rx,ry]=f(a-delta,b),[sx,sy]=f(a,b-delta)
    const A=xx-rx,C=xy-ry,B=yx-sx,D=yy-sy
@@ -61,7 +62,12 @@ function root(p){
    a-=2n*delta*(D*u-B*v)/det;b-=2n*delta*(A*v-C*u)/det
  }
  const [u,v]=f(a,b),err=Number(Q)-(abs(u)+abs(v)).toString(2).length
- assert(err>Number(Q)-600)
+ assert(err>Number(Q)-gain-100)
+ if(p.path){
+  const precision=Number(Q)-(abs(a-x0)+abs(b-y0)).toString(2).length-p.path.depth
+  assert(precision>=146)
+  return {a,b,err}
+ }
  const round=x=>(x+(1n<<(Q-737n)))>>(Q-736n)
  assert.equal(round(a),p.re);assert.equal(round(b),p.im)
  return {a,b,err}
@@ -85,7 +91,7 @@ function read(a,pts){
  assert(ptr)
  const lens=new Float32Array(m.memory.buffer,ptr,128),cmd=new Uint32Array(m.memory.buffer,ptr+512,27)
  if(a.log10Zoom>208){
-   assert.equal(cmd[0],0)
+   assert.equal(cmd[0],u[49]?1:0)
    assert.equal(lens[116],1)
    assert.equal(lens[20]+u[55],u[60]+u[28])
    assert.equal(lens[8]+u[55],a.getSnapshot().maxIter)
@@ -160,7 +166,60 @@ function replay(b){
 replay(a)
 a.saveEntry();assert(history.state?.aqBrot1)
 a.dispose();performance.timeOrigin++
-const b=await open()
+let b=await open()
 replay(b)
-b.dispose()
 console.log('ship',steps,'signed dates, 80 direct orbits, cold replay',picture)
+
+// grip the selected fold again away from its old centre. some presses end
+// inside the approach and the last two pass the inline address capacity.
+let u=d.targetX,v=d.y,total=0
+for(const [goal,px] of [[721,0],[749,55],[790,-37],[817,48],[828,-60],[841,44],[857,-62],[875,52],[906,-32]]){
+ const c=b.computer
+ c.due=()=>1;c.advance=()=>true;c.untilNextTick=()=>0
+ const press=dy=>finger(u+px/width,v-dy/height)
+ const down=press(0),move=press(145)
+ b.onPointerDown(down);b.tap.t-=500;b.advanceDue();b.onPointerMove(move)
+ const dive=b.dive
+ const stepInto=()=>{
+   const r=caps.powerOrigin(-2,dive.anchor.re,dive.anchor.im,true)
+   if(!r||r.re===p.re&&r.im===p.im)return
+   const e=r.path.exits[0],s=Q-640n-BigInt(e.depth)
+   assert.equal(e.re,p.re);assert.equal(e.im,p.im)
+   ref=root(r,ref.a+(e.u<<s),ref.b+(e.v<<s))
+   p=r
+ }
+ stepInto()
+ u=dive.targetX;v=dive.y
+ const pts=[[0,0],[1,0],[0,-2],[13,-7],[0,5]].map(([x,y])=>[x+Math.floor(u*b.backingW),y+Math.floor(v*b.backingH)])
+ const check=()=>{
+   const {u,got}=read(b,pts)
+   assert.deepEqual(got,pts.map(([x,y])=>sample(b,p,ref,x,y,u)))
+   assert.equal(b.visit.ex.memory.buffer.byteLength,bytes)
+   total+=pts.length
+   return got
+ }
+ let held
+ for(let i=0;i<540&&b.log10Zoom<goal;i++){
+   const gliding=!dive.follow
+   b.advanceDue();stepInto()
+   const here=b.pointAt(u,v)
+   if(!dive.follow){assert.equal(here.re,p.re);assert.equal(here.im,p.im)}
+   if(gliding){
+     held??=b.retainedHistoryBytes
+     assert.equal(b.retainedHistoryBytes,held)
+   }
+   if(i===0||i===70||i===215)check()
+ }
+ assert(b.log10Zoom>=goal&&!dive.follow)
+ b.onPointerUp(move)
+ const state=b.curState.slice(),n=b.simStep-begin
+ const got=check(),picture=rgba(b,pts[0])
+ b.saveEntry();b.dispose();performance.timeOrigin++
+ b=await open();assert.deepEqual(b.curState,state)
+ b.stepExact(-n);assert.deepEqual(b.curState,before)
+ b.stepExact(n);assert.deepEqual(b.curState,state)
+ assert.deepEqual(read(b,pts).got,got)
+ assert.deepEqual(rgba(b,pts[0]),picture)
+}
+console.log('regrips',total,'direct orbits, cold replay at',b.log10Zoom)
+b.dispose()

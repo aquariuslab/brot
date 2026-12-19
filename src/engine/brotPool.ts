@@ -797,8 +797,8 @@ export class SoftspaceBrotPool {
         prior[2]===im && prior[3]===bound && prior[4]===jr && prior[5]===ji ? prior :
         [famIdx,re,im,bound,jr,ji] as const;
       const tangent=input.family==="burning_ship" || input.family==="multibrot" || input.family==="tricorn";
-      const bridge=nested && isChild(base) && u[63]>2 ? base.head.orbit : undefined;
-      const needed=tail?1:nested?(bridge?bridge.length/4:9):Math.min(REF_MAX_LEN*(tangent && this.optics.available?2:1),u[U_MAX_ITER]);
+      const bridge=tail&&u[49]?tail.path?.orbit:nested && isChild(base) && u[63]>2 ? base.head.orbit : undefined;
+      const needed=tail?(bridge?bridge.length/4:1):nested?(bridge?bridge.length/4:9):Math.min(REF_MAX_LEN*(tangent && this.optics.available?2:1),u[U_MAX_ITER]);
       // A rewind can restore a lower iteration limit inside the same
       // octave. A longer reference must not start that frame past its limit.
       if (key !== this.refCacheKey || needed < this.refOrbitLenVal ||
@@ -1500,7 +1500,7 @@ export class SoftspaceBrotPool {
     // let structured clone serialize the entire vessel backing store.
     const sendRef =
       (dirtyMask & DIRTY_REF_BLA) !== 0 && this.refOrbitLenVal > 0
-        ? this.refOrbit.slice(0, this.refOrbitLenVal * 2)
+        ? this.refOrbit.slice(0, this.refOrbitLenVal * (this.uniforms[63]===-1&&this.uniforms[49]?4:2))
         : null;
     const sendBla =
       (dirtyMask & DIRTY_REF_BLA) !== 0 && this.blaNodesVal > 0

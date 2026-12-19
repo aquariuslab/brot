@@ -903,6 +903,9 @@ static int tangent_family(int family){
     (void)family;return 0;
 #endif
 }
+#ifdef __wasm__
+static void ship_words(float *dst,double hi,double lo,double scale);
+#endif
 BROT_EXPORT uint32_t ss_brot_build_ref_bla(int32_t family, int32_t max_iter) {
     if (max_iter < 1) max_iter = 1;
     int reserve=BROT_REF_MAX_LEN*(1+tangent_family(family));
@@ -910,16 +913,25 @@ BROT_EXPORT uint32_t ss_brot_build_ref_bla(int32_t family, int32_t max_iter) {
 
     int32_t ref_len = 0;
     if(g_uniforms[63]==-1. && family==3){
-        g_ref_orbit[0]=g_uniforms[43];g_ref_orbit[1]=g_uniforms[44];
+        const int len=g_uniforms[49]>0. && max_iter>1 && max_iter<=BROT_REF_MAX_LEN/5?max_iter:1;
+        if(len==1){g_ref_orbit[0]=g_uniforms[43];g_ref_orbit[1]=g_uniforms[44];}
 #ifdef __wasm__
         if(!lane_addr){
             known_len=known_run=packed_cached=orbit_prefix=0;
-            optical_orbit[0]=(float)g_ref_orbit[0];optical_orbit[1]=(float)g_ref_orbit[1];
+            // The finite approach, once per new address. Five RGBA
+            // samples carry both float limbs and the radix-8192 guard.
+            for(int i=0;i<len;i++)for(int j=0;j<2;j++){
+                const int k=2*i+j;
+                double x=g_ref_orbit[k],lo=len>1?g_ref_orbit[2*len+k]:g_uniforms[45+j];
+                float *p=optical_orbit+20*i;
+                p[j]=(float)x;p[2+j]=(float)((x-p[j])+lo);
+                ship_words(p+4+8*j,x,lo,1.);
+            }
         }
 #endif
-        g_ref_len=1;g_uniforms[U_REF_LEN]=1.;
+        g_ref_len=len;g_uniforms[U_REF_LEN]=len;
         g_uniforms[U_BLA_NODES]=g_uniforms[U_BLA_LEVELS]=0.;
-        return 1;
+        return len;
     }
     const int tail=family==0 && max_iter==9 && g_uniforms[63]==2.;
 #ifdef __wasm__
@@ -1803,6 +1815,7 @@ static EvalResult eval_burning_ship_perturb(double dx_m, double dy_m, double ps_
         dy=p_add(p_mul((Pair){jyx,u[40]*k},x),p_mul((Pair){jyy,u[42]*k},y));
         dr=dx.hi;di=dy.hi;
         pscale=dcr=dci=0.;c_re0=u[4];c_im0=u[5];
+        if(ref_len>1)ref_idx=(int)u[49]-1;
     }
     for (int32_t n = 0; n < max_iter; ++n) {
         double X = g_ref_orbit[ref_idx * 2];
@@ -1861,7 +1874,9 @@ static EvalResult eval_burning_ship_perturb(double dx_m, double dy_m, double ps_
         jxx = njxx; jxy = njxy; jyx = njyx; jyy = njyy;
 
         if(fixed){
-            Pair a={X,g_uniforms[45]},b={Y,g_uniforms[46]};
+            const double *lo=ref_len>1?g_ref_orbit+2*(ref_len+ref_idx):g_uniforms+45;
+            Pair a={X,lo[0]},b={Y,lo[1]};
+            if(ref_idx+1<ref_len)ref_idx++;
             Pair u=ship_fold(a,dx),v=ship_fold(b,dy);
             if(X<0.)a=(Pair){-a.hi,-a.lo};
             if(Y<0.)b=(Pair){-b.hi,-b.lo};
@@ -5338,17 +5353,62 @@ static void ship_words(float *dst,double hi,double lo,double scale){
         x.hi*=8192.;x.lo*=8192.;
     }
 }
+// In one quadrant write the offset as w + A*w² + B*w³ + O(w⁴), with w the
+// transported linear displacement. If the quadrant reverses orientation,
+// conjugate w and A before applying the complex multiplier. At radius
+// below 2^-36 the first omitted relative term has order 2^-108.
 static void ship_guard(const double *u,double start){
     double radius=u[2]+u[3]+ss_fabs(u[61])+ss_fabs(u[62]);
     int k=0;
     while(radius>8192.){k++;radius*=.5;}
-    int blocks=(-(int)u[50]-k)/13;
-    double scale=ss_ldexp(1.,(int)u[50]+k+blocks*13),unit=ss_ldexp(1.,-k);
+    const double unit=ss_ldexp(1.,-k);
     for(int j=0;j<2;j++){
         ship_words(plate.lens+32+8*j,u[43+j],u[45+j],1.);
         ship_words(plate.lens+48+8*j,u[61+j],u[47+j],unit);
     }
-    for(int j=0;j<4;j++)ship_words(plate.lens+64+8*j,u[56+j],u[39+j],scale);
+    int blocks=(-(int)u[50]-k)/13;
+    plate.lens[109]=0;
+    const Pair a={2.*u[43],2.*u[45]},b={2.*u[44],2.*u[46]};
+    double norm=a.hi*a.hi+b.hi*b.hi;
+    if(g_ref_len==1 && norm>4. && norm<16.-1.e-8 && ss_fabs(a.hi)>1.e-8 && ss_fabs(b.hi)>1.e-8 && blocks>5){
+        int sign=a.hi*b.hi<0.?-1:1;
+        double speed=ss_sqrt(norm),ir=a.hi/norm,ii=-sign*b.hi/norm,ar=0.,ai=0.;
+        double br=0.,bi=0.,scale=ss_ldexp(1.,(int)u[50]+k+39),bound=0.;
+        Pair t[4];
+        for(int j=0;j<4;j++){
+            t[j]=(Pair){u[56+j]*scale,u[39+j]*scale};
+            bound+=ss_fabs(t[j].hi)*radius;
+        }
+        for(int n=0;n<96 && speed*bound<8.;n++){
+            for(int j=0;j<4;j+=2){
+                Pair x=t[j],y=t[j+1];
+                t[j]=p_add(p_mul(a,x),p_mul((Pair){-b.hi,-b.lo},y));
+                Pair v=p_add(p_mul(a,y),p_mul(b,x));
+                t[j+1]=(Pair){sign*v.hi,sign*v.lo};
+            }
+            // B'=(B+2A/L)/L². Reflect A and B on the reversed branch.
+            double c=br+2.*(ar*ir-sign*ai*ii),d=sign*bi+2.*(ar*ii+sign*ai*ir);
+            br=c*(ir*ir-ii*ii)-2.*d*ir*ii;
+            bi=d*(ir*ir-ii*ii)+2.*c*ir*ii;
+            double x=ar+ir,y=sign*ai+ii;
+            ar=x*ir-y*ii;ai=x*ii+y*ir;
+            bound*=speed;start++;
+        }
+        for(int j=0;j<4;j++)ship_words(plate.lens+64+8*j,t[j].hi,t[j].lo,1.);
+        float word[8];
+        ship_words(word,ar,0.,1.);
+        for(int j=0;j<4;j++)plate.lens[105+j]=word[1+j];
+        ship_words(word,ai,0.,1.);
+        for(int j=0;j<4;j++)plate.lens[121+j]=word[1+j];
+        ship_words(word,br,0.,1.);
+        plate.lens[22]=word[1];plate.lens[23]=word[2];
+        ship_words(word,bi,0.,1.);
+        plate.lens[126]=word[1];plate.lens[127]=word[2];
+        blocks=3;plate.lens[109]=1;
+    }else{
+        const double scale=ss_ldexp(1.,(int)u[50]+k+blocks*13);
+        for(int j=0;j<4;j++)ship_words(plate.lens+64+8*j,u[56+j],u[39+j],scale);
+    }
     plate.lens[102]=(float)blocks;
     plate.lens[103]=(float)unit;
     plate.lens[104]=(float)start;
@@ -5602,6 +5662,12 @@ BROT_EXPORT OpticalCommand *ss_plate_prepare(void) {
             for(int j=0;j<2;j++){
                 float hi=(float)u[43+j];
                 plate.lens[96+j]=hi;plate.lens[98+j]=(float)(u[43+j]-hi);
+            }
+            if(g_ref_len>1){
+                plate.lens[117]=(float)(start-u[49]+1.);
+                plate.unchanged=0;plate.active=5*g_ref_len;
+                bind_plane(optical_orbit,256,(5*g_ref_len+255)/256,1,4,0);
+                return &plate;
             }
             plate.unchanged=plate.active=0;
             return &plate;

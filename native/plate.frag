@@ -538,6 +538,8 @@ Ship shipPosition(Ship x,float p){
   float a=floor(p),b=(p-a)*8192.,c=floor(b);
   return shipCarry(x.a+ivec4(a,c,(b-c)*8192.,0.),x.b);
 }
+vec4 shipSample(int i){return texelFetch(plane0,ivec2(i&255,i>>8),0);}
+Ship shipSampleWord(int i){return Ship(ivec4(shipSample(i)),ivec4(shipSample(i+1)));}
 int shipGuard(vec2 pos,int limit,out vec2 z,out vec2 dz,out vec2 dy){
   Ship r=shipRead(8),s=shipRead(10);
   Ship x=shipPosition(shipRead(12),pos.x*u[25].w);
@@ -547,17 +549,45 @@ int shipGuard(vec2 pos,int limit,out vec2 z,out vec2 dz,out vec2 dy){
   int e=int(u[25].z);
   ivec2 side=ivec2(sign(u[24].xy));
   dz=u[6].xy*exp2(u[5].y);dy=u[6].zw*exp2(u[5].y);
+  if(u[27].y>0.){
+    Ship a=Ship(ivec4(0,u[5].zw,0),ivec4(0));
+    Ship b=Ship(ivec4(0,u[31].zw,0),ivec4(0));
+    // w + (A + B*w)*w², with three radix blocks in the initial scale.
+    for(int j=0;j<3;j++){
+      Ship p=shipMul(a,dx),q=shipMul(b,di);
+      Ship t=shipMul(shipSum(a,b),shipSum(dx,di));
+      a=shipCarry(p.a-q.a,p.b-q.b);
+      b=shipCarry(t.a-p.a-q.a,t.b-p.b-q.b);
+      if(j==0){
+        a=shipAdd(shipDown(a,3),Ship(ivec4(0,u[26].yzw),ivec4(u[27].x,0,0,0)));
+        b=shipAdd(shipDown(b,3),Ship(ivec4(0,u[30].yzw),ivec4(u[31].x,0,0,0)));
+      }
+    }
+    dx=shipAdd(dx,shipDown(a,3));di=shipAdd(di,shipDown(b,3));
+    float gain=u[25].w/549755813888.;
+    dz=gain*vec2(shipValue(shipRead(16)),shipValue(shipRead(18)));
+    dy=gain*vec2(shipValue(shipRead(20)),shipValue(shipRead(22)));
+  }
   int i=int(u[26].x);
   // Carry only the two outputs. Balanced radix digits keep even the
   // three-product complex multiply inside a signed 32-bit accumulator.
   int orient=side.x*side.y;
+  Ship cr=shipAdd(r,shipSign(shipMul(shipSum(r,s),shipSub(r,s)),-1));
+  Ship ci=shipAdd(s,shipSign(shipMul(r,s),-2*orient));
+  vec2 fixedPoint=u[24].xy;
   for(;e>0 && i<limit;i++){
+    if(u[4].w>1.5){
+      int at=5*min(i-int(u[29].y),int(u[4].w)-1);
+      r=shipSampleWord(at+1);s=shipSampleWord(at+3);
+      fixedPoint=shipSample(at).xy;
+      side=ivec2(sign(fixedPoint));orient=side.x*side.y;
+    }
     if(max(abs(dx.a.x),abs(di.a.x))>=512){
       dx=shipDown(dx,1);di=shipDown(di,1);e--;
       if(e==0)break;
     }
     Ship q=shipDown(dx,e),w=shipDown(di,e);
-    z=u[24].xy+vec2(shipValue(q),shipValue(w));
+    z=fixedPoint+vec2(shipValue(q),shipValue(w));
     if(dot(z,z)>4.)return i;
     if(any(notEqual(ivec2(sign(z)),side)))break;
     if(i>=int(u[5].x)){
@@ -569,11 +599,7 @@ int shipGuard(vec2 pos,int limit,out vec2 z,out vec2 dz,out vec2 dy){
     dx=shipCarry(a.a-b.a,a.b-b.b);
     di=shipCarry(orient*(c.a-a.a-b.a),orient*(c.b-a.b-b.b));
   }
-  // At the first fold or the last block the true orbit fits directly.
-  // Its parameter is the difference between the fixed image and its
-  // square. Keep all seven fractional limbs to the first escape.
-  Ship cr=shipAdd(r,shipSign(shipMul(shipSum(r,s),shipSub(r,s)),-1));
-  Ship ci=shipAdd(s,shipSign(shipMul(r,s),-2*orient));
+  // Continue with the original parameter after leaving the reference.
   x=shipAdd(r,shipDown(dx,e));y=shipAdd(s,shipDown(di,e));
   for(;i<limit;i++){
     z=vec2(shipValue(x),shipValue(y));
@@ -617,6 +643,10 @@ void main(){
     dz=k*a.xy;dy=k*b.xy;exponent=0.;
     bool refineShip=false;
     for(i=int(u[5].x);i<limit;i++){
+      if(u[4].w>1.5){
+        r=shipSample(5*min(i-int(u[29].y),int(u[4].w)-1));
+        s=sign(r.xy);
+      }
       z=add2(r,delta).xy;
       if(dot(z,z)>4.)break;
       vec2 h=sign(z);
