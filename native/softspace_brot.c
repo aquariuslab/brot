@@ -461,7 +461,10 @@ static double big_to_double(const BigFix *a) {
 #ifdef __wasm__
 // Keep the residual of each component for the optical series. Reading
 // a rounded reference 1,600 times can lose the final branch at a cusp.
-static double ref_lo[2*BROT_REF_MAX_LEN];
+// A polynomial disk needs the residual words. A two-column tangent
+// uses no residual bank, so the same words continue its reference.
+static double visit_orbit[4*BROT_REF_MAX_LEN];
+#define ref_lo (visit_orbit+2*BROT_REF_MAX_LEN)
 static float optical_orbit[4*BROT_REF_MAX_LEN];
 static uint32_t orbit_prefix;
 /* A larger Mandelbrot reference is still the exact prefix for a lower
@@ -497,7 +500,9 @@ static double big_tail(const BigFix *a, double hi) {
 static double   g_uniforms[BROT_UNIFORM_SLOTS];
 static uint32_t g_center_re[BROT_BIG_WORDS];
 static uint32_t g_center_im[BROT_BIG_WORDS];
+#ifndef __wasm__
 static double   g_ref_orbit[BROT_REF_MAX_LEN * 2];
+#endif
 static BlaNode  g_bla_nodes[BROT_BLA_MAX_NODES];
 static int32_t  g_bla_level_off[BROT_BLA_LEVELS];
 static int32_t  g_bla_level_cnt[BROT_BLA_LEVELS];
@@ -643,7 +648,7 @@ BROT_EXPORT uint32_t br_lane_field(uint32_t slot,uint32_t start,uint32_t n,uint3
 #define g_uniforms (*(lane_addr ? &br_private->uniforms : &g_uniforms))
 #define g_center_re (*(lane_addr ? &br_private->center_re : &g_center_re))
 #define g_center_im (*(lane_addr ? &br_private->center_im : &g_center_im))
-#define g_ref_orbit (*(lane_addr ? &br_private->ref_orbit : &g_ref_orbit))
+#define g_ref_orbit (lane_addr ? br_private->ref_orbit : visit_orbit)
 #define g_bla_nodes (*(lane_addr ? &br_private->bla_nodes : &g_bla_nodes))
 #define g_bla_level_off (*(lane_addr ? &br_private->bla_level_off : &g_bla_level_off))
 #define g_bla_level_cnt (*(lane_addr ? &br_private->bla_level_cnt : &g_bla_level_cnt))
@@ -789,9 +794,9 @@ BROT_EXPORT uint32_t  ss_brot_metro_last_accepted(void) { return g_metro_last_ac
 
 BROT_EXPORT uint32_t ss_brot_working_slab_bytes(void) {
     return (uint32_t)(sizeof(g_uniforms) + sizeof(g_center_re) + sizeof(g_center_im) +
-                      sizeof(g_ref_orbit) + sizeof(g_bla_nodes)
+                      2*BROT_REF_MAX_LEN*sizeof(double) + sizeof(g_bla_nodes)
 #ifdef __wasm__
-                      + sizeof(ref_lo) + sizeof(optical_orbit) + sizeof(orbit_prefix) + 2*sizeof(uint32_t)
+                      + 2*BROT_REF_MAX_LEN*sizeof(double) + sizeof(optical_orbit) + sizeof(orbit_prefix) + 2*sizeof(uint32_t)
 #endif
                       );
 }
@@ -877,9 +882,17 @@ static void julia_seed(BigFix *zr,BigFix *zi,BigFix *cr,BigFix *ci) {
     *ci=probe_coordinate(zero,g_uniforms[U_JULIA_IM],0);
 }
 
+static int tangent_family(int family){
+#ifdef __wasm__
+    return !lane_addr && (family==BROT_FAM_TRICORN || family==BROT_FAM_MULTIBROT || family==BROT_FAM_BURNING_SHIP);
+#else
+    (void)family;return 0;
+#endif
+}
 BROT_EXPORT uint32_t ss_brot_build_ref_bla(int32_t family, int32_t max_iter) {
     if (max_iter < 1) max_iter = 1;
-    if (max_iter > BROT_REF_MAX_LEN) max_iter = BROT_REF_MAX_LEN;
+    int reserve=BROT_REF_MAX_LEN*(1+tangent_family(family));
+    if (max_iter > reserve) max_iter = reserve;
 
     int32_t ref_len = 0;
     const int tail=family==0 && max_iter==9 && g_uniforms[63]==2.;
@@ -945,9 +958,13 @@ BROT_EXPORT uint32_t ss_brot_build_ref_bla(int32_t family, int32_t max_iter) {
         g_ref_orbit[n * 2]     = dr;
         g_ref_orbit[n * 2 + 1] = di;
 #ifdef __wasm__
-        br_offer_orbit((uint32_t)n,dr,di);
-        ref_lo[2*n]=tail&&n>=7?g_uniforms[pair+2]:big_tail(&zr,dr);
-        ref_lo[2*n+1]=tail&&n>=7?g_uniforms[pair+3]:big_tail(&zi,di);
+        if(tangent_family(family)){
+            optical_orbit[2*n]=(float)dr;optical_orbit[2*n+1]=(float)di;
+        }else{
+            br_offer_orbit((uint32_t)n,dr,di);
+            ref_lo[2*n]=tail&&n>=7?g_uniforms[pair+2]:big_tail(&zr,dr);
+            ref_lo[2*n+1]=tail&&n>=7?g_uniforms[pair+3]:big_tail(&zi,di);
+        }
 #endif
         ref_len = n + 1;
         if (dr * dr + di * di > 4.0) {
@@ -965,12 +982,23 @@ BROT_EXPORT uint32_t ss_brot_build_ref_bla(int32_t family, int32_t max_iter) {
             big_add(&zr, &tmp, &cr);
             big_add(&zi, &zri, &ci);
         } else {
+            // All parameter planes start on the same critical point.
+            // Carry this family's true reference through every limb.
+            if(family==BROT_FAM_TRICORN)zi.sign^=1;
             /* Mandelbrot z_{n+1} = z_n^2 + c */
             big_mul(&zr2, &zr, &zr);
             big_mul(&zi2, &zi, &zi);
             big_mul(&zri, &zr, &zi);
             big_shl1(&zri);
             big_sub(&tmp, &zr2, &zi2);
+            if(family==BROT_FAM_MULTIBROT){
+                for(int k=2;k<(g_uniforms[U_POWER]==4.?4:3);k++){
+                    BigFix ac,bd,ad,bc;
+                    big_mul(&ac,&tmp,&zr);big_mul(&bd,&zri,&zi);
+                    big_mul(&ad,&tmp,&zi);big_mul(&bc,&zri,&zr);
+                    big_sub(&tmp,&ac,&bd);big_add(&zri,&ad,&bc);
+                }
+            }
             big_add(&zr, &tmp, &cr);
             big_add(&zi, &zri, &ci);
         }
@@ -1090,7 +1118,8 @@ static void prepare_scene(int *interior) {
 #endif
     g_ref_len = (int32_t)g_uniforms[U_REF_LEN];
     if (g_ref_len < 0) g_ref_len = 0;
-    if (g_ref_len > BROT_REF_MAX_LEN) g_ref_len = BROT_REF_MAX_LEN;
+    int reserve=BROT_REF_MAX_LEN*(1+tangent_family((int)g_uniforms[U_FAMILY]));
+    if (g_ref_len > reserve) g_ref_len=reserve;
     if ((int32_t)g_uniforms[U_FAMILY] == BROT_FAM_MANDELBROT && g_ref_len >= BROT_BLA_MIN_STEP &&
         g_uniforms[U_BLA_NODES] > 0.5) {
         rebuild_bla_table_offsets(g_ref_len);
@@ -1118,7 +1147,7 @@ static void prepare_scene(int *interior) {
         g_frame_nu_span = 40.0;
         return;
     }
-    if (fam == BROT_FAM_NEBULABROT || fam == BROT_FAM_BUDDHABROT || fam == BROT_FAM_NEWTON || W < 16 || H < 16) {
+    if (fam == BROT_FAM_NEBULABROT || fam == BROT_FAM_BUDDHABROT || W < 16 || H < 16) {
         g_frame_nu0 = 4.0;
         g_frame_nu_span = 40.0;
         return;
@@ -1990,8 +2019,83 @@ static EvalResult eval_multibrot(double cr, double ci, double pixel_scale, int32
     return res;
 }
 
+static EvalResult power_orbit(double px,double py,double unit,int degree,int limit){
+    EvalResult e={limit,0,0.,0.,0.,0.,0};
+    double dr=0.,di=0.,xx=0.,xy=0.,yx=0.,yy=0.;
+    int j=0,conjugate=degree==2;
+    for(int i=0;i<limit;i++){
+        double r=g_ref_orbit[2*j],s=g_ref_orbit[2*j+1];
+        double x=r+dr,y=s+di,rr=x*x+y*y;
+        if(rr>4.){
+            double a=x*xx+y*xy,b=x*yx+y*yy,l=.5*ss_log(rr);
+            double norm=ss_max(ss_fabs(a),ss_fabs(b));
+            if(norm>0.){
+                a/=norm;b/=norm;
+                double m=ss_sqrt(a*a+b*b);
+                e.nx=a/m;e.ny=b/m;e.d_px=l*rr/(norm*m);
+            }else e.d_px=1000.;
+            e.smooth=i+1.-ss_log(l)/ss_log(degree); e.escaped=1;e.iter=i;
+            return e;
+        }
+        if(j+1>=g_ref_len || rr<dr*dr+di*di){
+            j=0;r=s=0.;dr=x;di=y;e.rebases++;
+        }
+        if(conjugate){s=-s;di=-di;y=-y;xy=-xy;yy=-yy;}
+        double a=x+r,b=y+s;
+        double pr=x,pi=y,fr=r,fi=s;
+        for(int k=2;k<degree;k++){
+            double c=pr*x-pi*y;pi=pr*y+pi*x;pr=c;
+            c=fr*r-fi*s;fi=fr*s+fi*r;fr=c;
+            c=a*x-b*y+fr;b=a*y+b*x+fi;a=c;
+        }
+        double t=degree*(pr*xx-pi*xy)+unit;
+        xy=degree*(pr*xy+pi*xx);xx=t;
+        t=degree*(pr*yx-pi*yy);
+        yy=degree*(pr*yy+pi*yx)+unit;yx=t;
+        t=a*dr-b*di+unit*px;di=a*di+b*dr+unit*py;dr=t;
+        if(g_ref_len>1)j++;
+        else{dr+=g_uniforms[U_CENTER_RE];di+=g_uniforms[U_CENTER_IM];}
+    }
+    return e;
+}
+
+#ifdef __wasm__
+BROT_EXPORT int br_rational(int count){
+    if(count<0 || count>BROT_REF_MAX_LEN)return 0;
+    packed_cached=known_len=known_run=0;
+    orbit_prefix=0;
+    for(int i=0;i<count;i++)br_offer_orbit(i,g_ref_orbit[2*i],g_ref_orbit[2*i+1]);
+    g_uniforms[U_BLA_NODES]=g_uniforms[U_BLA_LEVELS]=0.;
+    g_ref_len=count;
+    return count;
+}
+#endif
+// For F(z) = ((d-1)z + z^(1-d))/d, compute the divided difference
+// directly. The expression remains defined when z and the reference agree.
+static int rational_delta(double *zr,double *zi,double px,double py,int deg,int nova){
+    double unit=ss_ldexp(g_uniforms[U_PSCALE_MANT],(int)g_uniforms[U_PSCALE_EXP]);
+    double dx=px*unit,dy=py*unit,dr=nova?0.:dx,di=nova?0.:dy;
+    for(int j=0;j<g_ref_len;j++){
+        double r=g_ref_orbit[2*j],s=g_ref_orbit[2*j+1],x=r+dr,y=s+di;
+        *zr=x;*zi=y;
+        if(j+1==g_ref_len || ss_fabs(dr)+ss_fabs(di)>.001)return j;
+        double ar=r*r-s*s,ai=2*r*s,br=x*x-y*y,bi=2*x*y;
+        double den=ar*ar+ai*ai,m=br*br+bi*bi;
+        if(den<1.e-32 || m<1.e-32)return j;
+        ar/=den;ai/=-den;br/=m;bi/=-m;
+        double p=ar*br-ai*bi,q=ar*bi+ai*br;
+        if(deg==5){
+            double t=p*(ar+br)-q*(ai+bi);
+            q=p*(ai+bi)+q*(ar+br);p=t;
+        }
+        double a=(deg-1.-p*(r+x)+q*(s+y))/deg,b=-(q*(r+x)+p*(s+y))/deg;
+        double t=a*dr-b*di+(nova?dx:0.);
+        di=a*di+b*dr+(nova?dy:0.);dr=t;
+    }
+    return 0;
+}
 static uint32_t eval_shade_newton(
-    double x0, double y0, int32_t deg, int32_t is_nova, int32_t max_iter,
+    double px,double py,double x0, double y0, int32_t deg, int32_t is_nova, int32_t max_iter,
     int32_t palette, double exposure, double phase, EvalResult *out_res
 ) {
     double zr = is_nova ? 1.0 : x0;
@@ -2002,7 +2106,8 @@ static uint32_t eval_shade_newton(
     int32_t n = 0;
     int32_t conv = 0;
 
-    for (n = 0; n < max_iter; ++n) {
+    if(g_uniforms[U_USE_PERTURB] && g_ref_len)n=rational_delta(&zr,&zi,px,py,deg,is_nova);
+    for (; n < max_iter; ++n) {
         /* Compute z^(deg-1) and z^deg */
         double pr = zr, pi = zi; /* z^1 */
         int32_t d_m1 = (deg == 5) ? 4 : 2;
@@ -2029,21 +2134,22 @@ static uint32_t eval_shade_newton(
         if (step2 < 1e-12) {
             conv = 1;
             double s_cur = ss_sqrt(step2);
-            double ratio = ss_clamp(ss_log(1e-6 / ss_max(s_cur, 1e-15)) /
-                                    ss_max(0.1, ss_log(1e-6 / ss_max(prev_step, 1e-14))), 0.0, 1.0);
-            double smooth = (double)n + 1.0 - ratio;
+            double a=ss_log(ss_max(1.,-ss_log(ss_max(prev_step,1.e-17))));
+            double level=ss_log(ss_max(1.,-ss_log(ss_max(s_cur,1.e-17))));
+            double smooth=n+ss_clamp((2.625791914476011-a)/ss_max(1.e-5,level-a),0.,1.);
             if (out_res) {
                 out_res->iter = n;
                 out_res->escaped = 1;
                 out_res->smooth = smooth;
                 out_res->d_px = 0.0;
+                out_res->nx=nzr; out_res->ny=nzi;
             }
             /* Map convergence boundary ridges cleanly onto #000000 obsidian!
              * Fast convergence (deep basin interior) -> dark obsidian; slow convergence
              * (fractal Julia boundary between roots) -> gleaming crystalline silver/amber ridges. */
             double root_ang = ss_atan2(zi, zr);
             double basin = 0.5 + 0.5 * ss_cos(root_ang + phase);
-            double edge = ss_clamp((smooth - 4.0) / 26.0, 0.0, 1.8);
+            double edge = ss_clamp((smooth - g_frame_nu0+2.) / 26.0, 0.0, 1.8);
             double fil  = ss_pow(edge, 1.45) * ss_max(0.25, exposure);
             double rib  = 0.5 + 0.5 * ss_cos(smooth * 0.85);
             double r, g, b;
@@ -2335,7 +2441,7 @@ BROT_EXPORT uint32_t ss_brot_render_rows(int32_t y0, int32_t y1, uint32_t *rgba_
                 EvalResult e = eval_julia(cr, ci, julia_re, julia_im, pscale, max_iter,dx_px,dy_px,use_pert);
                 if (e.escaped) col = shade_escape_pixel(palette, e.d_px, e.smooth, e.nx, e.ny, exposure, phase);
             } else if (family == BROT_FAM_TRICORN) {
-                EvalResult e0 = eval_tricorn(cr, ci, pscale, max_iter);
+                EvalResult e0 = use_pert ? power_orbit(dx_px,dy_px,pscale,2,max_iter) : eval_tricorn(cr, ci, pscale, max_iter);
                 if (ssaa > 1 && (!e0.escaped || e0.d_px < 4.5)) {
                     double sr = 0.0, sg = 0.0, sb = 0.0;
                     double inv_n = 1.0 / (double)(ssaa * ssaa);
@@ -2345,7 +2451,7 @@ BROT_EXPORT uint32_t ss_brot_render_rows(int32_t y0, int32_t y1, uint32_t *rgba_
                         double oy = start + (double)sy * step;
                         for (int32_t sx = 0; sx < ssaa; ++sx) {
                             double ox = start + (double)sx * step;
-                            EvalResult es = eval_tricorn(cr + ox * pscale, ci - oy * pscale, pscale, max_iter);
+                            EvalResult es = use_pert ? power_orbit(dx_px+ox,dy_px-oy,pscale,2,max_iter) : eval_tricorn(cr + ox * pscale, ci - oy * pscale, pscale, max_iter);
                             if (es.escaped) {
                                 double lr, lg, lb;
                                 shade_escape_linear(family, palette, es.d_px, es.smooth, es.nx, es.ny, exposure, phase, &lr, &lg, &lb);
@@ -2359,7 +2465,7 @@ BROT_EXPORT uint32_t ss_brot_render_rows(int32_t y0, int32_t y1, uint32_t *rgba_
                     col = shade_escape_pixel(palette, e0.d_px, e0.smooth, e0.nx, e0.ny, exposure, phase);
                 }
             } else if (family == BROT_FAM_MULTIBROT) {
-                EvalResult e0 = eval_multibrot(cr, ci, pscale, power, max_iter);
+                EvalResult e0 = use_pert ? power_orbit(dx_px,dy_px,pscale,power,max_iter) : eval_multibrot(cr, ci, pscale, power, max_iter);
                 if (ssaa > 1 && (!e0.escaped || e0.d_px < 4.5)) {
                     double sr = 0.0, sg = 0.0, sb = 0.0;
                     double inv_n = 1.0 / (double)(ssaa * ssaa);
@@ -2369,7 +2475,7 @@ BROT_EXPORT uint32_t ss_brot_render_rows(int32_t y0, int32_t y1, uint32_t *rgba_
                         double oy = start + (double)sy * step;
                         for (int32_t sx = 0; sx < ssaa; ++sx) {
                             double ox = start + (double)sx * step;
-                            EvalResult es = eval_multibrot(cr + ox * pscale, ci - oy * pscale, pscale, power, max_iter);
+                            EvalResult es = use_pert ? power_orbit(dx_px+ox,dy_px-oy,pscale,power,max_iter) : eval_multibrot(cr + ox * pscale, ci - oy * pscale, pscale, power, max_iter);
                             if (es.escaped) {
                                 double lr, lg, lb;
                                 shade_escape_linear(family, palette, es.d_px, es.smooth, es.nx, es.ny, exposure, phase, &lr, &lg, &lb);
@@ -2383,7 +2489,7 @@ BROT_EXPORT uint32_t ss_brot_render_rows(int32_t y0, int32_t y1, uint32_t *rgba_
                     col = shade_escape_pixel(palette, e0.d_px, e0.smooth, e0.nx, e0.ny, exposure, phase);
                 }
             } else if (family == BROT_FAM_NEWTON) {
-                col = eval_shade_newton(cr, ci, power == 5 ? 5 : 3, nova_flg, max_iter, palette, exposure, phase, NULL);
+                col = eval_shade_newton(dx_px,dy_px,cr,ci, power == 5 ? 5 : 3, nova_flg, max_iter, palette, exposure, phase, NULL);
             }
 
             row[px] = col;
@@ -2528,11 +2634,11 @@ static uint32_t observe_pixel(int32_t px,int32_t py,int independent) {
         e = independent && use_pert ? probe_boundary(dx_px,dy_px,ps_mant,ps_exp,max_iter)
             : eval_julia(cr,ci,g_uniforms[U_JULIA_RE],g_uniforms[U_JULIA_IM],pscale,max_iter,dx_px,dy_px,use_pert);
     } else if (family == BROT_FAM_TRICORN) {
-        e = eval_tricorn(cr, ci, pscale, max_iter);
+        e = use_pert ? power_orbit(dx_px,dy_px,pscale,2,max_iter) : eval_tricorn(cr, ci, pscale, max_iter);
     } else if (family == BROT_FAM_MULTIBROT) {
-        e = eval_multibrot(cr, ci, pscale, (int32_t)g_uniforms[U_POWER], max_iter);
+        e = use_pert ? power_orbit(dx_px,dy_px,pscale,(int)g_uniforms[U_POWER],max_iter) : eval_multibrot(cr, ci, pscale, (int32_t)g_uniforms[U_POWER], max_iter);
     } else if (family == BROT_FAM_NEWTON) {
-        eval_shade_newton(cr, ci, (int32_t)g_uniforms[U_POWER] == 5 ? 5 : 3,
+        eval_shade_newton(dx_px,dy_px,cr,ci, (int32_t)g_uniforms[U_POWER] == 5 ? 5 : 3,
                           (int32_t)g_uniforms[U_NOVA_FLAG], max_iter,
                           (int32_t)g_uniforms[U_PALETTE], g_uniforms[U_EXPOSURE],
                           g_uniforms[U_PHASE_SHIFT], &e);
@@ -2591,13 +2697,231 @@ static inline void metro_gauss2(MetroRng *rng, double *g0, double *g1) {
     *g1 = r * ss_sin(th);
 }
 
+/* use a hit's actual orbit derivative to initialize a chain. this only
+ * proposes a parameter. a fresh ordinary orbit must still escape in
+ * the requested band and cover a bilinear pixel in the actual view. */
+typedef struct {
+    double re,im,hr,hi,iv,x,y;
+    double re_min,re_max,im_max;
+    int local;
+} MetroView;
+/* the two q32.736 camera words occupy exactly the unused last 25
+ * doubles of the density uniforms. the active chain borrows the
+ * ordinary escape orbit and bla storage until its final splat. */
+typedef struct {
+    BigFix a,b,x,y,goal_x,goal_y;
+    double unit;
+    unsigned char negative[METRO_TRAJ_MAX/8];
+    int len;
+} MetroChart;
+static inline double metro_value(const BigFix *a){
+    int j=0;
+    while(j<BROT_BIG_LIMBS && !a->limb[j])j++;
+    if(j==BROT_BIG_LIMBS)return 0.;
+    double x=a->limb[j];
+    if(j+1<BROT_BIG_LIMBS)x+=a->limb[j+1]*0x1p-32;
+    if(j+2<BROT_BIG_LIMBS)x+=a->limb[j+2]*0x1p-64;
+    return ss_ldexp(a->sign?-x:x,-32*j);
+}
+static BigFix metro_fixed(double x){
+    const uint32_t zero[BROT_BIG_WORDS]={0};
+    return probe_coordinate(zero,x,0);
+}
+/* aim at the middle of the containing dyadic cell in absolute
+ * coordinates. the parameter and its mutation scale then stay still
+ * while the camera travels within that cell. */
+static BigFix metro_grid(BigFix x,int exponent){
+    int cut=-exponent+1,word=(cut+31)>>5,shift=(cut-1)&31;
+    if(word>=BROT_BIG_LIMBS || cut<1)return x;
+    for(int j=word+1;j<BROT_BIG_LIMBS;j++)x.limb[j]=0;
+    x.limb[word]=(x.limb[word]&(~0u<<(31-shift)))|(1u<<(31-shift));
+    return x;
+}
+static void metro_center(MetroChart *p,const MetroView *v){
+    uint32_t words[2*BROT_BIG_WORDS];
+    __builtin_memcpy(words,g_uniforms+39,sizeof(words));
+    p->x=probe_coordinate(words,0,0);
+    p->y=probe_coordinate(words+BROT_BIG_WORDS,0,0);
+    if((v->re && !metro_value(&p->x)) || ss_fabs(metro_value(&p->x)-v->re)>1.e-14)p->x=metro_fixed(v->re);
+    if((v->im && !metro_value(&p->y)) || ss_fabs(metro_value(&p->y)-v->im)>1.e-14)p->y=metro_fixed(v->im);
+    p->y.sign=0;
+    int level=ss_ilogb_pos(ss_min(v->hr,v->hi));
+    p->unit=ss_ldexp(1.,level);
+    p->goal_x=metro_grid(p->x,level);
+    p->goal_y=metro_grid(p->y,level);
+}
+static inline unsigned char *reference_cell(int j){
+    return j<BROT_REF_MAX_LEN ? (unsigned char*)(g_ref_orbit+2*j):
+       (unsigned char*)g_bla_nodes+16*(j-BROT_REF_MAX_LEN);
+}
+static inline int metro_hit(const MetroView *v,float r,float i){
+    double yy=v->y+r,xx=v->x+i,other=v->x-i-2.*v->im*v->iv;
+    return yy>=0. && yy<2*v->y-1. &&
+           ((xx>=0. && xx<2*v->x-1.) || (other>=0. && other<2*v->x-1.));
+}
+/* solve z_k(c)=view using q32.736 residuals. the rounded derivative
+ * suggests a correction only. accept it after a fresh high-precision
+ * pass meets the image tolerance and the actual escape band. */
+static int metro_refine(MetroChart *p,const MetroView *v,int at,int min,int max,
+                        double cr,double ci,double *width,
+                        float *re,float *im,int *length){
+    if(max>BROT_REF_MAX_LEN+(int)(sizeof(g_bla_nodes)/16))return 0;
+    /* at>0 solves a new chain seed. at=0 checks a global proposal in
+       absolute coordinates. at<0 checks a local orbit which outlived
+       its reference. never overwrite that reference on a proposal. */
+    BigFix ca=metro_fixed(cr),cb=metro_fixed(ci);
+    if(at<0){
+        BigFix a=ca,b=cb;
+        big_add(&ca,&p->a,&a);big_add(&cb,&p->b,&b);
+    }
+    int save=at<=0,hits=0;
+    if(length)*length=0;
+    for(int attempt=0;attempt<24;attempt++){
+        BigFix x,y,xx,yy,xy,tmp,rx,ry;
+        big_zero(&x);big_zero(&y);
+        double dx=0.,dy=0.,zr=0.,zi=0.;
+        for(int j=0;j<max;j++){
+            if(zr*zr+zi*zi>4.){
+                if(!save || j<min || j<=at)return 0;
+                if(length){*length=j;return hits;}
+                p->a=ca;p->b=cb;p->len=j;
+                return 1;
+            }
+            double nx=2.*(zr*dx-zi*dy)+1.;
+            dy=2.*(zr*dy+zi*dx);dx=nx;
+            big_mul(&xx,&x,&x);big_mul(&yy,&y,&y);
+            big_mul(&xy,&x,&y);big_shl1(&xy);
+            big_sub(&tmp,&xx,&yy);big_add(&x,&tmp,&ca);big_add(&y,&xy,&cb);
+            zr=big_to_double(&x);zi=big_to_double(&y);
+            if(!save && j!=at)continue;
+            BigFix side=save?p->y:p->goal_y;
+            side.sign=y.sign;
+            big_sub(&rx,&x,save?&p->x:&p->goal_x);big_sub(&ry,&y,&side);
+            double e[2]={metro_value(&rx),metro_value(&ry)};
+            if(length){
+                const double sign=(v->im<0.)!=y.sign?-1.:1.;
+                re[j]=(float)(e[0]*v->iv);
+                im[j]=(float)(e[1]*v->iv*sign);
+                if(j && metro_hit(v,re[j],im[j]))hits++;
+                continue;
+            }
+            if(save){
+                const unsigned char bit=(unsigned char)(1u<<(j&7));
+                if(y.sign)p->negative[j>>3]|=bit;else p->negative[j>>3]&=~bit;
+                __builtin_memcpy(reference_cell(j),e,sizeof e);
+                continue;
+            }
+            const double norm=dx*dx+dy*dy;
+            if(!(norm>1.e-24 && norm<1.e35))return 0;
+            if(ss_fabs(e[0])*v->iv<.002 && ss_fabs(e[1])*v->iv<.002){
+                *width=p->unit/ss_sqrt(norm);
+                save=1;
+            }else{
+                BigFix r=metro_fixed((dx*e[0]+dy*e[1])/norm);
+                BigFix i=metro_fixed((dx*e[1]-dy*e[0])/norm);
+                big_sub(&tmp,&ca,&r);ca=tmp;
+                big_sub(&tmp,&cb,&i);cb=tmp;
+            }
+            break;
+        }
+    }
+    return 0;
+}
+/* evaluate the local parameter in its own units. delta(z^2+c)
+ * equals (2z+delta z)*delta z+delta c. only final visible coordinates
+ * are rounded to the existing binary32 trajectory slots. */
+static int metro_follow(MetroChart *p,const MetroView *v,double dr,double di,
+                        int min,int max,float *re,float *im,int *length){
+    double r=0.,i=0.,x=0.,y=0.;
+    int hits=0;
+    *length=0;
+    for(int j=0;j<max;j++){
+        double a=x+r,b=y+i;
+        if(a*a+b*b>4.){
+            if(j<min)return 0;
+            *length=j;
+            return hits;
+        }
+        if(j>=p->len || r*r+i*i>1.e-6)
+            return metro_refine(p,v,-1,min,max,dr,di,0,re,im,length);
+        double nr=(2.*x+r)*r-(2.*y+i)*i+dr;
+        i=(2.*x+r)*i+(2.*y+i)*r+di;r=nr;
+        double e[2];
+        __builtin_memcpy(e,reference_cell(j),sizeof e);
+        const int sign=p->negative[j>>3]&(1u<<(j&7))?-1:1;
+        x=e[0]+v->re;y=e[1]+sign*ss_fabs(v->im);
+        const double rr=(e[0]+r)*v->iv;
+        const double ii=(e[1]+i)*v->iv*(v->im<0?-sign:sign);
+        re[j]=(float)rr;im[j]=(float)ii;
+        if(!j)continue;
+        if(metro_hit(v,re[j],im[j]))hits++;
+    }
+    return 0;
+}
+
+static int chase_orbit(double *pr,double *pi,const MetroView *v,int n,
+                       double tr,double ti,double *width,int adjust){
+    double a=*pr,b=*pi;
+    for(int step=0;step<(adjust?11:1);step++){
+        double x=0,y=0,dx=0,dy=0;
+        for(int j=0;j<=n;j++){
+            double xx=x*x,yy=y*y;
+            if(xx+yy>4.)return 0;
+            double ax=2.*(x*dx-y*dy)+1.;
+            dy=2.*(y*dx+x*dy);
+            dx=ax;
+            y=2.*x*y+b;
+            x=xx-yy+a;
+        }
+        const double mag=dx*dx+dy*dy;
+        if(!(mag>1.e-20 && mag<1.e34))return 0;
+        const double er=x-tr,ei=y-(y<0?-ti:ti);
+        const double floor=v->iv>=1.e12?1.e-9:0.;
+        if(!adjust || (ss_fabs(er)<ss_max(.04*v->hr,floor) && ss_fabs(ei)<ss_max(.04*v->hi,floor))){
+            *pr=a;*pi=b;*width=ss_min(v->hr,v->hi)/ss_sqrt(mag);
+            return 1;
+        }
+        double nr=a-(er*dx+ei*dy)/mag;
+        double ni=b-(ei*dx-er*dy)/mag;
+        if(nr==a && ni==b)return 0;
+        a=nr;b=ni;
+    }
+    return 0;
+}
+static int aim_candidate(double *tr,double *ti,const MetroView *v,
+                          const float *re,const float *im,int len,int min,int hit,
+                          uint64_t key,double *width,int *chosen){
+    double ar=(2.*(double)(splitmix64_next(&key)>>11)*0x1p-53-1.)*.92*v->hr;
+    double ai=(2.*(double)(splitmix64_next(&key)>>11)*0x1p-53-1.)*.92*v->hi;
+    double tr0=v->re+ar,ti0=v->im+ai;
+    if(v->iv<1.e12){
+        /* Every chain has its own world lattice phase. A short pan
+           keeps the target fixed until it exits its original window. */
+        const double sx=1.84*v->hr,sy=1.84*v->hi;
+        tr0=ar+sx*ss_floor((v->re-ar)/sx+.5);
+        ti0=ai+sy*ss_floor((v->im-ai)/sy+.5);
+        ar=tr0-v->re;ai=ti0-v->im;
+    }
+    int at=-1;
+    double best=1.e20;
+    int begin=hit?1:min-6;
+    if(begin<1)begin=1;
+    for(int k=begin;k<len;k++){
+        double dr=(double)re[k]-ar,di=(double)im[k]-ai;
+        double d=dr*dr+di*di;
+        if(d<best){best=d;at=k;}
+    }
+    *chosen=at;
+    return at>=1 && chase_orbit(tr,ti,v,at,tr0,ss_fabs(ti0),width,!hit);
+}
+
 /* Trace Mandelbrot orbit for candidate c; return in-viewport hit count (0 if trapped or out of band).
  * Upright portrait mapping:
  *   screen x (horizontal) = Im(z)
  *   screen y (vertical)   = Re(z)  (-Re at top, +Re at bottom) */
 static int32_t metro_trace_orbit(
     double cr, double ci, int32_t min_iter, int32_t max_iter,
-    double re_min, double re_max, double im_max,
+    const MetroView *v,
     float *traj_re, float *traj_im, int32_t *out_len
 ) {
     if (mandelbrot_n3a_calm_skip(cr, ci)) {
@@ -2617,8 +2941,9 @@ static int32_t metro_trace_orbit(
         }
         zi = 2.0 * zr * zi + ci;
         zr = zr2 - zi2 + cr;
-        traj_re[n] = (float)zr;
-        traj_im[n] = (float)zi;
+        /* subtract the actual view before the compact trajectory store. */
+        traj_re[n] = (float)(v->local?zr-v->re:zr);
+        traj_im[n] = (float)(v->local?(v->im<0?-1.:1.)*(ss_fabs(zi)-ss_fabs(v->im)):zi);
     }
 
     if (esc < min_iter) {
@@ -2631,7 +2956,12 @@ static int32_t metro_trace_orbit(
     for (int32_t n = 1; n < esc; ++n) {
         double rr = (double)traj_re[n];
         double ii = (double)traj_im[n];
-        if (rr >= re_min && rr <= re_max && ii >= -im_max && ii <= im_max) {
+        if(v->local){
+            double y=v->y+rr*v->iv;
+            if(y<0. || y>=2*v->y-1.)continue;
+            double x=v->x+ii*v->iv,other=v->x+(-ii-2*v->im)*v->iv;
+            if((x>=0. && x<2*v->x-1.) || (other>=0. && other<2*v->x-1.))hits++;
+        }else if (rr >= v->re_min && rr <= v->re_max && ii >= -v->im_max && ii <= v->im_max) {
             hits++;
         }
     }
@@ -2671,7 +3001,7 @@ static int br_trace(uint32_t band,uint32_t proposals,uint32_t lo,uint32_t hi,
       (uint32_t)min_iter|((uint64_t)(uint32_t)max_iter<<32u),
       f64_to_u64(u[U_WIDTH]),f64_to_u64(u[U_HEIGHT]),
       f64_to_u64(u[U_CENTER_RE]),f64_to_u64(u[U_CENTER_IM]),
-      f64_to_u64(scale),0x214u};
+      f64_to_u64(scale),0x215u+((uint64_t)u[38]<<16)};
    br_private->read=br_private->stride==0;
    if(br_private->read){
       for(unsigned j=0;j<8;j++)if(key[j]!=tag[j])return 0;
@@ -2972,6 +3302,8 @@ static void plot_trajectory_upright(
 ) {
     double half_w = 0.5 * (double)W;
     double half_h = 0.5 * (double)H;
+    int local=(inv_scale==1. && g_uniforms[U_LOG10_ZOOM]>1.) || half_h/inv_scale<=.35 || ss_fabs(center_im)>half_w/inv_scale;
+    double left=local?0.:center_im,right=local?2.*center_im:center_im;
 #ifdef __wasm__
     if(lane_addr){ADDSTAT(12,len-1);ADDSTAT(13,1);}
 #endif
@@ -2986,8 +3318,8 @@ static void plot_trajectory_upright(
               fy>=(double)((br_private->start+br_private->count)/(uint32_t)W)) continue;
         }
 #endif
-        double fx1 = half_w + (ii - center_im) * inv_scale;
-        double fx2 = half_w + (-ii - center_im) * inv_scale; /* exact conjugate mirror */
+        double fx1 = half_w + (ii - left) * inv_scale;
+        double fx2 = half_w + (-ii - right) * inv_scale; /* exact conjugate mirror */
 #ifdef __wasm__
         if(lane_addr && br_private->pair_phase){
             if(fy<0.||fy>=H-1.)continue;
@@ -3152,6 +3484,16 @@ BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, 
     double re_min = center_re - half_re;
     double re_max = center_re + half_re;
     double im_max = ss_fabs(center_im) + half_im;
+    MetroView view={center_re,center_im,half_re,half_im,inv_scale,.5*W,.5*H,
+                    re_min,re_max,im_max,.5*H/inv_scale<=.35 || ss_fabs(center_im)>.5*W/inv_scale};
+    if(view.local)center_re=0.;
+    const int deep=inv_scale>=1.e12;
+    MetroChart chart;
+    if(deep){
+        metro_center(&chart,&view);
+        inv_scale=1.;
+        center_im*=view.iv;
+    }
 
     /* Tuned multi-scale mutation envelope per escape band */
     double r_min = (band == 0) ? 0.0018 : (band == 1) ? 0.00030 : 0.00005;
@@ -3180,7 +3522,12 @@ BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, 
     if (steps_per_chain < 16) { num_chains = 1; steps_per_chain = proposals; }
 
 #ifdef __wasm__
-    const int trace=lane_addr && br_trace((uint32_t)band,proposals,seed_lo,seed_hi,min_iter,max_iter,pscale);
+    /* a motion observation is the exact beginning of the same chains.
+       keep the original per-chain lengths, seed and full-pose budget. */
+    if(lane_addr && g_uniforms[38]>=1. && g_uniforms[38]<num_chains)
+        num_chains=(uint32_t)g_uniforms[38];
+    if(deep && lane_addr)br_private->ready=0;
+    const int trace=!deep && lane_addr && br_trace((uint32_t)band,proposals,seed_lo,seed_hi,min_iter,max_iter,pscale);
     const int replay=trace && br_private->read;
 #endif
     uint32_t total_accepted = 0;
@@ -3192,9 +3539,16 @@ BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, 
     float *prop_im_buf = g_metro_prop_im;
 
     for (uint32_t ch = 0; ch < num_chains; ++ch) {
+        /* Independent streams keep earlier rejection counts from
+           changing the later chains at a neighboring aperture. */
+        if(view.local && !deep && band<2 && ch){
+            uint64_t strand=sm+0x9e3779b97f4a7c15ULL*(uint64_t)(2*(ch-1));
+            rng.s0=splitmix64_next(&strand);rng.s1=splitmix64_next(&strand);
+        }
         double cur_re = 0.0, cur_im = 0.0;
         int32_t cur_hits = 0;
         int32_t cur_len = 0;
+        double width=0.;
 #ifdef __wasm__
         uint32_t postponed=0;
         const int scan=lane_addr&&br_private->pair_phase==1;
@@ -3224,7 +3578,23 @@ BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, 
                 ti = rad * ss_sin(ang);
             }
             int32_t len = 0;
-            int32_t h = metro_trace_orbit(tr, ti, min_iter, max_iter, re_min, re_max, im_max, cur_re_buf, cur_im_buf, &len);
+            int32_t h = metro_trace_orbit(tr, ti, min_iter, max_iter, &view, cur_re_buf, cur_im_buf, &len);
+            if(view.local && len){
+                int chosen=0;
+                double candidate=0.;
+                if(aim_candidate(&tr,&ti,&view,cur_re_buf,cur_im_buf,len,min_iter,h,
+                    sm^((uint64_t)ch<<32)^(uint64_t)tries,&candidate,&chosen)){
+                    if(!h)h=metro_trace_orbit(tr,ti,min_iter,max_iter,&view,cur_re_buf,cur_im_buf,&len);
+                    if(deep){
+                        h=0;
+                        if(len>chosen && metro_refine(&chart,&view,chosen,min_iter,max_iter,tr,ti,&candidate,0,0,0)){
+                            tr=ti=0.;
+                            h=metro_follow(&chart,&view,tr,ti,min_iter,max_iter,cur_re_buf,cur_im_buf,&len);
+                        }
+                    }
+                    if(h)width=candidate;
+                }else if(deep)h=0;
+            }
             if (h > 0) {
 #ifdef __wasm__
                 if(trace && !replay)br_private->map[ch]=(uint8_t)tries;
@@ -3235,6 +3605,10 @@ BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, 
         }
         if (cur_hits <= 0) continue;
 
+        /* the width is fixed for the entire chain, retaining a symmetric
+           random walk in the parameter plane and the original global moves. */
+        double base=width>0.?ss_min(r_min,.055*width):r_min;
+        double spread=width>0.?ss_log(ss_min(r_max,1.6*width)/base):log_ratio;
         /* Short burn-in (12 steps) before accumulating */
         for (uint32_t st = 0; st < steps_per_chain + 12U; ++st) {
             double prop_re, prop_im;
@@ -3253,7 +3627,7 @@ BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, 
                 prop_re = rad * ss_cos(ang) - 0.35;
                 prop_im = rad * ss_sin(ang);
             } else {
-                double sigma = r_min * ss_exp(metro_u01(&rng) * log_ratio);
+                double sigma = base * ss_exp(metro_u01(&rng) * spread);
                 double g0, g1;
                 metro_gauss2(&rng, &g0, &g1);
                 prop_re = cur_re + g0 * sigma;
@@ -3261,7 +3635,12 @@ BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, 
             }
 
             int32_t prop_len = 0;
-            int32_t prop_hits = metro_trace_orbit(prop_re, prop_im, min_iter, max_iter, re_min, re_max, im_max, prop_re_buf, prop_im_buf, &prop_len);
+            int32_t prop_hits=deep && !is_global ?
+                metro_follow(&chart,&view,prop_re,prop_im,min_iter,max_iter,prop_re_buf,prop_im_buf,&prop_len) :
+                metro_trace_orbit(prop_re,prop_im,min_iter,max_iter,&view,prop_re_buf,prop_im_buf,&prop_len);
+            if(deep && is_global && prop_hits)
+                prop_hits=metro_refine(&chart,&view,0,min_iter,max_iter,prop_re,prop_im,
+                                        0,prop_re_buf,prop_im_buf,&prop_len);
 
 #ifdef __wasm__
             if(scan){
@@ -3304,6 +3683,11 @@ BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, 
             }
 
             if (prop_hits > 0 && (alpha >= 1.0 || metro_u01(&rng) < alpha)) {
+                if(deep && is_global){
+                    /* only an accepted global jump replaces the live chart. */
+                    metro_refine(&chart,&view,0,min_iter,max_iter,prop_re,prop_im,0,0,0,0);
+                    prop_re=prop_im=0.;
+                }
                 cur_re = prop_re;
                 cur_im = prop_im;
                 cur_hits = prop_hits;
@@ -3847,12 +4231,58 @@ static void julia_capture(void) {
         }
     }
 }
+// The part of a deep orbit where the whole viewport shares a tangent.
+// Accumulate the real Jacobian once over the fixed-point centre samples.
+// Stop before a fold, escape or measurable curvature. Send the two columns
+// in one common binary exponent, in the same lens as the polynomial disk.
+static void tangent_disk(const double *u,int family,double step){
+    double ax=0.,ay=0.,bx=0.,by=0.,error=0.;
+    double radius=ss_sqrt(u[2]*u[2]+u[3]*u[3])*.5;
+    int n=0;
+    for(;n+1<g_ref_len;n++){
+        double x=g_ref_orbit[2*n],y=g_ref_orbit[2*n+1];
+        double m=ss_sqrt(x*x+y*y);
+        double dx=ss_fabs(ax)+ss_fabs(ay)+ss_fabs(bx)+ss_fabs(by);
+        double r=radius*dx+error;
+        if(r>1.e-12 || m+r>=2.)break;
+        double sx=1.,sy=family==5?-1.:1.;
+        if(family==3 && n){
+            if(ss_fabs(x)<=r || ss_fabs(y)<=r)break;
+            sx=x<0.?-1.:1.;sy=y<0.?-1.:1.;
+        }
+        x*=sx;y*=sy;
+        double a=2.*x,b=2.*y,curve=1.;
+        if(family==6){
+            double ar=x*x-y*y,ai=2.*x*y;
+            if(u[U_POWER]==4.){
+                a=4.*(x*ar-y*ai);b=4.*(x*ai+y*ar);
+                curve=6.*(m+r)*(m+r);
+            }else{
+                a=3.*ar;b=3.*ai;curve=3.*(m+r);
+            }
+        }
+        double fx=a*ax*sx-b*ay*sy+step,fy=b*ax*sx+a*ay*sy;
+        double gx=a*bx*sx-b*by*sy,gy=b*bx*sx+a*by*sy+step;
+        double tail=ss_sqrt(a*a+b*b)*error+curve*r*r;
+        double norm=ss_fabs(fx)+ss_fabs(fy)+ss_fabs(gx)+ss_fabs(gy);
+        if(!(norm>0.) || tail>radius*norm*1.e-9)break;
+        ax=fx;ay=fy;bx=gx;by=gy;error=tail;
+    }
+    if(n){
+        double unit=ss_fabs(ax)+ss_fabs(ay)+ss_fabs(bx)+ss_fabs(by);
+        int e=ss_ilogb_pos(unit);
+        plate.lens[20]=(float)n;
+        plate.lens[21]=(float)e;
+        plate.lens[24]=(float)ss_ldexp(ax,-e);plate.lens[25]=(float)ss_ldexp(ay,-e);
+        plate.lens[26]=(float)ss_ldexp(bx,-e);plate.lens[27]=(float)ss_ldexp(by,-e);
+    }
+}
 static int refine_plate;
 BROT_EXPORT void ss_plate_refine(int refine){refine_plate=refine;}
 BROT_EXPORT OpticalCommand *ss_plate_prepare(void) {
     const double *u = g_uniforms;
     int family = (int)u[U_FAMILY];
-    if (family==1 || family==2 || family==7) return 0;
+    if (family==1 || family==2) return 0;
     int interior=0;
     prepare_scene(&interior);
     plate.count=0;
@@ -3863,6 +4293,7 @@ BROT_EXPORT OpticalCommand *ss_plate_prepare(void) {
     plate.lens[18]=(float)step;
     plate.lens[19]=0;
     plate.lens[116]=0;
+    plate.lens[117]=family==7?(float)u[U_NOVA_FLAG]:0.f;
     plate.lens[89]=0;
     plate.lens[92]=0;
     plate.lens[93]=plate.lens[94]=0;
@@ -4051,6 +4482,12 @@ BROT_EXPORT OpticalCommand *ss_plate_prepare(void) {
             plate.unchanged=plate.active=0;
             return &plate;
         }
+    } else if(u[U_USE_PERTURB] && (family==3 || family==5 || family==6 || family==7) && g_ref_len>0){
+        // Both the offset and the Jacobian carry this common exponent.
+        plate.lens[19]=(float)g_ref_len;
+        plate.lens[92]=(float)u[U_PSCALE_EXP];
+        plate.lens[20]=0.f;
+        if(family!=7 && step<1.e-16)tangent_disk(u,family,step);
     } else if (u[U_LOG10_ZOOM]>2.25) return 0;
     if(!g_ref_len){
         plate.unchanged=plate.active=0;
@@ -4081,7 +4518,7 @@ BROT_EXPORT OpticalCommand *ss_plate_prepare(void) {
     plate.unchanged=packed_before?0:orbit_prefix;
     packed_before=packed_cached=0;
     plate.active=g_ref_len>0?(uint32_t)g_ref_len:0;
-    bind_plane(optical_orbit,256,g_ref_len>0?(uint32_t)(g_ref_len+255)/256:1,1,4,0);
+    bind_plane(optical_orbit,256,g_ref_len>0?(uint32_t)(g_ref_len+255)/256:1,1,tangent_family(family)?2:4,0);
     return &plate;
 }
 #endif

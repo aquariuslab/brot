@@ -4,20 +4,104 @@
 static EvalResult aim_pixel(double x,double y){
     double *u=g_uniforms, m=u[U_PSCALE_MANT];
     int exp=(int)u[U_PSCALE_EXP],limit=(int)u[U_MAX_ITER];
-    if(u[U_USE_PERTURB])return eval_mandelbrot_perturb(x,y,m,exp,limit,u[U_LOG10_ZOOM]>115);
     double s=ss_ldexp(m,exp);
-    return eval_mandelbrot_double(u[U_CENTER_RE]+x*s,u[U_CENTER_IM]+y*s,s,limit);
+    double a=u[U_CENTER_RE]+x*s, b=u[U_CENTER_IM]+y*s;
+    int ref=u[U_USE_PERTURB]!=0.;
+    switch((int)u[U_FAMILY]){
+    case BROT_FAM_JULIA:
+        return eval_julia(a,b,u[U_JULIA_RE],u[U_JULIA_IM],s,limit,x,y,ref);
+    case BROT_FAM_TRICORN: return ref?power_orbit(x,y,s,2,limit):eval_tricorn(a,b,s,limit);
+    case BROT_FAM_MULTIBROT: return ref?power_orbit(x,y,s,(int)u[U_POWER],limit):eval_multibrot(a,b,s,(int)u[U_POWER],limit);
+    case BROT_FAM_BURNING_SHIP: return ref
+        ?eval_burning_ship_perturb(x,y,m,exp,limit):eval_burning_ship_double(a,b,s,limit);
+    case BROT_FAM_NEWTON:{
+        EvalResult e={0};
+        eval_shade_newton(x,y,a,b,(int)u[U_POWER]==5?5:3,(int)u[U_NOVA_FLAG],limit,
+            (int)u[U_PALETTE],u[U_EXPOSURE],u[U_PHASE_SHIFT],&e);
+        return e;
+    }
+    default: return ref?eval_mandelbrot_perturb(x,y,m,exp,limit,u[U_LOG10_ZOOM]>115)
+                       :eval_mandelbrot_double(a,b,s,limit);
+    }
+}
+static const double axes[32][2]={{1,0},{-1,0},{0,1},{0,-1},
+    {.707107,.707107},{-.707107,.707107},{.707107,-.707107},{-.707107,-.707107},
+    {.923879533,.382683432},{-.923879533,.382683432},{.923879533,-.382683432},{-.923879533,-.382683432},
+    {.382683432,.923879533},{-.382683432,.923879533},{.382683432,-.923879533},{-.382683432,-.923879533},
+    {0.9807852804,0.19509032202},
+    {0.8314696123,0.55557023302},
+    {0.55557023302,0.8314696123},
+    {0.19509032202,0.9807852804},
+    {-0.19509032202,0.9807852804},
+    {-0.55557023302,0.8314696123},
+    {-0.8314696123,0.55557023302},
+    {-0.9807852804,0.19509032202},
+    {-0.9807852804,-0.19509032202},
+    {-0.8314696123,-0.55557023302},
+    {-0.55557023302,-0.8314696123},
+    {-0.19509032202,-0.9807852804},
+    {0.19509032202,-0.9807852804},
+    {0.55557023302,-0.8314696123},
+    {0.8314696123,-0.55557023302},
+    {0.9807852804,-0.19509032202}};
+/* The boundary here separates basins, not bounded and escaping orbits.
+ * Compare adjacent limits during bisection, so a continuous translation
+ * of a nova root is never mistaken for a boundary. */
+static int basin_edge(EvalResult a,EvalResult b){
+    if((int)g_uniforms[U_FAMILY]!=BROT_FAM_NEWTON)return a.escaped!=b.escaped;
+    double x=a.nx-b.nx,y=a.ny-b.ny;
+    return a.escaped!=b.escaped || (a.escaped && x*x+y*y>.0625);
+}
+static int aim_basin(double x,double y,double w,double h,EvalResult e){
+    double near=1.e30;
+    int horns=(int)g_uniforms[U_FAMILY]!=BROT_FAM_NEWTON;
+    // Start a second, interleaved search only when all of the first
+    // rings missed the local structure. Stop on a subpixel crossing.
+    for(int pass=0;pass<(horns?2:1) && near==1.e30;pass++)
+    for(double r=pass?.707106781:.5;r<2*(w+h) && r*r<near*4.;r*=2.){
+        for(int j=0;j<(horns?32:8);j++){
+            double u=x+r*axes[j][0],v=y+r*axes[j][1];
+            if(u<=-w||u>=w||v<=-h||v>=h)continue;
+            EvalResult a=e,b=aim_pixel(u,v);
+            if(!basin_edge(a,b))continue;
+            double l=x,t=y;
+            for(int k=0;k<27;k++){
+                double m=.5*(u+l),n=.5*(v+t);
+                EvalResult c=aim_pixel(m,n);
+                if(basin_edge(a,c)){u=m;v=n;b=c;}else{l=m;t=n;a=c;}
+            }
+            double dx=u-x,dy=v-y,d=dx*dx+dy*dy;
+            if(horns){
+                // Smooth components can produce a false edge at the
+                // iteration ceiling. Prefer a resolved filament nearby.
+                EvalResult outside=a.escaped?a:b;
+                if(outside.iter+32>=(int)g_uniforms[U_MAX_ITER])continue;
+                // A pair that separates quickly at the same scale is
+                // more stable under the following change of precision.
+                double sensitivity=outside.iter*1./g_uniforms[U_MAX_ITER];
+                d+=r*r*sensitivity*sensitivity;
+            }
+            if(basin_edge(a,b) && d<near){
+                near=d;g_probe_out[5]=u;g_probe_out[6]=v;g_probe_out[7]=0.;
+                if(dx*dx+dy*dy<.0001)return 1;
+            }
+        }
+        if(!horns && near<1.e30)return 1;
+    }
+    return near<1.e30;
 }
 BROT_EXPORT int br_aim(double x,double y) {
-    if((int)g_uniforms[U_FAMILY]!=BROT_FAM_MANDELBROT)return 0;
+    int f=(int)g_uniforms[U_FAMILY];
+    if(f==BROT_FAM_NEBULABROT || f==BROT_FAM_BUDDHABROT)return 0;
     double w=g_uniforms[U_WIDTH]*.5,h=g_uniforms[U_HEIGHT]*.5;
     double px=x,py=y;
     EvalResult e=aim_pixel(px,py);
+    if(f==BROT_FAM_NEWTON)return aim_basin(x,y,w,h,e);
+    if((f==BROT_FAM_TRICORN || (f==BROT_FAM_MULTIBROT && g_uniforms[U_LOG10_ZOOM]>1.75))
+        && aim_basin(x,y,w,h,e))return 1;
     if(!e.escaped){
         /* Inside a component the gradient vanishes. Bracket an outside
          * orbit on a growing ring, then bisect that local crossing. */
-        static const double axes[8][2]={{1,0},{-1,0},{0,1},{0,-1},
-            {.707107,.707107},{-.707107,.707107},{.707107,-.707107},{-.707107,-.707107}};
         double near=1.e30;
         for(double r=.5;r<2*(w+h) && !e.escaped;r*=2){
             for(int k=0;k<8;k++){

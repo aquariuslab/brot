@@ -62,11 +62,15 @@ vec3 star(vec2 chart,vec2 span,float order,float width){
   float value=(.08+1.7*power)*glow;
   return mix(vec3(.075,.28,1.04),mix(vec3(.36,.66,1.),vec3(1.35,.89,.56),samplePoint.x),power)*value;
 }
+// log of the escape radius grows by the degree each step.
+float order(float l){
+  return u[0].x==6.?log(l)/log(u[3].x):log2(l);
+}
 vec3 lightCloud(vec2 z,float n,float lm,float d,float w,vec2 normal){
   float a=atan(z.y,z.x)/6.28318530718+.5;
-  float r=log2(lm);
+  float r=order(lm);
   float s=max(.01,d/.94);
-  vec2 spacing=s*vec2(.69314718,6.2831853/lm);
+  vec2 spacing=s*vec2(u[0].x==6.?log(u[3].x):.69314718,6.2831853/lm);
   vec2 c=vec2(r,a);
   float slope=dot(normal,vec2(.588,.809));
   float shine=.5+.5*cos(1.274*(n-r)+.7*normal.y+(u[29].x>0.?u[28].z:0.));
@@ -81,7 +85,7 @@ vec3 lightCloud(vec2 z,float n,float lm,float d,float w,vec2 normal){
   // Orbit order advances when |z| reaches 1e6. The same quadratic
   // potential continues across this seam. Fade only the finite sources
   // on its two sides. Keep the analytic surface continuous.
-  float ring=fract(log2(lm/13.81551056));
+  float ring=fract(order(lm/(u[0].x==6.?9.21034037:13.81551056)));
   float seam=smoothstep(0.,.067,min(ring,1.-ring));
   vec2 chart=vec2(c.x,c.y+.138*r+.097*sin(6.2831853*c.y));
   float k=smoothstep(7.,28.,d);
@@ -95,12 +99,12 @@ vec3 lightCloud(vec2 z,float n,float lm,float d,float w,vec2 normal){
 vec3 silver(vec2 z,vec2 deriv,float n,float gain){
   float lm=log(max(1.00001,length(z)));
   float d=.94*lm*length(z)/max(1.e-32,length(deriv)*gain);
-  float nu=n+1.-log2(lm);
+  float nu=n+1.-order(lm);
   float w=exp(-max(0.,nu-u[4].x)/u[4].y);
   float edge=1./(1.+pow(d*(u[0].x==3.?3.:2.),2.4));
   float energy=u[3].y;
   float glow=1./(1.+d*.31+.004*d*d);
-  vec2 normal=normalize(cmul(z,vec2(deriv.x,-deriv.y)));
+  vec2 normal=normalize(cmul(z,vec2(deriv.x,-deriv.y)/max(1.,max(abs(deriv.x),abs(deriv.y)))));
   // A derivative gives the outward normal to an equipotential even
   // when the centre itself is below the fragment precision.
   float phase=u[3].z;
@@ -161,7 +165,7 @@ vec3 silver(vec2 z,vec2 deriv,float n,float gain){
     field+=steel*cut*(.018+.14*spec)*(.32+.68*shear);
     field+=metal*(.045+.055*side)*rim*rim*shallow;
     rgb=field+core;
-    if(u[0].x==0. && u[0].y==1.){
+    if(u[0].y==1.){
       // The same orbit gives both the resolved particle population and
       // the continuous highlight. Express its width in physical pixels.
       float nearField=1./(1.+.00093*d*d);
@@ -174,6 +178,16 @@ vec3 silver(vec2 z,vec2 deriv,float n,float gain){
       crystal+=lamp*(.54*glow+.56*wire)*hot+vec3(1.19,1.21,1.32)*thread;
       crystal+=lamp*shallow*shallow*(.03+.48*spec)*hot;
       rgb=crystal+starlight*vec3(1.03,.92,.76);
+      if(u[0].x!=0.){
+        // Narrow clusters carry the angular information of an entire
+        // neighbourhood. Retain the escape phase between the fine lines.
+        float ridgeLight=.5+.5*cos(1.345*nu+.63*side);
+        float prism=.5+.5*cos(.46*nu+1.3*facing);
+        float depth=1./(1.+d*2.);
+        vec3 tint=mix(vec3(.17,.41,1.),vec3(1.,.48,.21),prism*prism);
+        vec3 veil=vec3(.06,.13,.32)+tint*(.15+.73*pow(ridgeLight,3.));
+        rgb*=mix(vec3(.78),veil,depth);
+      }
     }
   }else rgb*=.63+.84*light2+.25*pow(max(0.,1.-abs(facing-.61)*1.35),6.);
   vec3 radiance=max(vec3(0.),rgb)*energy*1.64;
@@ -182,13 +196,96 @@ vec3 silver(vec2 z,vec2 deriv,float n,float gain){
   float q=fract(52.982*fract(dot(fp(gl_FragCoord.xy+pixelOrigin),vec2(.06711056,.00583715))));
   return code+(q-.5)/255.;
 }
+// abs(a+d)-abs(a) with no subtraction of two rounded absolute positions.
+// The perturbation is a mantissa in the current local power-of-two chart.
+float foldChange(float a,float d,float scale){
+  if(a==0.)return abs(d);
+  float h=a<0.?-d:d;
+  if(abs(a)+h*scale>=0.)return h;
+  return -h-2.*abs(a)/scale;
+}
+vec2 reciprocal(vec2 a){
+  float m=max(abs(a.x),abs(a.y));
+  vec2 v=a/max(1.e-19,m);
+  return vec2(v.x,-v.y)/max(1.e-30,m*dot(v,v));
+}
+// Newton's degree d map is ((d-1)z + z^(1-d))/d. Propagate its
+// divided difference in a local exponent until ordinary coordinates
+// resolve the two trajectories. Nova translates on every iteration.
+vec3 basins(vec2 pos,vec2 point,int limit){
+  float degree=u[3].x;
+  bool nova=u[29].y>0.;
+  int last=int(u[4].w)-1;
+  float base=u[23].x,expnt=base;
+  vec2 delta=nova?vec2(0.):pos*u[3].w;
+  vec2 z=nova?vec2(1.,0.):point;
+  vec2 c=nova?point:vec2(0.);
+  float prev=1.,age=0.;
+  vec2 direction=vec2(1.,0.);
+  for(int i=0;i<limit;i++){
+    if(i<=last){
+      vec2 a=orbit(i);
+      z=a+delta*exp2(expnt);
+      if(i<last && dot(a,a)>1.e-14 && dot(z,z)>1.e-14){
+        vec2 r=reciprocal(cmul(a,a)),s=reciprocal(cmul(z,z));
+        vec2 u2=cmul(r,s);
+        if(degree>4.)u2=cmul(u2,r+s);
+        vec2 f=(vec2(degree-1.,0.)-cmul(a+z,u2))/degree;
+        delta=cmul(f,delta)+(nova?pos*u[3].w*exp2(base-expnt):vec2(0.));
+        float mag=max(abs(delta.x),abs(delta.y));
+        if(mag>64. && expnt<0.){
+          float inc=min(-expnt,floor(log2(mag)));
+          delta*=exp2(-inc);expnt+=inc;
+        }
+        if(max(abs(delta.x),abs(delta.y))*exp2(expnt)<.01)continue;
+        z=orbit(i+1)+delta*exp2(expnt);
+        last=-1;continue;
+      }
+      last=-1;
+    }
+    if(dot(z,z)<1.e-15)break;
+    vec2 r=reciprocal(cmul(z,z));
+    if(degree>4.)r=cmul(r,r);
+    vec2 correction=(r-z)/degree+c;
+    z+=correction;
+    float dist=length(correction);
+    if(dist<1.e-6){
+      float a=log(max(1.,-log(max(prev,1.e-17))));
+      float b=log(max(1.,-log(max(dist,1.e-17))));
+      age=float(i)+clamp((2.6257919-a)/max(.00001,b-a),0.,1.);
+      break;
+    }
+    direction=correction/dist;prev=dist;
+  }
+  if(age==0.)return vec3(0.);
+  // Measure time relative to a common resolved orbit. The many leading
+  // steps shared by a deep view carry no local brightness information.
+  float t=max(0.,age-u[4].x+2.);
+  float angle=atan(z.y,z.x)+u[3].z;
+  float facing=dot(direction,vec2(.52,.854166));
+  float power=1.-exp(-.049*t);
+  float braid=.5+.5*cos(1.51*age+.81*facing);
+  float glint=pow(braid,12.)*smoothstep(.09,.4,power);
+  float hot=.5+.5*cos(angle-.6);
+  vec3 cold=vec3(.038,.24,.76),warm=vec3(.93,.47,.14);
+  if(u[0].y==0.)warm=vec3(.22,.68,.75);
+  if(u[0].y==2.){cold=vec3(.19,.035,.2);warm=vec3(.97,.24,.038);}
+  vec3 lamp=mix(cold,warm,hot*hot);
+  if(u[0].y==3.)lamp=vec3(.54,.69,.86);
+  float energy=power*power;
+  vec3 flux=lamp*energy*(.22+.5*braid+.35*power+.55*glint);
+  flux+=mix(lamp,vec3(.94,.97,1.),.62)*energy*energy*(1.4+3.*glint);
+  vec3 light=1.-exp(-u[3].y*flux);
+  return mix(light*12.92,1.055*pow(light,vec3(1./2.4))-.055,step(vec3(.0031308),light));
+}
 void main(){
   int family=int(u[0].x),limit=int(u[2].x);
   vec2 pos=fp(gl_FragCoord.xy+pixelOrigin)-.5*u[0].zw;
   if(family==3)pos.y=-pos.y;
   float stepPx=u[4].z;
   vec2 c=u[1].xy+pos*stepPx;
-  vec2 z=vec2(0),dz=vec2(0);
+  vec2 z=vec2(0),dz=vec2(0),dy=vec2(0);
+  if(family==7){pixel=vec4(basins(pos,c,limit),1.);return;}
   int i=0;
   float exponent=u[23].x;
   if(family==4){z=c;c=u[2].zw;dz=vec2(stepPx,0);}
@@ -197,7 +294,57 @@ void main(){
     if(q*(q+c.x-.25)<.25*c.y*c.y || dot(c+vec2(1,0),c+vec2(1,0))<.0625){pixel=vec4(0,0,0,1);return;}
   }
   if(u[4].w<0.){pixel=vec4(0,0,0,1);return;}
-  if(u[4].w>.5){
+  if(u[4].w>.5 && (family==3 || family==5 || family==6)){
+    // The critical orbit is shared. Each address carries only its local
+    // parameter difference and the two columns of the tangent map.
+    int j=0,last=int(u[4].w)-1;
+    vec2 delta=vec2(0.);
+    float base=exponent;
+    if(u[5].x>0.){
+      j=int(u[5].x);exponent=u[5].y;
+      dz=u[6].xy;dy=u[6].zw;
+      delta=dz*pos.x+dy*pos.y;
+    }
+    for(i=j;i<limit;i++){
+      float scale=exp2(exponent);
+      vec2 ref=orbit(j),offset=delta*scale;
+      z=ref+offset;
+      float r2=dot(z,z);
+      if(r2>4.)break;
+      if(j>=last || r2<dot(offset,offset)){
+        // Continue at reference zero without dropping the pixel residual.
+        if(scale>0.)delta=z/scale;
+        j=0;ref=vec2(0.);
+      }
+      if(family==3){
+        vec2 f=sign(z+vec2(1.e-30));
+        dz*=f;dy*=f;
+        delta=vec2(foldChange(ref.x,delta.x,scale),foldChange(ref.y,delta.y,scale));
+        ref=abs(ref);z=abs(z);
+      }else if(family==5){
+        ref.y=-ref.y;delta.y=-delta.y;z.y=-z.y;dz.y=-dz.y;dy.y=-dy.y;
+      }
+      // (z^p - ref^p)/(z-ref), including its value at z == ref.
+      vec2 f=z+ref,d=2.*z;
+      if(family==6){
+        vec2 r=cmul(ref,ref),t=cmul(z,z);
+        f=cmul(f,z)+r;d=3.*t;
+        if(u[3].x>3.5){f=cmul(f,z)+cmul(r,ref);d=4.*cmul(t,z);}
+      }
+      float stepLocal=u[3].w*exp2(base-exponent);
+      delta=cmul(f,delta)+pos*stepLocal;
+      dz=cmul(d,dz)+vec2(stepLocal,0.);
+      if(family!=6)dy=cmul(d,dy)+vec2(0.,stepLocal);
+      if(last>0)j++;else delta+=c/scale;
+      if(max(max(abs(dz.x),abs(dz.y)),max(abs(dy.x),abs(dy.y)))>1.e14){
+        dz*=1.e-5;dy*=1.e-5;
+      }
+      if(exponent<0. && max(abs(delta.x),abs(delta.y))>=4096.){
+        float r=min(12.,-exponent);
+        float k=exp2(-r);delta*=k;dz*=k;dy*=k;exponent+=r;
+      }
+    }
+  }else if(u[4].w>.5){
     bool julia=family==4;
     dz=vec2(0);
     int start=int(u[5].z),last=int(u[4].w)-1;
@@ -317,15 +464,17 @@ void main(){
         if(dot(e,e)<u[31].z){pixel=vec4(0,0,0,1);return;}
       }
       if(family==3){
+        dy*=sign(z+vec2(1.e-30));
         dz*=sign(z+vec2(1.e-30));
         z=abs(z);
-      }else if(family==5){z.y=-z.y;dz.y=-dz.y;}
+      }else if(family==5){z.y=-z.y;dz.y=-dz.y;dy.y=-dy.y;}
       vec2 d=2.*z, f=cmul(z,z);
       if(family==6){
         d=3.*f;
         f=cmul(f,z);
         if(u[3].x>3.5){d=4.*f;f=cmul(f,z);}
       }
+      if(family==3 || family==5)dy=cmul(d,dy)+vec2(0.,stepPx);
       dz=cmul(d,dz)+vec2(family==4?0.:stepPx,0);
       z=f+c;
     }
@@ -333,21 +482,23 @@ void main(){
     for(i=0;i<limit;i++){
       if(dot(z,z)>4.)break;
       if(family==3){
+        dy*=sign(z+vec2(1.e-30));
         dz*=sign(z+vec2(1.e-30));
         z=abs(z);
-      }else if(family==5){z.y=-z.y;dz.y=-dz.y;}
+      }else if(family==5){z.y=-z.y;dz.y=-dz.y;dy.y=-dy.y;}
       vec2 d=2.*z, f=cmul(z,z);
       if(family==6){
         d=3.*f;
         f=cmul(f,z);
         if(u[3].x>3.5){d=4.*f;f=cmul(f,z);}
       }
+      if(family==3 || family==5)dy=cmul(d,dy)+vec2(0.,stepPx);
       dz=cmul(d,dz)+vec2(family==4?0.:stepPx,0);
       z=f+c;
     }
   }
   if(i==limit){pixel=vec4(0,0,0,1);return;}
-  // Count the first crossing of radius two. Continue the escaping quadratic
+  // Count the first crossing of radius two. Continue the escaping
   // orbit only to obtain its distance, normal and smoothed colour.
   int shadeIt=i;
   if(family==0){
@@ -356,6 +507,40 @@ void main(){
       dz=2.*cmul(z,dz)+vec2(stepPx,0);
       z=cmul(z,z)+c;
       shadeIt++;
+    }
+  }
+  else{
+    // Bring the tangent columns into physical-pixel units.
+    if(family!=4 && exponent!=0.){
+      float k=exp2(exponent);dz*=k;dy*=k;exponent=0.;
+    }
+    // Continue to a common potential for the active map. A radius-two
+    // cutoff in the colour path used to draw its own circular bands.
+    for(int k=0;k<8;k++){
+      if(dot(z,z)>=(family==6?1.e8:1.e12))break;
+      if(max(max(abs(dz.x),abs(dz.y)),max(abs(dy.x),abs(dy.y)))>1.e13){
+        dz*=1.e-5;dy*=1.e-5;
+      }
+      if(family==3){
+        vec2 f=sign(z+vec2(1.e-30));
+        dz*=f;dy*=f;z=abs(z);
+      }else if(family==5){z.y=-z.y;dz.y=-dz.y;dy.y=-dy.y;}
+      vec2 d=2.*z,f=cmul(z,z);
+      if(family==6){
+        d=3.*f;f=cmul(f,z);
+        if(u[3].x>3.5){d=4.*f;f=cmul(f,z);}
+      }
+      if(family==3 || family==5)dy=cmul(d,dy)+vec2(0.,stepPx);
+      dz=cmul(d,dz)+vec2(family==4?0.:stepPx,0);
+      z=f+c;
+      shadeIt++;
+    }
+    if(family==3 || family==5){
+      // The ship and tricorn are not holomorphic. Pull the radius
+      // gradient back through both columns of the real Jacobian.
+      vec2 axis=normalize(z);
+      vec2 g=vec2(dot(axis,dz),dot(axis,dy));
+      dz=cmul(axis,vec2(g.x,-g.y));
     }
   }
   pixel=vec4(silver(z,dz,float(shadeIt),exp2(exponent)),1.);

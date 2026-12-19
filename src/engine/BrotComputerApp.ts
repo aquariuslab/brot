@@ -64,7 +64,7 @@ export interface BrotComputerSnapshot {
   readonly diving: boolean;
   readonly zoomLabel: string; // e.g. "1.00e+00", "2.40e+18", "3.16e+35"
   readonly maxIter: number;
-  readonly precisionMode: "double" | "perturbation_bla" | "metropolis";
+  readonly precisionMode: "double" | "perturbation_bla" | "perturbation" | "metropolis";
   readonly refOrbitLen: number;
   readonly blaNodes: number;
   readonly glitchRebases: number;
@@ -698,7 +698,7 @@ export class BrotComputerApp implements BrotComputerController {
       }
       // A deliberate hold flies into the precise point under a single finger.
       // The second pointer inherits that same view and takes over immediately.
-      if (this.family==="mandelbrot" && this.tap && !this.pointerShift && this.activePointers.size===1 &&
+      if (this.tap && !this.pointerShift && this.activePointers.size===1 &&
           performance.now()-this.tap.t>380) {
         const rect=this.fullRect();
         const [finger]=this.activePointers.values();
@@ -718,7 +718,7 @@ export class BrotComputerApp implements BrotComputerController {
           const a=this.pool.aim(d.targetX,d.y,this.buildFrameInput(true));
           if(a){
             const point=this.pointAt(a.u,a.v);
-            const target=acquire(point.re,point.im,point.log);
+            const target=this.family==="mandelbrot" ? acquire(point.re,point.im,point.log) : undefined;
             d.anchor=target??point;d.resident=false;
             if(target)d.follow=false;
           }
@@ -1085,7 +1085,7 @@ export class BrotComputerApp implements BrotComputerController {
     const [halfW,halfH]=this.offsetAt(1,1,this.log10Zoom);
     // A named spiral is exact only on its own small eye or label. Every
     // other touch searches the local orbit under that fingertip.
-    for(const index of [3,2,4]){
+    if(this.family==="mandelbrot") for(const index of [3,2,4]){
       const spec=CURATED_LANDMARKS.mandelbrot[index];
       const re=decimalStringToQ736(spec.centerRe), im=decimalStringToQ736(spec.centerIm);
       const u=.5+.5*Number(re-this.centerReQ)/Number(halfW);
@@ -1097,7 +1097,7 @@ export class BrotComputerApp implements BrotComputerController {
     }
     const a=this.pool.aim(x,y,this.buildFrameInput(true));
     const u=a?.u??x,v=a?.v??y;
-    return {anchor:this.pointAt(u,v),u,v,follow:true};
+    return {anchor:this.pointAt(u,v),u,v,follow:!isMetropolisFamily(this.family)};
   }
 
   private pointAt(x: number, y: number) {
@@ -1156,7 +1156,9 @@ export class BrotComputerApp implements BrotComputerController {
     this.centerReQ = re;
     this.centerImQ = im;
     this.log10Zoom = nextZoom;
-    if (!isMetropolisFamily(this.family) && this.family !== "newton") {
+    if(this.family==="newton"){
+      this.maxIter=Math.max(this.maxIter,128+64*Math.ceil(Math.max(0,nextZoom-1.75)/4));
+    }else if (!isMetropolisFamily(this.family)) {
       // Smoothly scale iteration ceiling with zoom depth so filaments stay rich at deep zoom
       const adaptiveIter = Math.min(100_000, Math.max(512,
         256*Math.ceil((512+Math.max(0,nextZoom)*80)/256)));
@@ -1355,9 +1357,8 @@ export class BrotComputerApp implements BrotComputerController {
   private readPrecision(): BrotComputerSnapshot["precisionMode"] {
     return isMetropolisFamily(this.family)
       ? "metropolis"
-      : (this.family === "mandelbrot" || this.family === "burning_ship") && this.log10Zoom > (this.family==="mandelbrot"?1.75:12.5)
-        ? "perturbation_bla"
-        : "double";
+      : this.log10Zoom<=1.75 ? "double"
+      : this.family==="mandelbrot" ? "perturbation_bla" : "perturbation";
   }
 
   private dockSnapshot(): BrotDockSnapshot {
@@ -1489,7 +1490,7 @@ export class BrotComputerApp implements BrotComputerController {
       }
     }
     const d=this.dive;
-    if (!d || this.family!=="mandelbrot") return input;
+    if (!d) return input;
     let target=d.targetX;
     // A lift can arrive between two clocks. Apply its final horizontal
     // displacement at the display time, without another simulation step.
@@ -1499,7 +1500,7 @@ export class BrotComputerApp implements BrotComputerController {
     }
     if(d.previousLog===this.log10Zoom&&target===d.targetX)return input;
     const log=v!.ex.br_hold_display(v!.reg,this.computer.untilNextTick());
-    const a=d.anchor,relative=origin(a.re,a.im,a.log>onset);
+    const a=d.anchor,relative=this.family==="mandelbrot" && origin(a.re,a.im,a.log>onset);
     const [dx,dy]=this.offsetAt(target,d.y,log,!!relative);
     const re=(relative?rechart(a.re,relative.re,a.log,log):a.re)-dx;
     const im=(relative?rechart(a.im,relative.im,a.log,log):a.im)-dy;

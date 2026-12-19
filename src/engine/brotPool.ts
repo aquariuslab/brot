@@ -2,6 +2,7 @@ import {returnMap,coordinate,shift,origin,chart} from "./returnMap";
 // Build the high-precision reference once per view, then submit the native optical pass.
 // SIMD workers handle CPU fallback and the two Metropolis families.
 
+import { rationalOrbit } from "./rational";
 import { ParentDensity } from "./parentDensity";
 import { compileProgram } from "./worldFiles";
 import { NativePlate, type PlateMachine } from "./nativePlate";
@@ -59,6 +60,7 @@ export interface BrotWasmExports extends PlateMachine {
   ss_brot_center_re_ptr(): number;
   ss_brot_center_im_ptr(): number;
   ss_brot_ref_orbit_ptr(): number;
+  br_rational(count:number): number;
   ss_brot_bla_ptr(): number;
   ss_brot_probe_out_ptr(): number;
   ss_brot_rgba_ptr(byteLen: number): number;
@@ -352,6 +354,7 @@ export class SoftspaceBrotPool {
   private activeH = 0;
   private activeStage: 0 | 1 | 2 = 0;
   private activeSceneGen = -1;
+  private movingOrbit:BrotFrameInput|null=null;
   private activeUsesShared = false;
   private activeMode: "escape" | "tonemap" = "escape";
   private frameInFlight = false;
@@ -503,8 +506,14 @@ export class SoftspaceBrotPool {
   invalidateScene(keepMetroDensity = false): void {
     this.sceneGen++;
     this.workerPrepGen++;
-    this.activeFrameId = ++this.frameSeq; // Stale worker strips from the prior scene are dropped immediately
-    this.frameInFlight = false;
+    // Preserve one native sample in progress during a continuous flight.
+    // Its original pose and generation travel with it. A changed family,
+    // size or release supersedes the sample before the next presentation.
+    if(!this.frameInFlight || !this.movingOrbit || this.activeMode!=="escape"){
+      this.activeFrameId = ++this.frameSeq;
+      this.frameInFlight = false;
+      this.movingOrbit=null;
+    }
     this.settledVal = false;
     this.presentedStageVal = 0;
     // The old plate is still on screen until the next submission.
@@ -513,9 +522,12 @@ export class SoftspaceBrotPool {
     this.lastContentKey = null;
     this.metroNeedsTonemap = false;
     this.metroPendingFinalTonemap = false;
+    // one in-flight motion exposure may finish. renderOrBlit checks its
+    // family, pose and gesture before admitting a single presentation.
+    if(this.motionFold && !this.motionFold.complete && this.fold)return;
     if (!keepMetroDensity) {
       this.fold?.stop();
-      this.fold=null;
+      this.fold=null;this.motionFold=null;
       this.densities.fill(undefined);
       this.frozenEven=null;
       this.metroSessionId = ++this.metroSessionSeq;
@@ -578,6 +590,7 @@ export class SoftspaceBrotPool {
   private work=0;
   private bank=0;
   private fold:ParentDensity|null=null;
+  private motionFold:{scene:number;pose:BrotFrameInput;complete:boolean}|null=null;
   private retiring?:Promise<void>;
 
   drained(){return this.retiring ?? Promise.resolve()}
@@ -707,7 +720,7 @@ export class SoftspaceBrotPool {
   }
 
   private shouldUsePerturbation(family: FractalFamilyId, log10Zoom: number): boolean {
-    return ((family==="mandelbrot" || family==="julia") && log10Zoom>1.75) || (family==="burning_ship" && log10Zoom>12.5);
+    return ((family==="mandelbrot" || family==="julia" || family==="tricorn" || family==="burning_ship" || family==="multibrot" || family==="newton") && log10Zoom>1.75);
   }
 
   private packUniformsAndRef(rw: number, rh: number, input: BrotFrameInput): { refChanged: boolean } {
@@ -749,6 +762,11 @@ export class SoftspaceBrotPool {
     u[U_DC_BOUND_MANT] = dcMant;
     u[U_DC_BOUND_EXP] = dcExp;
 
+    if(isMetropolisFamily(input.family)){
+      const words=new Uint32Array(u.buffer,u.byteOffset+39*8,2*BIG_WORDS);
+      q736ToWords(input.centerReQ,words,0);
+      q736ToWords(input.centerImQ,words,BIG_WORDS);
+    }
     if(nested)returnMap(u,input.centerReQ,input.centerImQ);
     let refChanged = false;
     if (usePert && this.mainEx) {
@@ -760,12 +778,13 @@ export class SoftspaceBrotPool {
       // both components of C at this exact instant, independent of scale.
       const julia=input.family==="julia";
       const bound=nested?-704:julia?0:8*Math.ceil(dcLog2/8);
-      const jr=julia?input.juliaRe:0, ji=julia?input.juliaIm:0;
+      const jr=julia?input.juliaRe:(input.family==="multibrot"||input.family==="newton")?input.power:0, ji=julia?input.juliaIm:+input.novaFlag;
       const prior=this.refCacheKey;
       const key=prior && prior[0]===famIdx && prior[1]===re &&
         prior[2]===im && prior[3]===bound && prior[4]===jr && prior[5]===ji ? prior :
         [famIdx,re,im,bound,jr,ji] as const;
-      const needed=nested?9:Math.min(REF_MAX_LEN,u[U_MAX_ITER]);
+      const tangent=input.family==="burning_ship" || input.family==="multibrot" || input.family==="tricorn";
+      const needed=nested?9:Math.min(REF_MAX_LEN*(tangent && this.optics.available?2:1),u[U_MAX_ITER]);
       // A rewind can restore a lower iteration limit inside the same
       // octave. A longer reference must not start that frame past its limit.
       if (key !== this.refCacheKey || needed < this.refOrbitLenVal ||
@@ -780,7 +799,9 @@ export class SoftspaceBrotPool {
         new Uint32Array(mem, this.mainEx.ss_brot_center_im_ptr(), BIG_WORDS).set(this.centerImWords);
 
         const refLimit=needed;
-        this.refOrbitLenVal = this.mainEx.ss_v12_reference(famIdx, refLimit) >>> 0;
+        this.refOrbitLenVal = input.family==="newton"
+          ? this.mainEx.br_rational(rationalOrbit(new Float64Array(mem,this.mainEx.ss_brot_ref_orbit_ptr(),refLimit*2),re,im,input.power,input.novaFlag))
+          : this.mainEx.ss_v12_reference(famIdx, refLimit) >>> 0;
         const freshU = new Float64Array(this.mainEx.memory.buffer, this.mainEx.ss_brot_uniforms_ptr(), UNIFORM_SLOTS);
         this.blaNodesVal = Math.round(freshU[U_BLA_NODES]);
         this.blaLevelsVal = Math.round(freshU[U_BLA_LEVELS]);
@@ -805,13 +826,16 @@ export class SoftspaceBrotPool {
   /** Exact synchronous per-pixel probe matching WASM perturbation+BLA+rebasing math to the exact device pixel. */
   aim(nx:number,ny:number,input:BrotFrameInput) {
     const ex=this.mainEx;
-    if(!ex || input.family!=="mandelbrot")return null;
+    // A density plate integrates visits. It has no escape boundary to
+    // steer towards. Preserve the exact selected orbit window in that case.
+    if(!ex || isMetropolisFamily(input.family))return null;
     const {nativeW:w,nativeH:h}=this.computeTargetDims(input.cssWidth,input.cssHeight,input.dpr,2);
     this.packUniformsAndRef(w,h,input);
     new Float64Array(ex.memory.buffer,ex.ss_brot_uniforms_ptr(),UNIFORM_SLOTS).set(this.uniforms);
-    if(!ex.br_aim((nx-.5)*w,(.5-ny)*h))return null;
+    const sy=input.family==="burning_ship"?-1:1;
+    if(!ex.br_aim((nx-.5)*w,(.5-ny)*h*sy))return null;
     const q=new Float64Array(ex.memory.buffer,ex.ss_brot_probe_out_ptr(),8);
-    return {u:.5+q[5]/w,v:.5-q[6]/h,distance:q[7]};
+    return {u:.5+q[5]/w,v:.5-sy*q[6]/h,distance:q[7]};
   }
 
   probePixel(nx: number, ny: number, input: BrotFrameInput): PixelProbeResult {
@@ -923,7 +947,7 @@ export class SoftspaceBrotPool {
     if (
       msg.frameId !== this.activeFrameId ||
       !this.frameInFlight ||
-      this.activeSceneGen !== this.sceneGen
+      (this.activeSceneGen !== this.sceneGen && !(this.movingOrbit && this.activeMode==="escape"))
     ) {
       if (msg.buffer && lane >= 0) this.transferRing.returnBuffer(lane, msg.buffer);
       return;
@@ -943,7 +967,7 @@ export class SoftspaceBrotPool {
       if(++this.bandsDone===this.bandQueue.length){
         this.frameInFlight=false;
         this.lastGlitchRebasesVal=this.activeGlitchRebases;
-        this.readyPlate={scene:this.activeSceneGen,stage:this.activeStage,settled:this.activeStage===2,pose:this.lastContentKey?.pose};
+        this.readyPlate={scene:this.activeSceneGen,stage:this.activeStage,settled:this.activeStage===2,pose:this.movingOrbit??this.lastContentKey?.pose};
       }else this.handOutBand(lane);
       return;
     }
@@ -982,7 +1006,7 @@ export class SoftspaceBrotPool {
         this.presentCtx.putImageData(this.assembleImg, 0, 0);
         const settled=this.activeStage===2 && (this.activeMode!=="tonemap" ||
           (this.metroWavesDone>=this.metroWavesTotal && this.metroSamplesVal>=this.metroTargetVal && this.metroTargetVal>0));
-        this.readyPlate={scene:this.activeSceneGen,stage:this.activeStage,settled,pose:this.activeMode==="escape"?this.lastContentKey?.pose:undefined};
+        this.readyPlate={scene:this.activeSceneGen,stage:this.activeStage,settled,pose:this.activeMode==="escape"?(this.movingOrbit??this.lastContentKey?.pose):undefined};
       }
       return;
     }
@@ -1015,7 +1039,7 @@ export class SoftspaceBrotPool {
     this.densities.fill(undefined);
   }
 
-  private startMetroSession(nativeW: number, nativeH: number, input: BrotFrameInput): void {
+  private startMetroSession(nativeW: number, nativeH: number, input: BrotFrameInput, heads=0): void {
     const nWorkers = this.workers.length;
     if (nWorkers === 0) return;
 
@@ -1057,6 +1081,8 @@ export class SoftspaceBrotPool {
       if(!this.ensurePresentCanvas(this.width||nativeW,this.height||nativeH)||!this.presentCtx)return;
       this.uniforms[U_METRO_MONO]=input.family==="buddhabrot"?1:0;
       const session=this.metroSessionId;
+      const motion=this.motionFold=heads?{scene:this.sceneGen,pose:input,complete:false as boolean}:null;
+      this.uniforms[38]=heads;
       this.fold=new ParentDensity(this.workers,this.mainEx!.memory,this.work,this.work+280000*4,
          session,nativeW,nativeH,input.metroSeedBase>>>0,METRO_SLOT_SPECS,this.uniforms.slice(),this.presentCtx,{
         progress:(wave,accepted,requests)=>{
@@ -1069,10 +1095,12 @@ export class SoftspaceBrotPool {
           if(session!==this.metroSessionId || !this.presentCanvas || this.disposed)return;
           this.uniforms.set(norms,U_METRO_NORM_R);
           const settled=wave===this.metroWavesTotal;
-          this.readyPlate={scene:this.sceneGen,stage:settled?2:1,settled};
+          if(motion)motion.complete=true;
+          this.readyPlate=motion ? {scene:motion.scene,pose:motion.pose,stage:1,settled:false}
+            : {scene:this.sceneGen,stage:settled?2:1,settled};
         },
         failure:e=>{this.failed=true;console.error("Brot observation failed",e)}
-      });
+      },heads);
       this.fold.project(this.x,this.y,this.width||nativeW,this.height||nativeH);
       this.fold.start();
       return;
@@ -1166,6 +1194,7 @@ export class SoftspaceBrotPool {
     this.activeSceneGen = this.sceneGen;
     this.activeUsesShared = sharedRgba !== null;
     this.activeMode = "tonemap";
+    this.movingOrbit=null;
     this.bandQueue = plan.bands;
     this.bandCursor = 0;
     this.bandsDone = 0;
@@ -1208,10 +1237,18 @@ export class SoftspaceBrotPool {
 
     const { rw,rh,nativeW, nativeH } = this.computeTargetDims(input.cssWidth, input.cssHeight, input.dpr, 2);
 
-    const useLanes = isMetropolisFamily(input.family) || !this.optics.available || input.family === "newton" ||
-      (input.family !== "mandelbrot" && input.family !== "julia" && input.log10Zoom > 2.25);
+    const useLanes = isMetropolisFamily(input.family) || !this.optics.available;
     if (useLanes && !this.workers.length) this.startLanes?.();
     if (useLanes && (!this.workers.length || this.readyCount !== this.workers.length)) return false;
+    const shot=this.frameInFlight && this.movingOrbit;
+    if(shot && (!useLanes || !input.isInteractive || shot.family!==input.family ||
+       shot.landmarkId!==input.landmarkId || shot.palette!==input.palette ||
+       shot.exposure!==input.exposure || shot.dpr!==input.dpr ||
+       shot.cssWidth!==input.cssWidth || shot.cssHeight!==input.cssHeight)){
+      this.movingOrbit=null;
+      this.activeFrameId=++this.frameSeq;
+      this.frameInFlight=false;
+    }
     if(useLanes)this.consumePlate(ctx,rw,rh,input);
     if (isMetropolisFamily(input.family)) {
       const geoKey = [
@@ -1225,10 +1262,17 @@ export class SoftspaceBrotPool {
       ].join("|");
       const visKey = `${geoKey}|${input.palette}|${input.exposure}`;
 
-      if (geoKey !== this.metroKey) {
+      const running=this.motionFold;
+      if(running && !running.complete && input.isInteractive &&
+         input.family===running.pose.family && input.landmarkId===running.pose.landmarkId &&
+         input.palette===running.pose.palette && input.exposure===running.pose.exposure &&
+         input.dpr===running.pose.dpr && nativeW===this.metroW && nativeH===this.metroH)
+        return this.hasCompletedFrame;
+      if (geoKey !== this.metroKey || running?.complete) {
+        const heads=this.work && input.isInteractive && geoKey!==this.metroKey ? 6 : 0;
         this.metroKey = geoKey;
         this.metroVisualKey = visKey;
-        this.startMetroSession(nativeW, nativeH, input);
+        this.startMetroSession(nativeW, nativeH, input,heads);
       } else if (visKey !== this.metroVisualKey) {
         this.metroVisualKey = visKey;
         this.metroLastInput = input;
@@ -1257,7 +1301,7 @@ export class SoftspaceBrotPool {
     // Cancel any background Metropolis session if switched back to an escape-time family
     if (this.metroKey !== "") {
       this.fold?.stop();
-      this.fold=null;
+      this.fold=null;this.motionFold=null;
       this.metroKey = "";
       this.metroVisualKey = "";
       this.metroSessionId = ++this.metroSessionSeq;
@@ -1281,8 +1325,7 @@ export class SoftspaceBrotPool {
       p.exposure===input.exposure && p.phaseShift===input.phaseShift ?
       prev : {generation:ctx.generation,w:nativeW,h:nativeH,pose:input};
 
-    if (this.mainEx && this.optics.available && input.family!=="newton" &&
-        (input.family==="mandelbrot" || input.family==="julia" || input.log10Zoom<=2.25)) {
+    if (this.mainEx && this.optics.available) {
       if (!ctx.exposed && this.lastContentKey===contentKey && this.presentedSceneGen===this.sceneGen && this.settledVal) return true;
       if (this.optics.compiling) return false;
       this.packUniformsAndRef(nativeW,nativeH,input);
@@ -1425,6 +1468,7 @@ export class SoftspaceBrotPool {
     this.activeSceneGen = this.sceneGen;
     this.activeUsesShared = !!this.work || sharedRgba !== null;
     this.activeMode = "escape";
+    this.movingOrbit=stage===0 ? input : null;
     this.activeGlitchRebases = 0;
     this.bandQueue = plan.bands;
     this.bandCursor = 0;
@@ -1472,7 +1516,7 @@ export class SoftspaceBrotPool {
 
   private releaseLanes(): void {
     this.fold?.stop();
-    this.fold=null;
+    this.fold=null;this.motionFold=null;
     if(this.work && this.workers.length){
       // The next stage borrows these pages only after every outstanding
       // synchronous store has finished in each worker's message queue.

@@ -46,7 +46,7 @@ export class ParentDensity {
     private workers:Worker[],private memory:WebAssembly.Memory,
     work:number,receipt:number,session:number,private w:number,h:number,
     private seed:number,private specs:readonly Band[],private u:Float64Array,
-    private ctx:CanvasRenderingContext2D,private observe:Observer
+    private ctx:CanvasRenderingContext2D,private observe:Observer,private heads=0
   ){
     this.generation=session
     this.end=144/workers.length
@@ -127,7 +127,7 @@ export class ParentDensity {
         await this.draw()
         continue
       }
-      if(this.wave===this.end)break
+      if(this.wave===this.end || (this.heads && this.wave))break
       if(this.paired && this.wave && this.committed===this.wave)await this.plan(2)
       if(this.stopped)return
       await this.advance(this.wave,true,this.paired?1:0)
@@ -205,7 +205,8 @@ export class ParentDensity {
         this.ledger[index]=a.orbits
         this.ledger[index+1]=a.accepted
         this.accepted+=a.accepted
-        this.requested+=this.specs[m===6?i:i*2].proposals
+        const budget=this.specs[m===6?i:i*2].proposals
+        this.requested+=this.heads?this.heads*Math.floor(budget/64):budget
       }else if(this.ledger[index]!==a.orbits||this.ledger[index+1]!==a.accepted)
         throw Error('Different Metropolis prefix')
       this.executions++
