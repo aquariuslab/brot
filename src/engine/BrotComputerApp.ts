@@ -1,3 +1,4 @@
+import {holdDensity} from "./caustic";
 import {acquire} from "./branch";
 import {readCoordinate,returnEntry,opticalOrigin,atRoot,chart,coordinate,origin,onset,rechart,shift} from "./returnMap";
 // Eight-family explorer with Q32.736 gesture anchors and 68-word XOR history.
@@ -1116,6 +1117,16 @@ export class BrotComputerApp implements BrotComputerController {
         const spec=CURATED_LANDMARKS.mandelbrot[index];
         const held=hit(decimalStringToQ736(spec.centerRe),decimalStringToQ736(spec.centerIm),hint&&index===3);
         if(held)return held;
+      }
+    }
+    if(isMetropolisFamily(this.family)){
+      const [halfRe,halfIm]=this.offsetAt(1,1,this.log10Zoom);
+      const p=this.pointAt(x,y);
+      const z=holdDensity(p.re,p.im,2*Math.abs(Number(halfRe))*2**-FRAC_BITS/rect.height);
+      if(z){
+        const u=.5+.5*Number(z.im-this.centerImQ)/Number(halfIm);
+        const v=.5+.5*Number(z.re-this.centerReQ)/Number(halfRe);
+        if(u>0&&u<1&&v>0&&v<1)return {anchor:{...z,log:this.log10Zoom},u,v,follow:false};
       }
     }
     const a=this.pool.aim(x,y,this.buildFrameInput(true));

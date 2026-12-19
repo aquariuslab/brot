@@ -1,3 +1,4 @@
+import {densityOrbit} from "./caustic";
 import {returnMap,coordinate,shift,origin,chart,opticalOrigin} from "./returnMap";
 // Build the high-precision reference once per view, then submit the native optical pass.
 // SIMD workers handle CPU fallback and the two Metropolis families.
@@ -771,6 +772,7 @@ export class SoftspaceBrotPool {
       if(Math.abs(u[U_CENTER_IM])<=.5*rw*ps.mant*2**ps.exp)
         u[U_CENTER_IM]=Number(input.centerImQ)*2**-FRAC_BITS;
       const words=new Uint32Array(u.buffer,u.byteOffset+39*8,2*BIG_WORDS);
+      densityOrbit(u,input.centerReQ,input.centerImQ);
       q736ToWords(input.centerReQ,words,0);
       q736ToWords(input.centerImQ,words,BIG_WORDS);
     }

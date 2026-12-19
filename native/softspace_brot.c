@@ -4268,6 +4268,7 @@ BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, 
     const int replay=trace && br_private->read;
     if(lane_addr && br_private->recording && !br_private->field->span)br_private->threshold=UINT32_MAX;
 #endif
+    int started=0;
     uint32_t total_accepted = 0;
     uint32_t total_orbits = 0;
 
@@ -4345,7 +4346,7 @@ BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, 
            otherwise empty prefix, identically during full observation.
            Resume the unmodified stream before the remaining 58 chains. */
         const MetroRng resume=rng;
-        const int recover=ch==5 && !total_orbits && !cur_hits && min_iter>=420 &&
+        const int recover=ch==5 && !started && !cur_hits && min_iter>=420 &&
                           ss_max(view.hr,view.hi)<1.e-7;
         double axis=center_im,scale=inv_scale;
         if(recover){
@@ -4358,6 +4359,19 @@ BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, 
             if(trace && !cur_hits)__builtin_memset(BF->keys,0,sizeof(BF->keys));
 #endif
         }
+        if(cur_hits)started=1;
+        // A regular chain takes precedence. Only a vacant chain in
+        // the verified escape band may use this stationary branch.
+        int tangent=deep && !cur_hits && g_uniforms[22]==1. &&
+            g_uniforms[17]>=min_iter && g_uniforms[17]<max_iter &&
+            g_uniforms[21]>1. && g_uniforms[20]>0.;
+        if(tangent){
+            cur_re=cur_im=0.;
+            cur_re_buf[1]=(float)g_uniforms[10];cur_im_buf[1]=(float)g_uniforms[11];
+            cur_hits=metro_hit(&view,cur_re_buf[1],cur_im_buf[1]);
+            cur_len=(int)g_uniforms[17];width=g_uniforms[20];
+        }
+        const int sampled=tangent;
         if (cur_hits <= 0) continue;
 
         /* the width is fixed for the entire chain, retaining a symmetric
@@ -4365,8 +4379,8 @@ BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, 
         double base=width>0.?ss_min(r_min,.055*width):r_min;
         double spread=width>0.?ss_log(ss_min(r_max,1.6*width)/base):log_ratio;
         MetroDisk disk;
-        int compact=deep && metro_disk(&disk,&chart,&view,width);
-        int shown=cur_len;
+        int compact=deep && !tangent && metro_disk(&disk,&chart,&view,width);
+        int shown=tangent?2:cur_len;
         /* Short burn-in (12 steps) before accumulating */
         for (uint32_t st = 0; st < steps_per_chain + 12U; ++st) {
             double prop_re, prop_im;
@@ -4395,8 +4409,16 @@ BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, 
             int32_t prop_len = 0;
             int32_t prop_hits=(compact && !is_global)?
                 metro_one(&disk,&view,prop_re,prop_im,prop_re_buf,prop_im_buf):-1;
+            if(tangent && !is_global){
+                // z_k(c+h)=z_k(c)+z_k''(c)h²/2+R. The branch
+                // enclosure proves one eligible visit and its escape.
+                const double r=prop_re/width,i=prop_im/width,x=r*r-i*i,y=2.*r*i;
+                prop_re_buf[1]=(float)(g_uniforms[10]+g_uniforms[18]*x-g_uniforms[19]*y);
+                prop_im_buf[1]=(float)(g_uniforms[11]+g_uniforms[19]*x+g_uniforms[18]*y);
+                prop_hits=metro_hit(&view,prop_re_buf[1],prop_im_buf[1]);
+            }
             int single=prop_hits>=0;
-            if(single)prop_len=chart.len;
+            if(single)prop_len=tangent?(int)g_uniforms[17]:chart.len;
             else prop_hits=(deep || recover) && !is_global ?
                 metro_follow(&chart,&view,prop_re,prop_im,min_iter,max_iter,prop_re_buf,prop_im_buf,&prop_len,1) :
                 metro_trace_orbit(prop_re,prop_im,min_iter,max_iter,&view,prop_re_buf,prop_im_buf,&prop_len);
@@ -4451,7 +4473,7 @@ BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, 
                 if((deep || recover) && is_global){
                     /* only an accepted global jump replaces the live chart. */
                     metro_refine(&chart,&view,0,min_iter,max_iter,prop_re,prop_im,0,0,0,0);
-                    compact=0;prop_re=prop_im=0.;
+                    tangent=compact=0;prop_re=prop_im=0.;
                 }
                 cur_re = prop_re;
                 cur_im = prop_im;
@@ -4467,7 +4489,7 @@ BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, 
         if(postponed)repeat_current(dens,W,H,cur_re_buf,cur_im_buf,cur_len,cur_hits,center_re,axis,scale,postponed);
         if(recover && trace)__builtin_memset(BF->keys,0,sizeof(BF->keys));
 #endif
-        if(recover)rng=resume;
+        if(recover || sampled)rng=resume;
     }
 
 #ifdef __wasm__
