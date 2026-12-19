@@ -581,6 +581,18 @@ _Static_assert(sizeof(BrFold)<=245760,"use only the resident escape arrays");
 #define FIELD_END (764u*65536u)
 #define LANE_COUNT 6u
 #define SLOT_FLOATS ((FIELD_END-FIELD_BEGIN)/4u/LANE_COUNT)
+/* A moving observation is one batch per active slot. Carry the final
+ * binary32 density by world address through its halo windows. The leading
+ * rows are still accumulated in the ordinary dense field, so saturation
+ * can abandon this representation without losing any scheduled work. */
+enum { BR_CELLS=32768, BR_RESERVED=86144, BR_ROWS=8192 };
+typedef struct {
+    uint64_t key[36];
+    uint32_t used,accepted,orbits,state,origin,span;
+    uint16_t head[BR_ROWS],next[BR_CELLS];
+    struct {uint32_t pixel;float value;} cell[BR_CELLS];
+} BrField;
+_Static_assert(sizeof(BrField)+7<=BR_RESERVED*4u,"resident field");
 typedef struct {
     double   uniforms[BROT_UNIFORM_SLOTS];
     uint32_t center_re[BROT_BIG_WORDS];
@@ -614,6 +626,8 @@ typedef struct {
     uint8_t *map;
     uint32_t read,threshold,ready,collect,terms,unique,abort_fold;
     uint64_t stats[16];
+    BrField *field;
+    unsigned recording;
 
 } BrLane;
 _Static_assert(sizeof(BrLane)<=LANE_STRIDE-LANE_STACK,"lane overflow");
@@ -2070,121 +2084,445 @@ BROT_EXPORT int br_rational(int count){
     return count;
 }
 #endif
-// For F(z) = ((d-1)z + z^(1-d))/d, compute the divided difference
-// directly. The expression remains defined when z and the reference agree.
-static int rational_delta(double *zr,double *zi,double px,double py,int deg,int nova){
-    double unit=ss_ldexp(g_uniforms[U_PSCALE_MANT],(int)g_uniforms[U_PSCALE_EXP]);
-    double dx=px*unit,dy=py*unit,dr=nova?0.:dx,di=nova?0.:dy;
-    for(int j=0;j<g_ref_len;j++){
-        double r=g_ref_orbit[2*j],s=g_ref_orbit[2*j+1],x=r+dr,y=s+di;
-        *zr=x;*zi=y;
-        if(j+1==g_ref_len || ss_fabs(dr)+ss_fabs(di)>.001)return j;
-        double ar=r*r-s*s,ai=2*r*s,br=x*x-y*y,bi=2*x*y;
-        double den=ar*ar+ai*ai,m=br*br+bi*bi;
-        if(den<1.e-32 || m<1.e-32)return j;
-        ar/=den;ai/=-den;br/=m;bi/=-m;
-        double p=ar*br-ai*bi,q=ar*bi+ai*br;
-        if(deg==5){
-            double t=p*(ar+br)-q*(ai+bi);
-            q=p*(ai+bi)+q*(ar+br);p=t;
-        }
-        double a=(deg-1.-p*(r+x)+q*(s+y))/deg,b=-(q*(r+x)+p*(s+y))/deg;
-        double t=a*dr-b*di+(nova?dx:0.);
-        di=a*di+b*dr+(nova?dy:0.);dr=t;
-    }
-    return 0;
+/* The map is N(z) = ((d-1)z + z^(1-d))/d on the sphere, d = 3 or 5.
+ * With F = z^d - 1 it is a map of F alone,
+ *     F' = (1+F)(1 - F/(d(1+F)))^d - 1 = kap F^2 (1 + h1 F + h2 F^2 + h3 F^3 ..),
+ * kap = (d-1)/(2d), and its boettcher coordinate at F = 0 is
+ *     b = kap F (1 + a1 F + a2 F^2 + a3 F^3 ..),
+ *     a1 = h1/2, a2 = (h2 + a1 kap - a1^2)/2, a3 = (h3 + 2 a1 kap h1 - 2 a1 a2)/2.
+ *     d = 3: kap 1/3,  a = -5/9, 59/162, -377/1458
+ *     d = 5: kap 2/5,  a = -3/5, 41/100, -741/2500
+ * G = -log|b| doubles on every step inside the immediate basin of a root.
+ * That basin lies inside the root's sector |arg(z/root)| < pi/d and its
+ * other first preimages lie outside it, so the first step k of the final
+ * run of one sector is the step that enters it, and Gam = G / 2^(n-k) is
+ * the potential of the pixel's own fatou component: -log|beta|, beta the
+ * riemann map of that component. The distance to the julia set is
+ * sinh(Gam)/|grad Gam| within the koebe factor two.
+ *
+ */
+
+typedef struct {
+    int32_t resolved;   /* 1: arrived at a root or an attracting cycle. 0: on the set to working precision */
+    int32_t period;     /* 1 for a root or a fixed point */
+    double  count;      /* true index of the arrival sample */
+    double  first;      /* first index of the final run of one sector */
+    double  smooth;     /* continuous count, the index at which |b| reaches 1e-6 (d-1)/2 */
+    double  gam;        /* component potential: G/2^(n-k), or -log|multiplier| for nova */
+    double  turn;       /* log2 of the component potential: the phase of the rings */
+    double  wave;       /* length of one ring in device pixels */
+    double  d_px;       /* distance to the julia set, or to the bifurcation locus, device pixels */
+    double  nx, ny;     /* unit normal, toward the centre of the component */
+    double  reach;     /* peak spherical derivative across the critical orbit, per pixel */
+    double  angle;      /* lamp angle before the phase */
+    double  ax, ay;     /* the converged point: the root, or the mean of the cycle */
+} BasinSample;
+
+static inline void basin_mul(double ar, double ai, double br, double bi, double *cr, double *ci) {
+    *cr = ar * br - ai * bi;
+    *ci = ar * bi + ai * br;
 }
+
+/* z^(d-1) */
+static inline void basin_pow(double x, double y, int five, double *pr, double *pi) {
+    double ar = x * x - y * y, ai = 2. * x * y;
+    if (five) {
+        double br = ar * ar - ai * ai;
+        ai = 2. * ar * ai;
+        ar = br;
+    }
+    *pr = ar;
+    *pi = ai;
+}
+
+/* z <- z + (z^(1-d) - z)/d + c, the expression of the optical path */
+static inline void basin_step(double *zr, double *zi, int five, double dd, double cr, double ci) {
+    double pr = 0., pi = 0.;
+    basin_pow(*zr, *zi, five, &pr, &pi);
+    const double m = pr * pr + pi * pi;
+    const double rr = pr / m, ri = -pi / m;
+    *zr += (rr - *zr) / dd + cr;
+    *zi += (ri - *zi) / dd + ci;
+}
+
+/* N'(z) = (d-1)/d (1 - z^-d) */
+static inline void basin_slope(double zr, double zi, int five, double kd, double *sr, double *si) {
+    double pr = 0., pi = 0.;
+    basin_pow(zr, zi, five, &pr, &pi);
+    const double xr = pr * zr - pi * zi, xi = pr * zi + pi * zr;
+    const double m = xr * xr + xi * xi;
+    *sr = kd * (1. - xr / m);
+    *si = kd * (xi / m);
+}
+
+/* nearest root by angle: the sector |arg(z/root)| < pi/d */
+static inline int32_t basin_sector(double x, double y, int five) {
+    if (!five) return (x > 0. && ss_fabs(y) < 1.7320508075688772 * x) ? 0 : (y > 0. ? 1 : 2);
+    const double ay = ss_fabs(y);
+    const int32_t s = (x > 0. && ay < 0.7265425280053609 * x) ? 0
+                    : ((0.3090169943749474 * ay + 0.9510565162951535 * x > 0.) ? 1 : 2);
+    return (y < 0. && s > 0) ? 5 - s : s;
+}
+
+/* G = -log|b(F)| and q = b'(F)/b(F), for |F| < 1/16 */
+static inline double basin_green(double Fr, double Fi, int five, double *qr, double *qi) {
+    const double kap = five ? 0.4 : (1. / 3.);
+    const double a1 = five ? -0.6 : (-5. / 9.), a2 = five ? 0.41 : (59. / 162.),
+                 a3 = five ? -0.2964 : (-377. / 1458.);
+    const double F2 = Fr * Fr + Fi * Fi;
+    double tr = 0., ti = 0., Br = 0., Bi = 0., Pr = 0., Pi = 0.;
+    basin_mul(a2 + a3 * Fr, a3 * Fi, Fr, Fi, &tr, &ti);
+    basin_mul(a1 + tr, ti, Fr, Fi, &Br, &Bi);
+    Br += 1.;
+    basin_mul(2. * a2 + 3. * a3 * Fr, 3. * a3 * Fi, Fr, Fi, &Pr, &Pi);
+    Pr += a1;
+    const double B2 = Br * Br + Bi * Bi;
+    *qr = (Pr * Br + Pi * Bi) / B2;
+    *qi = (Pi * Br - Pr * Bi) / B2;
+    if (F2 > 0.) {
+        *qr += Fr / F2;
+        *qi -= Fi / F2;
+    }
+    return -ss_log(kap) - .5 * ss_log(ss_max(F2, 1.e-300)) - .5 * ss_log(B2);
+}
+
+/* keep the derivative's mantissa in range; its binary exponent is separate */
+static inline void basin_norm(double *wr, double *wi, int32_t *we) {
+    const double m = ss_max(ss_fabs(*wr), ss_fabs(*wi));
+    if (m > 0x1p200 || (m > 0. && m < 0x1p-200)) {
+        const int32_t e = ss_ilogb_pos(m);
+        *wr = ss_ldexp(*wr, -e);
+        *wi = ss_ldexp(*wi, -e);
+        *we += e;
+    }
+}
+
+/* px, py: device pixels from the centre, y up. x0, y0: the absolute coordinate. */
+static BasinSample basin_orbit(double px, double py, double x0, double y0, int32_t deg, int32_t nova, int32_t limit) {
+    const int five = deg == 5;
+    const double dd = five ? 5. : 3., kd = (dd - 1.) / dd;
+    const double lam = five ? 0.22314355131420976 : 0.4054651081081644; /* log(d/(d-1)) */
+    const double far_r = five ? 2048. : 262144.;       /* beyond: N(z) = z (d-1)/d to rounding */
+    const double kick_r = five ? 0.0625 : 0.0009765625; /* inside: one step in logarithms */
+    const double step = ss_ldexp(g_uniforms[U_PSCALE_MANT], (int32_t)g_uniforms[U_PSCALE_EXP]);
+    int32_t last = (g_uniforms[U_USE_PERTURB] != 0. && g_ref_len > 0) ? g_ref_len - 1 : -1;
+    const double dx = px * step, dy = py * step;
+    double dr = nova ? 0. : dx, di = nova ? 0. : dy; /* difference from the reference */
+    double zr = nova ? 1. : x0, zi = nova ? 0. : y0;
+    const double cr = nova ? x0 : 0., ci = nova ? y0 : 0.;
+    /* derivative of this address in device pixels: (wr + i wi) 2^we */
+    double wr = nova?0.:g_uniforms[U_PSCALE_MANT], wi = 0.;
+    int32_t we = (int32_t)g_uniforms[U_PSCALE_EXP];
+    double skip = 0., start = 0.;
+    int32_t sector = -1;
+    /* brent's checkpoint on the critical orbit of nova */
+    double mkx = 1., mky = 0.;
+    int32_t mark_at = 0, mark_next = 1, period = 0;
+    int32_t i = 0;
+    BasinSample out = {0};
+    out.angle = 2.1707963267948966; /* cos(angle - .6) = 0: the lamp of the set */
+
+    for (i = 0; i < limit; i++) {
+        const int on_ref = i <= last;
+        int riding = 0;
+        double ar = 0., ai = 0.;
+        if (on_ref) {
+            ar = g_ref_orbit[2 * i];
+            ai = g_ref_orbit[2 * i + 1];
+            zr = ar + dr;
+            zi = ai + di;
+            /* Continue in the shared orbit while both denominators are resolved. */
+            const double a2r = ar * ar - ai * ai, a2i = 2. * ar * ai;
+            const double z2r = zr * zr - zi * zi, z2i = 2. * zr * zi;
+            riding = i < last && ss_fabs(dr) + ss_fabs(di) <= .001 &&
+                     a2r * a2r + a2i * a2i >= 1.e-32 && z2r * z2r + z2i * z2i >= 1.e-32;
+            if (!riding) last = -1;
+        }
+        const double mm = ss_max(ss_fabs(zr), ss_fabs(zi));
+        if (mm == 0.) break; /* the pole itself */
+        {
+            const int32_t s = basin_sector(zr, zi, five);
+            if (s != sector) { sector = s; start = (double)i + skip; }
+        }
+        /* an address keeps its identity in z only when its difference is not
+         * far below the reference. otherwise it stays on the shared step. */
+        const int loose = !riding || (ss_fabs(dr) + ss_fabs(di)) * 0x1p24 >= ss_fabs(ar) + ss_fabs(ai);
+
+        if (!nova && loose && mm < kick_r) {
+            /* N(z) = z^(1-d) (1 + (d-1) z^d)/d, and the return from infinity
+             * z ((d-1)/d)^jump, in logarithms. no power of z is formed. */
+            double ux = zr / mm, uy = zi / mm;
+            const double ul = ss_sqrt(ux * ux + uy * uy);
+            ux /= ul;
+            uy /= ul;
+            const double L = ss_log(mm) + ss_log(ul); /* log|z| */
+            double pr = 0., pi = 0.;
+            basin_pow(ux, uy, five, &pr, &pi); /* u^(d-1) */
+            const double er = pr * ux - pi * uy, ei = pr * uy + pi * ux; /* u^d */
+            const double zd = ss_exp(dd * L);                            /* |z|^d, 0 when deep */
+            const double f1r = 1. + (dd - 1.) * zd * er, f1i = (dd - 1.) * zd * ei;
+            const double fl = ss_sqrt(f1r * f1r + f1i * f1i);
+            const double Lk = -(dd - 1.) * L - ss_log(dd) + ss_log(fl); /* log|N(z)| */
+            double jump = ss_floor((Lk - ss_log(far_r)) / lam);
+            if (jump < 0.) jump = 0.;
+            const double mag = ss_exp(Lk - jump * lam);
+            const double nr = (pr * f1r + pi * f1i) / fl, ni = (pr * f1i - pi * f1r) / fl;
+            /* N'(z) = -(d-1)/d conj(u^d) (1 - z^d) |z|^-d, times ((d-1)/d)^jump */
+            const double gr = 1. - zd * er, gi = -zd * ei;
+            const double sr = -kd * (er * gr + ei * gi), si = -kd * (er * gi - ei * gr);
+            const double Lw = -dd * L - jump * lam;
+            const double ew = ss_floor(Lw * 1.4426950408889634);
+            const double fw = ss_exp(Lw - ew * 0.6931471805599453);
+            const double t = (wr * sr - wi * si) * fw;
+            wi = (wr * si + wi * sr) * fw;
+            wr = t;
+            we += (int32_t)ew;
+            basin_norm(&wr, &wi, &we);
+            zr = nr * mag;
+            zi = ni * mag;
+            {
+                const int32_t s = basin_sector(nr, ni, five);
+                if (s != sector) { sector = s; start = (double)i + skip + 1.; }
+            }
+            skip += jump;
+            last = -1;
+            continue;
+        }
+
+        if (!nova && !riding && mm > far_r) {
+            const double len = mm * ss_sqrt((zr / mm) * (zr / mm) + (zi / mm) * (zi / mm));
+            const double jump = ss_floor(ss_log(len / far_r) / lam);
+            if (jump >= 1.) {
+                const double f = ss_exp(-jump * lam);
+                zr *= f;
+                zi *= f;
+                wr *= f;
+                wi *= f;
+                skip += jump;
+            }
+        }
+        const double count = (double)i + skip;
+        const double m2 = zr * zr + zi * zi;
+
+        if (!nova && m2 > .25 && m2 < 4.) {
+            double pr = 0., pi = 0.;
+            basin_pow(zr, zi, five, &pr, &pi);
+            const double Fr = pr * zr - pi * zi - 1., Fi = pr * zi + pi * zr;
+            if (Fr * Fr + Fi * Fi < 0.00390625) {
+                /* the first sample inside the lobe |F| < 1/16 of a root */
+                double qr = 0., qi = 0., hr = 0., hi = 0., gr = 0., gi = 0.;
+                const double G = basin_green(Fr, Fi, five, &qr, &qi);
+                basin_mul(pr, pi, wr, wi, &hr, &hi);           /* z^(d-1) w */
+                basin_mul(qr, qi, dd * hr, dd * hi, &gr, &gi); /* (b'/b) dF/dpixel */
+                const double gl = ss_sqrt(gr * gr + gi * gi);
+                const double gm = ss_ldexp(gl, we);
+                const double run = count - start;
+                const double gam = run < 1024. ? ss_ldexp(G, -(int32_t)run) : 0.;
+                const double sc = gam < 1.e-3 ? 1. + gam * gam / 6. : (ss_exp(gam) - ss_exp(-gam)) / (2. * gam);
+                out.resolved = 1;
+                out.period = 1;
+                out.count = count;
+                out.first = start;
+                out.gam = gam;
+                out.smooth = count - ss_log2(G) + ss_log2(-ss_log(1.e-6 * (dd - 1.) / 2.));
+                out.turn = ss_log2(G);
+                out.d_px = gm > 0. ? sc * G / gm : 1.e9;
+                out.wave = gm > 0. ? ss_min(1.e9, 0.6931471805599453 * G / gm) : 1.e9;
+                if (gl > 0.) { out.nx = -gr / gl; out.ny = gi / gl; }
+                out.angle = SS_TWO_PI * (double)sector / dd;
+                out.ax = ss_cos(out.angle);
+                out.ay = ss_sin(out.angle);
+                return out;
+            }
+        }
+
+        if (nova) {
+            // The fixed cycle alone cannot see a critical orbit crossing
+            // between attraction basins. Retain the largest change in
+            // spherical position induced by one pixel of translation.
+            if (m2 < 1.e-30) {out.reach=1.e9; break;}
+            if(out.reach<1.e9){
+                double r=ss_ldexp(ss_sqrt(wr*wr+wi*wi)/(1.+m2),we);
+                out.reach=ss_max(out.reach,r);
+            }
+            if (i > 0) {
+                const double ex = zr - mkx, ey = zi - mky;
+                if (ex * ex + ey * ey < 1.e-6 * ss_max(1., m2)) { period = i - mark_at; break; }
+            }
+            if (i == mark_next) { mkx = zr; mky = zi; mark_at = i; mark_next *= 2; }
+        }
+        if(!nova || out.reach<1.e9){
+            double sr = 0., si = 0.;
+            basin_slope(zr, zi, five, kd, &sr, &si);
+            basin_mul(wr, wi, sr, si, &wr, &wi);
+            if(nova)wr+=ss_ldexp(g_uniforms[U_PSCALE_MANT],(int)g_uniforms[U_PSCALE_EXP]-we);
+            basin_norm(&wr, &wi, &we);
+        }
+
+        if (riding) {
+            /* The exact divided difference along the shared orbit. */
+            const double r = ar, s = ai, x = zr, y = zi;
+            double a_r = r * r - s * s, a_i = 2 * r * s, b_r = x * x - y * y, b_i = 2 * x * y;
+            const double den = a_r * a_r + a_i * a_i, m = b_r * b_r + b_i * b_i;
+            a_r /= den; a_i /= -den; b_r /= m; b_i /= -m;
+            double p = a_r * b_r - a_i * b_i, q = a_r * b_i + a_i * b_r;
+            if (five) {
+                const double t = p * (a_r + b_r) - q * (a_i + b_i);
+                q = p * (a_i + b_i) + q * (a_r + b_r);
+                p = t;
+            }
+            const double fa = (dd - 1. - p * (r + x) + q * (s + y)) / dd, fb = -(q * (r + x) + p * (s + y)) / dd;
+            const double t = fa * dr - fb * di + (nova ? dx : 0.);
+            di = fa * di + fb * dr + (nova ? dy : 0.);
+            dr = t;
+            continue;
+        }
+        basin_step(&zr, &zi, five, dd, cr, ci);
+    }
+
+    out.count = (double)i;
+    if (nova && period > 0) {
+        /* newton's method on the return map N_c^p(z) - z lands on the cycle
+         * at any multiplier, so a slow orbit near the edge of a component
+         * costs four passes over the cycle. */
+        double Mr = 1., Mi = 0.;
+        for (int32_t r = 0; r < 4; r++) {
+            double yr = zr, yi = zi;
+            Mr = 1.;
+            Mi = 0.;
+            for (int32_t j = 0; j < period; j++) {
+                double sr = 0., si = 0.;
+                basin_slope(yr, yi, five, kd, &sr, &si);
+                basin_mul(Mr, Mi, sr, si, &Mr, &Mi);
+                basin_step(&yr, &yi, five, dd, cr, ci);
+            }
+            const double er = yr - zr, ei = yi - zi, nr = Mr - 1., ni = Mi, n2 = nr * nr + ni * ni;
+            if (!(n2 > 0.)) break;
+            zr -= (er * nr + ei * ni) / n2;
+            zi -= (ei * nr - er * ni) / n2;
+        }
+        /* multiplier M, the sum B with zeta_p = M zeta_0 + step B, the mean */
+        double yr = zr, yi = zi, Br = 0., Bi = 0., Sr = 0., Si = 0.;
+        Mr = 1.;
+        Mi = 0.;
+        for (int32_t j = 0; j < period; j++) {
+            double sr = 0., si = 0.;
+            basin_slope(yr, yi, five, kd, &sr, &si);
+            basin_mul(sr, si, Br, Bi, &Br, &Bi);
+            Br += 1.;
+            basin_mul(Mr, Mi, sr, si, &Mr, &Mi);
+            Sr += yr;
+            Si += yi;
+            basin_step(&yr, &yi, five, dd, cr, ci);
+            // A checkpoint can span several circuits. Only the first
+            // return belongs in the multiplier, colour and derivative.
+            double dx=yr-zr,dy=yi-zi;
+            if(j+1<period && period%(j+1)==0 && dx*dx+dy*dy<1.e-20*ss_max(1.,zr*zr+zi*zi))
+                period=j+1;
+        }
+        const double mu2 = Mr * Mr + Mi * Mi;
+        const double ex = yr - zr, ey = yi - zi;
+        if (mu2 < 1. && ex * ex + ey * ey < 1.e-16 * ss_max(1., zr * zr + zi * zi)) {
+            /* the cycle moves with c: zeta_0 = step B/(1 - M). the multiplier
+             * moves by the product rule, D = sum N''(z_j) zeta_j prod N'. */
+            const double nr = 1. - Mr, ni = -Mi, n2 = nr * nr + ni * ni;
+            double tr = step * (Br * nr + Bi * ni) / n2, ti = step * (Bi * nr - Br * ni) / n2;
+            double Dr = 0., Di = 0., Pr = 1., Pi = 0.;
+            yr = zr;
+            yi = zi;
+            for (int32_t j = 0; j < period; j++) {
+                double sr = 0., si = 0., pr = 0., pi = 0., xr = 0., xi = 0., vr = 0., vi = 0.;
+                double ur = 0., ui = 0., qr = 0., qi = 0.;
+                basin_slope(yr, yi, five, kd, &sr, &si);
+                basin_pow(yr, yi, five, &pr, &pi);
+                basin_mul(pr, pi, yr, yi, &xr, &xi); /* z^d */
+                basin_mul(xr, xi, yr, yi, &vr, &vi); /* z^(d+1) */
+                const double v2 = vr * vr + vi * vi;
+                /* N''(z) = (d-1)/z^(d+1) */
+                basin_mul((dd - 1.) * vr / v2, -(dd - 1.) * vi / v2, tr, ti, &ur, &ui);
+                basin_mul(Pr, Pi, ur, ui, &qr, &qi);
+                basin_mul(Dr, Di, sr, si, &Dr, &Di);
+                Dr += qr;
+                Di += qi;
+                basin_mul(Pr, Pi, sr, si, &Pr, &Pi);
+                basin_mul(sr, si, tr, ti, &tr, &ti);
+                tr += step;
+                basin_step(&yr, &yi, five, dd, cr, ci);
+            }
+            const double gam = -.5 * ss_log(ss_max(mu2, 1.e-300));
+            const double dm = ss_sqrt(Dr * Dr + Di * Di);
+            /* toward the centre: against the gradient of |M|^2, conj(D) M */
+            const double gr = Dr * Mr + Di * Mi, gi = Dr * Mi - Di * Mr;
+            const double gl = ss_sqrt(gr * gr + gi * gi);
+            out.resolved = 1;
+            out.period = period;
+            out.first = 0.;
+            out.gam = gam;
+            /* the count for a unit error to reach 1e-6 at this multiplier */
+            out.smooth = (double)period * 13.815510557964274 / ss_max(gam, 1.e-12);
+            out.turn = ss_log2(ss_max(gam, 1.e-300));
+            out.d_px = dm > 0. ? ss_min(1.e9, (1. - mu2) / (2. * dm)) : 1.e9;
+            out.wave = dm > 0. ? ss_min(1.e9, ss_sqrt(mu2) * gam * 0.6931471805599453 / dm) : 1.e9;
+            if (gl > 0.) { out.nx = -gr / gl; out.ny = -gi / gl; }
+            out.ax = Sr / (double)period;
+            out.ay = Si / (double)period;
+            out.angle = ss_atan2(Si, Sr) + .9 * ss_log2((double)period);
+        }
+    }
+    return out;
+}
+
+/* One light for every component, the expressions of basins() in plate.frag.
+ * d: device pixels to the set. turn: log2 of the component potential.
+ * wave: the length of one ring in device pixels. */
+static uint32_t basin_light(const BasinSample *s, int32_t palette, double exposure, double phase) {
+    const double side = ss_max(1., ss_min(g_uniforms[U_WIDTH], g_uniforms[U_HEIGHT]));
+    const double d = s->reach>0.?ss_min(s->resolved?s->d_px:1.e9,.45/s->reach)
+                                :(s->resolved?s->d_px:0.);
+    const double line = 1. / (1. + ss_pow(2. * d, 2.4));
+    const double halo = ss_pow(1. / (1. + d / (.012 * side)), 1.3);
+    double fade = s->resolved ? (s->wave - 2.5) / 6.5 : 0.;
+    fade = fade < 0. ? 0. : (fade > 1. ? 1. : fade);
+    fade = fade * fade * (3. - 2. * fade);
+    const double ring = s->resolved ? ss_cos(SS_TWO_PI * s->turn) * fade : 0.;
+    const double relief = .5 + .5 * (s->nx * .52 + s->ny * .854166);
+    const double hot = .5 + .5 * ss_cos((s->resolved ? s->angle + phase : s->angle) - .6);
+    double cold[3] = {.038, .24, .76}, warm[3] = {.93, .47, .14}, lamp[3];
+    if (palette == BROT_PAL_OBSIDIAN_SILVER) { warm[0] = .22; warm[1] = .68; warm[2] = .75; }
+    if (palette == BROT_PAL_SPECTRAL_BLACKBODY) {
+        cold[0] = .19; cold[1] = .035; cold[2] = .2;
+        warm[0] = .97; warm[1] = .24; warm[2] = .038;
+    }
+    for (int k = 0; k < 3; k++) lamp[k] = cold[k] + (warm[k] - cold[k]) * hot * hot;
+    if (palette == BROT_PAL_DISTANCE_RELIEF) { lamp[0] = .54; lamp[1] = .69; lamp[2] = .86; }
+    const double body = .008 + .52 * halo * (.62 + .38 * relief) * (1. + .3 * ring);
+    const double scale=ss_log2(1.+s->reach),scatter=scale/(scale+5.);
+    const double silver=s->reach>0.?.08+.43*scatter:.48;
+    const double luminous=s->reach>0.?.22+2.35*scatter*scatter:1.9;
+    const double white[3] = {.94, .97, 1.};
+    double code[3];
+    for (int k = 0; k < 3; k++) {
+        const double flux = lamp[k] * body + (lamp[k] + (white[k] - lamp[k]) * silver) * luminous * line;
+        code[k] = srgb_oetf(1. - ss_exp(-exposure * flux));
+    }
+    return pack_rgba(code[0], code[1], code[2]);
+}
+
 static uint32_t eval_shade_newton(
-    double px,double py,double x0, double y0, int32_t deg, int32_t is_nova, int32_t max_iter,
+    double px, double py, double x0, double y0, int32_t deg, int32_t is_nova, int32_t max_iter,
     int32_t palette, double exposure, double phase, EvalResult *out_res
 ) {
-    double zr = is_nova ? 1.0 : x0;
-    double zi = is_nova ? 0.0 : y0;
-    double cr = is_nova ? x0 : 0.0;
-    double ci = is_nova ? y0 : 0.0;
-    double prev_step = 1.0;
-    int32_t n = 0;
-    int32_t conv = 0;
-
-    if(g_uniforms[U_USE_PERTURB] && g_ref_len)n=rational_delta(&zr,&zi,px,py,deg,is_nova);
-    for (; n < max_iter; ++n) {
-        /* Compute z^(deg-1) and z^deg */
-        double pr = zr, pi = zi; /* z^1 */
-        int32_t d_m1 = (deg == 5) ? 4 : 2;
-        for (int32_t k = 1; k < d_m1; ++k) {
-            double nr = pr * zr - pi * zi;
-            double ni = pr * zi + pi * zr;
-            pr = nr; pi = ni;
-        }
-        /* f(z) = z^d - 1 */
-        double fr = (pr * zr - pi * zi) - 1.0;
-        double fi = (pr * zi + pi * zr);
-        /* f'(z) = d * z^(d-1) */
-        double df = (double)deg;
-        double dfr = df * pr;
-        double dfi = df * pi;
-        double den = dfr * dfr + dfi * dfi;
-        if (den < 1e-30) break;
-        double sr = (fr * dfr + fi * dfi) / den;
-        double si = (fi * dfr - fr * dfi) / den;
-        double nzr = zr - sr + cr;
-        double nzi = zi - si + ci;
-        double step2 = (nzr - zr) * (nzr - zr) + (nzi - zi) * (nzi - zi);
-        zr = nzr; zi = nzi;
-        if (step2 < 1e-12) {
-            conv = 1;
-            double s_cur = ss_sqrt(step2);
-            double a=ss_log(ss_max(1.,-ss_log(ss_max(prev_step,1.e-17))));
-            double level=ss_log(ss_max(1.,-ss_log(ss_max(s_cur,1.e-17))));
-            double smooth=n+ss_clamp((2.625791914476011-a)/ss_max(1.e-5,level-a),0.,1.);
-            if (out_res) {
-                out_res->iter = n;
-                out_res->escaped = 1;
-                out_res->smooth = smooth;
-                out_res->d_px = 0.0;
-                out_res->nx=nzr; out_res->ny=nzi;
-            }
-            /* Map convergence boundary ridges cleanly onto #000000 obsidian!
-             * Fast convergence (deep basin interior) -> dark obsidian; slow convergence
-             * (fractal Julia boundary between roots) -> gleaming crystalline silver/amber ridges. */
-            double root_ang = ss_atan2(zi, zr);
-            double basin = 0.5 + 0.5 * ss_cos(root_ang + phase);
-            double edge = ss_clamp((smooth - g_frame_nu0+2.) / 26.0, 0.0, 1.8);
-            double fil  = ss_pow(edge, 1.45) * ss_max(0.25, exposure);
-            double rib  = 0.5 + 0.5 * ss_cos(smooth * 0.85);
-            double r, g, b;
-            if (palette == BROT_PAL_AQUARIUS_AMBER) {
-                r = fil * (0.28 + 0.82 * basin) + fil * fil * 0.65;
-                g = fil * (0.50 + 0.35 * basin) + fil * fil * 0.48;
-                b = fil * (0.98 - 0.55 * basin) + fil * fil * 0.24;
-            } else if (palette == BROT_PAL_SPECTRAL_BLACKBODY) {
-                r = fil * (0.95 + 0.25 * rib);
-                g = fil * fil * (0.62 + 0.28 * basin);
-                b = fil * fil * fil * 0.92;
-            } else if (palette == BROT_PAL_DISTANCE_RELIEF) {
-                double sh = fil * (0.45 + 0.65 * rib);
-                r = sh * 0.88; g = sh * 0.92; b = sh * 1.00;
-            } else {
-                /* obsidian_silver */
-                r = fil * (0.72 + 0.24 * basin) + fil * fil * 0.42;
-                g = fil * (0.78 + 0.20 * basin) + fil * fil * 0.46;
-                b = fil * (0.88 + 0.14 * basin) + fil * fil * 0.52;
-            }
-            return pack_rgba(
-                srgb_oetf(1.0 - ss_exp(-1.45 * r)),
-                srgb_oetf(1.0 - ss_exp(-1.45 * g)),
-                srgb_oetf(1.0 - ss_exp(-1.45 * b))
-            );
-        }
-        prev_step = ss_sqrt(step2);
-    }
-
+    const BasinSample s = basin_orbit(px, py, x0, y0, deg == 5 ? 5 : 3, is_nova != 0, max_iter);
     if (out_res) {
-        out_res->iter = max_iter;
-        out_res->escaped = conv;
-        out_res->smooth = 0.0;
+        out_res->iter = s.resolved && s.count < 2147483647. ? (int32_t)s.count : max_iter;
+        out_res->escaped = s.resolved;
+        out_res->smooth = s.resolved ? s.smooth : 0.0;
+        out_res->d_px = s.resolved ? s.d_px : 0.0;
+        /* the converged point, for local basin selection */
+        out_res->nx = s.ax;
+        out_res->ny = s.ay;
     }
-    return 0xFF000000U;
+    return basin_light(&s, palette, exposure, phase);
 }
 
 /* =========================================================================
@@ -3252,6 +3590,109 @@ BROT_EXPORT uint32_t br_pair_sample(uint32_t band,uint32_t step,float *out){
  return n;
 }
 
+/* Return one only for another window of the very same observation.
+ * The two exact camera words matter even when the rounded centres agree. */
+static int br_observe(float *dens,uint32_t band,uint32_t proposals,uint32_t lo,uint32_t hi,
+                      int min,int max,uint32_t *orbits){
+    BrLane *b=br_private;
+    b->recording=0;
+    const double *u=b->uniforms;
+    if(!(u[38]>0. && u[U_WIDTH]*u[U_HEIGHT]>SLOT_FLOATS && (u[U_LOG10_ZOOM]>=2. || (u[U_LOG10_ZOOM]<=0. && u[U_WIDTH]<=4096.)) && u[U_CENTER_IM] && u[U_HEIGHT]<=BR_ROWS) || b->pair_phase){
+        b->field=0;
+        return 0;
+    }
+    uint64_t key[36]={lo|((uint64_t)hi<<32u),proposals|((uint64_t)band<<32u),
+       (uint32_t)min|((uint64_t)(uint32_t)max<<32u),
+       f64_to_u64(u[2]),f64_to_u64(u[3]),f64_to_u64(u[4]),f64_to_u64(u[5]),
+       f64_to_u64(u[6]),f64_to_u64(u[15]),f64_to_u64(u[16])};
+    __builtin_memcpy(key+10,u+38,26*sizeof(double));
+    if(b->stride){
+        b->field=0;
+        if(b->sample-dens < (int)(b->count+BR_RESERVED))return 0;
+        BrField *field=(BrField*)(((uintptr_t)(b->sample-BR_RESERVED)+7u)&~(uintptr_t)7);
+        b->field=field;
+        field->used=0;field->state=2;
+        field->origin=b->start;
+        field->span=u[U_LOG10_ZOOM]<=0.?b->count:0;
+        __builtin_memcpy(field->key,key,sizeof(key));
+        b->recording=1;
+        return 0;
+    }
+    BrField *f=b->field;
+    if(!f || f->state!=1 || f->span || (uintptr_t)f<(uintptr_t)(dens+b->count) ||
+       (uintptr_t)f+sizeof(*f)>(uintptr_t)(dens+SLOT_FLOATS))return 0;
+    for(unsigned i=0;i<36;i++)if(key[i]!=f->key[i])return 0;
+    for(unsigned i=0;i<BR_CELLS;i++)if(f->cell[i].pixel){
+        uint32_t k=f->cell[i].pixel-1-b->start;
+        if(k<b->count)dens[k]=f->cell[i].value;
+    }
+    b->metro_last_accepted=f->accepted;
+    *orbits=f->orbits;
+    ADDSTAT(15,1);
+    return 1;
+}
+static inline void br_accumulate(BrField *f,uint32_t cell,uint32_t y,float x){
+    uint32_t key=cell+1u,idx=(key*2654435761u)>>17;
+    while(f->cell[idx].pixel && f->cell[idx].pixel!=key)idx=(idx+1)&(BR_CELLS-1);
+    if(!f->cell[idx].pixel){
+        f->cell[idx].pixel=key;
+        f->next[idx]=f->head[y];
+        f->head[y]=(uint16_t)(idx+1);
+        if(++f->used>26000u){
+            br_private->field=0;
+            br_private->recording=0;
+        }
+    }
+    if(br_private->collect)parcel(SLOT_FLOATS+idx,x);
+    else f->cell[idx].value+=x;
+}
+/* Sparse motion field slots are constant for this observation. The
+ * parent clears all six headers before the first advance. Quiet odd
+ * slots in a three-worker observation contribute exactly zero. */
+static inline BrField *br_slot_field(unsigned s,unsigned w,unsigned h){
+    uint32_t count=w*h,step=count/140000u;
+    uint32_t sample=(count+step-1)/step;
+    uintptr_t a=FIELD_BEGIN+4u*((s+1u)*SLOT_FLOATS-sample-BR_RESERVED);
+    return (BrField*)((a+7u)&~(uintptr_t)7);
+}
+/* The reply for one advance may inspect only its own completed slot.
+ * Any aggregate read belongs after the parent has received all replies. */
+BROT_EXPORT uint32_t br_sparse_slot(void){
+    if(!lane_addr || br_private->pair_phase || !br_private->stride || g_uniforms[U_WIDTH]>4096.)return 0;
+    const BrField *f=br_private->field;
+    return f && !br_private->recording && f->state==1;
+}
+static inline int br_sparse_ready(void){
+    if(!lane_addr || br_private->pair_phase || !(g_uniforms[38]>0.) ||
+       (g_uniforms[U_LOG10_ZOOM]>0. && g_uniforms[U_LOG10_ZOOM]<2.) || !g_uniforms[U_CENTER_IM])return 0;
+    uint32_t w=(uint32_t)g_uniforms[U_WIDTH],h=(uint32_t)g_uniforms[U_HEIGHT];
+    if(w>4096u || h>BR_ROWS || w*h<=SLOT_FLOATS)return 0;
+    for(unsigned s=0;s<6;s++){
+        const BrField *f=br_slot_field(s,w,h);
+        if(f->state!=1 && (!(s&1u) || f->state))return 0;
+    }
+    return 1;
+}
+static inline void br_sparse_row(float *p,unsigned band,unsigned y,
+                                                         unsigned w,int x0,int x1){
+    if(x1<=x0)return;
+    __builtin_memset(p+x0,0,(uint32_t)(x1-x0)*sizeof(float));
+    unsigned h=(unsigned)g_uniforms[U_HEIGHT];
+    for(unsigned s=band*2;s<=band*2+1;s++){
+        const BrField *f=br_slot_field(s,w,h);
+        if(!f->state)continue;
+        uint32_t r=y*w-f->origin;
+        if(r<f->span){
+            float *a=(float*)(uintptr_t)FIELD_BEGIN+s*SLOT_FLOATS+r;
+            for(int x=x0;x<x1;x++)p[x]+=a[x];
+            continue;
+        }
+        for(unsigned i=f->head[y];i;i=f->next[i-1]){
+            unsigned x=f->cell[i-1].pixel-1u-y*w;
+            if(x>=(unsigned)x0 && x<(unsigned)x1)p[x]+=f->cell[i-1].value;
+        }
+    }
+}
 static inline void weighted(float *dens,uint32_t i,float x){
    if(br_private->pair_phase)change_pair(i,x);
    else if(br_private->collect)parcel(i,x);
@@ -3275,17 +3716,31 @@ static inline void splat_bilinear(float *dens, int32_t W, int32_t H, double fx, 
            Test each edge cell separately for halo rows. */
         uint32_t a=row0-br_private->start,b=row1-br_private->start;
         uint32_t n=br_private->pair_phase?(uint32_t)(W*H):br_private->count,s=br_private->stride;
-        if(a<n)weighted(dens,a,w*omx*omy);
-        if(a+1<n)weighted(dens,a+1,w*tx*omy);
-        if(b<n)weighted(dens,b,w*omx*ty);
-        if(b+1<n)weighted(dens,b+1,w*tx*ty);
+        const int bands=br_private->filter==2;
+        const uint32_t mask=br_private->part_mask,part=br_private->part;
+        int above=!bands||((unsigned)iy&mask)==part;
+        int below=!bands||(((unsigned)iy+1)&mask)==part;
+        if(!above&&!below)return;
+        if(br_private->recording){
+            BrField *f=br_private->field;
+            if(above && a>=f->span){
+                br_accumulate(f,row0,iy,w*omx*omy);br_accumulate(f,row0+1,iy,w*tx*omy);
+            }
+            if(below && b>=f->span){
+                br_accumulate(f,row1,iy+1,w*omx*ty);br_accumulate(f,row1+1,iy+1,w*tx*ty);
+            }
+        }
+        if(above && a<n)weighted(dens,a,w*omx*omy);
+        if(above && a+1<n)weighted(dens,a+1,w*tx*omy);
+        if(below && b<n)weighted(dens,b,w*omx*ty);
+        if(below && b+1<n)weighted(dens,b+1,w*tx*ty);
         if(s){
             float *q=br_private->sample;
             uint32_t u=row0/s,v=row1/s;
-            if(u*s==row0)weighted(dens,(uint32_t)(q-dens)+u,w*omx*omy);
-            if((u+1)*s==row0+1)weighted(dens,(uint32_t)(q-dens)+u+1,w*tx*omy);
-            if(v*s==row1)weighted(dens,(uint32_t)(q-dens)+v,w*omx*ty);
-            if((v+1)*s==row1+1)weighted(dens,(uint32_t)(q-dens)+v+1,w*tx*ty);
+            if(above && u*s==row0)weighted(dens,(uint32_t)(q-dens)+u,w*omx*omy);
+            if(above && (u+1)*s==row0+1)weighted(dens,(uint32_t)(q-dens)+u+1,w*tx*omy);
+            if(below && v*s==row1)weighted(dens,(uint32_t)(q-dens)+v,w*omx*ty);
+            if(below && (v+1)*s==row1+1)weighted(dens,(uint32_t)(q-dens)+v+1,w*tx*ty);
         }
         return;
     }
@@ -3316,6 +3771,13 @@ static void plot_trajectory_upright(
         if(lane_addr && !br_private->pair_phase && br_private->stride==0 && br_private->start%(uint32_t)W==0 && br_private->count%(uint32_t)W==0){
            if(fy<((double)(br_private->start/(uint32_t)W)-1.0) ||
               fy>=(double)((br_private->start+br_private->count)/(uint32_t)W)) continue;
+        }
+#endif
+#ifdef __wasm__
+        if(lane_addr && br_private->filter==2){
+            if(fy<0. || fy>=H-1.)continue;
+            uint32_t m=br_private->part_mask,p=br_private->part,y=(uint32_t)fy;
+            if((y&m)!=p && ((y+1)&m)!=p)continue;
         }
 #endif
         double fx1 = half_w + (ii - left) * inv_scale;
@@ -3376,6 +3838,34 @@ static __attribute__((noinline)) void repeat_pairs(float *dens,int W,int H,float
   }else ADDSTAT(4,2*br_private->terms);
 }
 
+/* Equal global rows always share a group, preserving every cell's
+ * original floating-point addition order and the exposure samples. */
+static __attribute__((noinline)) void orbit_rows(float *dens,int W,int H,float *re,float *im,
+        int len,float w,double center_re,double center_im,double inv_scale,uint32_t repeat){
+    if(repeat>=br_private->threshold){
+       br_private->collect=1;
+       br_private->terms=br_private->unique=br_private->abort_fold=0;
+       plot_trajectory_upright(dens,W,H,re,im,len,w,center_re,center_im,inv_scale);
+       br_private->collect=0;
+       for(uint32_t j=0;j<br_private->unique;j++){
+           uint32_t h=BF->touched[j],a=BF->keys[h]-1;
+           if(!br_private->abort_fold){
+               if(a<SLOT_FLOATS)dens[a]=exact_cycles(dens[a],BF->head[h],repeat);
+               else if(br_private->field){
+                   float *q=&br_private->field->cell[a-SLOT_FLOATS].value;
+                   *q=exact_cycles(*q,BF->head[h],repeat);
+               }
+           }
+           BF->keys[h]=0;
+       }
+       if(!br_private->abort_fold){
+          ADDSTAT(2,repeat-1);ADDSTAT(3,(uint64_t)(repeat-1)*(len-1));
+          ADDSTAT(4,br_private->terms);return;
+       }
+       ADDSTAT(6,1);
+    }
+    while(repeat--)plot_trajectory_upright(dens,W,H,re,im,len,w,center_re,center_im,inv_scale);
+}
 static __attribute__((noinline)) void repeat_current(
  float *dens, int32_t W,int32_t H,float *re,float *im,int32_t len,int32_t hits,
  double center_re,double center_im,double inv_scale,uint32_t repeat
@@ -3390,23 +3880,18 @@ static __attribute__((noinline)) void repeat_current(
        ADDSTAT(2,repeat-1);ADDSTAT(3,(uint64_t)(repeat-1)*(len-1));
        return;
     }
-    if(repeat>=br_private->threshold){
-       br_private->collect=1;
-       br_private->terms=br_private->unique=br_private->abort_fold=0;
-       plot_trajectory_upright(dens,W,H,re,im,len,w,center_re,center_im,inv_scale);
-       br_private->collect=0;
-       for(uint32_t j=0;j<br_private->unique;j++){
-           uint32_t h=BF->touched[j],a=BF->keys[h]-1;
-           if(!br_private->abort_fold)dens[a]=exact_cycles(dens[a],BF->head[h],repeat);
-           BF->keys[h]=0;
-       }
-       if(!br_private->abort_fold){
-          ADDSTAT(2,repeat-1);ADDSTAT(3,(uint64_t)(repeat-1)*(len-1));
-          ADDSTAT(4,br_private->terms);return;
-       }
-       ADDSTAT(6,1);
+    if(br_private->recording && br_private->field->span && len>1000 && repeat>=10){
+        uint32_t groups=1;
+        while(groups*700u<(unsigned)len)groups<<=1;
+        br_private->filter=2;br_private->part_mask=groups-1;
+        for(unsigned i=0;i<groups;i++){
+           br_private->part=i;
+           orbit_rows(dens,W,H,re,im,len,w,center_re,center_im,inv_scale,repeat);
+        }
+        br_private->filter=0;
+        return;
     }
-    while(repeat--)plot_trajectory_upright(dens,W,H,re,im,len,w,center_re,center_im,inv_scale);
+    orbit_rows(dens,W,H,re,im,len,w,center_re,center_im,inv_scale,repeat);
 }
 
 #endif
@@ -3473,6 +3958,11 @@ BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, 
     if (max_iter <= min_iter) max_iter = (band == 0) ? 240 : (band == 1) ? 1800 : 12000;
     if (max_iter > METRO_TRAJ_MAX) max_iter = METRO_TRAJ_MAX;
 
+#ifdef __wasm__
+    uint32_t observed;
+    if(lane_addr && br_observe(dens,(uint32_t)band,proposals,seed_lo,seed_hi,
+                              min_iter,max_iter,&observed))return observed;
+#endif
     double center_re = g_uniforms[U_CENTER_RE];
     double center_im = g_uniforms[U_CENTER_IM];
     double pscale = ss_ldexp(g_uniforms[U_PSCALE_MANT], (int32_t)g_uniforms[U_PSCALE_EXP]);
@@ -3529,6 +4019,7 @@ BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, 
     if(deep && lane_addr)br_private->ready=0;
     const int trace=!deep && lane_addr && br_trace((uint32_t)band,proposals,seed_lo,seed_hi,min_iter,max_iter,pscale);
     const int replay=trace && br_private->read;
+    if(lane_addr && br_private->recording && !br_private->field->span)br_private->threshold=UINT32_MAX;
 #endif
     uint32_t total_accepted = 0;
     uint32_t total_orbits = 0;
@@ -3704,6 +4195,12 @@ BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, 
     }
 
 #ifdef __wasm__
+    if(lane_addr && br_private->recording){
+        br_private->field->state=1;
+        br_private->field->orbits=total_orbits;
+        br_private->field->accepted=total_accepted;
+        br_private->recording=0;
+    }
     if(lane_addr && br_private->pair_phase && PAIR->wide[br_private->slot].fault)return 0xffffffff;
 #endif
     g_metro_last_accepted = total_accepted;
@@ -3717,6 +4214,68 @@ BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, 
 static inline float paired(const float *q,uint32_t i,uint32_t mate){
     return mate && mate!=UINT32_MAX ? q[i]+q[i+mate] : q[i];
 }
+#ifdef __wasm__
+/* A worker owns the five incident rows until its next trajectory batch.
+ * Both representations produce the same binary32 pair sum at each address.
+ * Decode each occupied pair once, including the independent mirror value. */
+#define SPARSE_MATE (UINT32_MAX-1u)
+static void incident_row(float *p, unsigned band, unsigned y, unsigned w,
+                         int lo, int hi, const float *src, uint32_t mate) {
+    if(mate==SPARSE_MATE) {
+        br_sparse_row(p,band,y,w,lo,hi);
+    } else if(mate==UINT32_MAX) {
+        __builtin_memset(p+lo,0,(hi-lo)*sizeof(*p));
+        unsigned pitch=w/2+1, first=y*pitch, end=first+pitch;
+        for(unsigned s=2*band;s<2*band+2;s++) {
+            for(unsigned g=first>>6;g<=((end-1)>>6);g++) {
+                uint64_t mask=PAIR->mask[s][g];
+                if(!mask)continue;
+                unsigned j=PAIR->rank[s][g];
+                while(mask) {
+                    unsigned x=(g<<6)+__builtin_ctzll(mask)-first;
+                    mask&=mask-1;
+                    if(x<pitch) {
+                        BrWords pair=get_pair(s,j);
+                        if(x>=(unsigned)lo && x<(unsigned)hi)
+                            p[x]+=((OrbitWord){.u=pair.a}).f;
+                        if(x && x<w/2 && w-x>=(unsigned)lo && w-x<(unsigned)hi)
+                            p[w-x]+=((OrbitWord){.u=pair.b}).f;
+                    }
+                    j++;
+                }
+            }
+        }
+    } else {
+        const float *a=src+y*w,*b=a+mate;
+        int x=lo;
+#ifdef __wasm_simd128__
+        for(;x+4<=hi;x+=4)
+            wasm_v128_store(p+x,wasm_f32x4_add(wasm_v128_load(a+x),wasm_v128_load(b+x)));
+#endif
+        for(;x<hi;x++)p[x]=a[x]+b[x];
+    }
+}
+
+/* One bit for each nonempty source address. Keep the zero guard words:
+ * the light from a source at column 31 also reaches columns 32 and 33.
+ * A crop restricts output only. Its incident rows include both halos. */
+static void incident_mask(uint32_t *bits, const float *p, int w, int lo, int hi) {
+    const float *q=p+5*w,*r=q+5*w;
+    int x=lo;
+    __builtin_memset(bits,0,((w+31)/32+2)*sizeof(*bits));
+#ifdef __wasm_simd128__
+    for(;x+4<=hi;x+=4) {
+        v128_t v=wasm_v128_or(wasm_v128_load(p+x),wasm_v128_or(wasm_v128_load(q+x),wasm_v128_load(r+x)));
+        unsigned m=wasm_i32x4_bitmask(wasm_i32x4_ne(v,wasm_i32x4_splat(0)));
+        bits[1+x/32]|=m<<(x%32);
+    }
+#endif
+    for(;x<hi;x++)if(p[x] || q[x] || r[x])bits[1+x/32]|=1u<<(x%32);
+}
+static inline uint32_t incident_union(const uint32_t mask[5][130],int i) {
+    return mask[0][i]|mask[1][i]|mask[2][i]|mask[3][i]|mask[4][i];
+}
+#endif
 static uint32_t tonemap_planar_region(
     const float *ch0, const float *ch1, const float *ch2, uint32_t mate,
     int32_t W, int32_t src_y0, int32_t src_rows, int32_t y0, int32_t y1, uint32_t *rgba_out
@@ -3738,6 +4297,19 @@ static uint32_t tonemap_planar_region(
 
     static const double W5[5] = {1.0, 4.0, 6.0, 4.0, 1.0};
 
+#ifdef __wasm__
+    uint32_t mask[5][130]={{0}};
+    const int resident=mate && W<=4096;
+    const float *src[3]={ch0,ch1,ch2};
+    uint32_t source_mate=mate;
+    if(resident) {
+        br_private->ready=0;
+        ch0=br_private->tone_rows;
+        ch1=ch0+5*W;
+        ch2=ch1+5*W;
+        mate=0;
+    }
+#endif
     for (int32_t py = y0; py < y1; ++py) {
         uint32_t *row = rgba_out + (size_t)(py - y0) * (size_t)span;
         int32_t ly = py - src_y0;
@@ -3749,20 +4321,24 @@ static uint32_t tonemap_planar_region(
             ry[k] = r;
         }
 #ifdef __wasm__
-        if(mate==UINT32_MAX){
-           for(int k=0;k<5;k++){
-             uint32_t r=(uint32_t)ry[k];
-             if(py==y0 || k==4){
-               for(int z=0;z<3;z++){
-                  float *p=(float*)ch0+(z*5+r%5)*W;
-                  for(int j=left>2?left-2:0;j<W && j<left+span+2;j++){
-                     uint32_t a=r*W+j;
-                     p[j]=pair_read(z*2,a,W)+pair_read(z*2+1,a,W);
-                  }
-               }
-             }
-             ry[k]=(int)(r%5);
-           }
+        uint32_t wake=0;
+        if(resident) {
+            const int lo=left>2?(left-2)&~3:0;
+            const int hi=left+span+2<W?left+span+2:W;
+            for(int k=0;k<5;k++) {
+                unsigned r=ry[k],slot=r%5;
+                if((py==y0 || k==4) && (!k || slot!=(unsigned)ry[k-1])) {
+                    float *p=br_private->tone_rows+slot*W;
+                    for(unsigned z=0;z<3;z++)
+                        incident_row(p+5*z*W,z,r,W,lo,hi,src[z],source_mate);
+                    incident_mask(mask[slot],p,W,lo,hi);
+                }
+                ry[k]=slot;
+            }
+            // At the lower rim the incoming row is a duplicate. Retire
+            // the oldest mask explicitly since no source overwrites it.
+            if(ly>=3 && ly+2>=src_rows)
+                __builtin_memset(mask[(ly-3)%5],0,sizeof(mask[0]));
         }
 #endif
         size_t ro0 = (size_t)ry[0] * (size_t)W;
@@ -3773,6 +4349,24 @@ static uint32_t tonemap_planar_region(
         size_t ro[5] = {ro0, ro1, ro2, ro3, ro4};
 
         for (int32_t px = left; px < left+span; ++px) {
+#ifdef __wasm__
+            if(resident) {
+                if(px==left || !(px&31)) {
+                    int i=1+px/32;
+                    uint32_t a=incident_union(mask,i-1),b=incident_union(mask,i),c=incident_union(mask,i+1);
+                    wake=(b|(b>>1)|(b>>2)|(b<<1)|(b<<2)|(a>>31)|(a>>30)|(c<<31)|(c<<30))>>(px&31);
+                }
+                if(!(wake&1u)) {
+                    int n=wake?__builtin_ctz(wake):32-(px&31);
+                    if(n>left+span-px)n=left+span-px;
+                    for(int j=0;j<n;j++)row[px-left+j]=0xff000000u;
+                    px+=n-1;
+                    wake=n==32?0:wake>>n;
+                    continue;
+                }
+                wake>>=1;
+            }
+#endif
             int32_t cx[5];
             for (int k = 0; k < 5; ++k) {
                 int32_t c = px + k - 2;
@@ -3916,6 +4510,15 @@ BROT_EXPORT uint32_t br_pair_tone(uint32_t y0,uint32_t y1){
     br_private->ready=0;
     float *p=br_private->tone_rows;
     return tonemap_planar_region(p,p+5*w,p+10*w,UINT32_MAX,w,0,h,y0,y1,br_private->pixels);
+}
+/* All lanes have sealed a complete sparse observation. A worker can
+ * now query any row, including the neighbours across a window cut. */
+BROT_EXPORT uint32_t br_sparse_tone(uint32_t y0,uint32_t y1) {
+    if(!br_sparse_ready())return UINT32_MAX;
+    uint32_t w=g_uniforms[U_WIDTH],h=g_uniforms[U_HEIGHT];
+    if(!w || w>4096 || y1>h || y1<=y0 || (uint64_t)(y1-y0)*w>LANE_PIXELS)return UINT32_MAX;
+    float *p=br_private->tone_rows;
+    return tonemap_planar_region(p,p+5*w,p+10*w,SPARSE_MATE,w,0,h,y0,y1,br_private->pixels);
 }
 /* Rows in a resident halo of reduced pairs, global viewport unchanged. */
 BROT_EXPORT uint32_t br_lane_tone(uint32_t from,uint32_t rows,uint32_t y0,uint32_t y1) {

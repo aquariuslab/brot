@@ -16,8 +16,12 @@ static EvalResult aim_pixel(double x,double y){
         ?eval_burning_ship_perturb(x,y,m,exp,limit):eval_burning_ship_double(a,b,s,limit);
     case BROT_FAM_NEWTON:{
         EvalResult e={0};
-        eval_shade_newton(x,y,a,b,(int)u[U_POWER]==5?5:3,(int)u[U_NOVA_FLAG],limit,
-            (int)u[U_PALETTE],u[U_EXPOSURE],u[U_PHASE_SHIFT],&e);
+        const int nova=(int)u[U_NOVA_FLAG];
+        BasinSample q=basin_orbit(x,y,a,b,(int)u[U_POWER]==5?5:3,nova,limit);
+        e.escaped=q.resolved;
+        e.nx=q.ax;e.ny=q.ay;
+        e.d_px=q.resolved?q.d_px:1.e9;
+        if(nova)e.d_px=q.reach>0.?.45/q.reach:1.e9;
         return e;
     }
     default: return ref?eval_mandelbrot_perturb(x,y,m,exp,limit,u[U_LOG10_ZOOM]>115)
@@ -90,13 +94,45 @@ static int aim_basin(double x,double y,double w,double h,EvalResult e){
     }
     return near<1.e30;
 }
+// The same attracting cycle can be reached through two completely
+// different paths. Seek the local maximum in the critical orbit's
+// spherical derivative. A slow convergence alone is no target.
+static int aim_nova(double x,double y,double w,double h,EvalResult origin){
+    double bx=x,by=y,best=origin.d_px,scale=.5;
+    // Evaluate successive rings from the fingertip. Retain the closest
+    // ring that resolves a narrow feature. All offsets are in this view.
+    for(double r=.5;r<2*(w+h) && best>.04;r*=1.625){
+        double last=best;
+        for(int j=0;j<16;j++){
+            double u=x+r*axes[j][0],v=y+r*axes[j][1];
+            if(u<=-w||u>=w||v<=-h||v>=h)continue;
+            double d=aim_pixel(u,v).d_px;
+            if(d<best){bx=u;by=v;best=d;scale=r;}
+        }
+        if(best<r*.14 && (best<last || best<1.))break;
+    }
+    // Refine below one display address before admitting the next
+    // magnification. Never round the target to the closest pixel.
+    for(double r=scale*.5;r>.0001 && best>.0001;r*=.5){
+        double px=bx,py=by;
+        for(int j=0;j<8;j++){
+            double u=px+r*axes[j][0],v=py+r*axes[j][1];
+            if(u<=-w||u>=w||v<=-h||v>=h)continue;
+            double d=aim_pixel(u,v).d_px;
+            if(d<best){bx=u;by=v;best=d;}
+        }
+    }
+    if(best>1.)return 0;
+    g_probe_out[5]=bx;g_probe_out[6]=by;g_probe_out[7]=best;
+    return 1;
+}
 BROT_EXPORT int br_aim(double x,double y) {
     int f=(int)g_uniforms[U_FAMILY];
     if(f==BROT_FAM_NEBULABROT || f==BROT_FAM_BUDDHABROT)return 0;
     double w=g_uniforms[U_WIDTH]*.5,h=g_uniforms[U_HEIGHT]*.5;
     double px=x,py=y;
     EvalResult e=aim_pixel(px,py);
-    if(f==BROT_FAM_NEWTON)return aim_basin(x,y,w,h,e);
+    if(f==BROT_FAM_NEWTON)return g_uniforms[U_NOVA_FLAG]?aim_nova(x,y,w,h,e):aim_basin(x,y,w,h,e);
     if((f==BROT_FAM_TRICORN || (f==BROT_FAM_MULTIBROT && g_uniforms[U_LOG10_ZOOM]>1.75))
         && aim_basin(x,y,w,h,e))return 1;
     if(!e.escaped){

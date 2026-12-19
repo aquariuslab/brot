@@ -209,75 +209,294 @@ vec2 reciprocal(vec2 a){
   vec2 v=a/max(1.e-19,m);
   return vec2(v.x,-v.y)/max(1.e-30,m*dot(v,v));
 }
-// Newton's degree d map is ((d-1)z + z^(1-d))/d. Propagate its
-// divided difference in a local exponent until ordinary coordinates
-// resolve the two trajectories. Nova translates on every iteration.
-vec3 basins(vec2 pos,vec2 point,int limit){
-  float degree=u[3].x;
-  bool nova=u[29].y>0.;
-  int last=int(u[4].w)-1;
-  float base=u[23].x,expnt=base;
-  vec2 delta=nova?vec2(0.):pos*u[3].w;
-  vec2 z=nova?vec2(1.,0.):point;
-  vec2 c=nova?point:vec2(0.);
-  float prev=1.,age=0.;
-  vec2 direction=vec2(1.,0.);
-  for(int i=0;i<limit;i++){
-    if(i<=last){
-      vec2 a=orbit(i);
-      z=a+delta*exp2(expnt);
-      if(i<last && dot(a,a)>1.e-14 && dot(z,z)>1.e-14){
-        vec2 r=reciprocal(cmul(a,a)),s=reciprocal(cmul(z,z));
-        vec2 u2=cmul(r,s);
-        if(degree>4.)u2=cmul(u2,r+s);
-        vec2 f=(vec2(degree-1.,0.)-cmul(a+z,u2))/degree;
-        delta=cmul(f,delta)+(nova?pos*u[3].w*exp2(base-expnt):vec2(0.));
-        float mag=max(abs(delta.x),abs(delta.y));
-        if(mag>64. && expnt<0.){
-          float inc=min(-expnt,floor(log2(mag)));
-          delta*=exp2(-inc);expnt+=inc;
-        }
-        if(max(abs(delta.x),abs(delta.y))*exp2(expnt)<.01)continue;
-        z=orbit(i+1)+delta*exp2(expnt);
-        last=-1;continue;
-      }
-      last=-1;
-    }
-    if(dot(z,z)<1.e-15)break;
-    vec2 r=reciprocal(cmul(z,z));
-    if(degree>4.)r=cmul(r,r);
-    vec2 correction=(r-z)/degree+c;
-    z+=correction;
-    float dist=length(correction);
-    if(dist<1.e-6){
-      float a=log(max(1.,-log(max(prev,1.e-17))));
-      float b=log(max(1.,-log(max(dist,1.e-17))));
-      age=float(i)+clamp((2.6257919-a)/max(.00001,b-a),0.,1.);
-      break;
-    }
-    direction=correction/dist;prev=dist;
-  }
-  if(age==0.)return vec3(0.);
-  // Measure time relative to a common resolved orbit. The many leading
-  // steps shared by a deep view carry no local brightness information.
-  float t=max(0.,age-u[4].x+2.);
-  float angle=atan(z.y,z.x)+u[3].z;
-  float facing=dot(direction,vec2(.52,.854166));
-  float power=1.-exp(-.049*t);
-  float braid=.5+.5*cos(1.51*age+.81*facing);
-  float glint=pow(braid,12.)*smoothstep(.09,.4,power);
+// Newton's degree d map is ((d-1)z + z^(1-d))/d on the sphere. The shared
+// steps keep the divided difference in its local exponent. Each
+// address also carries its own derivative and its sector history, and
+// stops on the first sample inside a root's lobe |z^d-1| < 1/16, where
+// the potential is a series. Nova translates on every iteration and is
+// read from the multiplier of the cycle its critical orbit settles on.
+int nwSector(vec2 z,bool five){
+  if(!five)return (z.x>0. && abs(z.y)<1.7320508*z.x)?0:(z.y>0.?1:2);
+  float y=abs(z.y);
+  int s=(z.x>0. && y<.7265425*z.x)?0:((.309017*y+.9510565*z.x>0.)?1:2);
+  return (z.y<0. && s>0)?5-s:s;
+}
+// z^(d-1)
+vec2 nwPow(vec2 z,bool five){
+  vec2 p=cmul(z,z);
+  return five?cmul(p,p):p;
+}
+vec2 nwStep(vec2 z,float degree,vec2 c){
+  vec2 r=reciprocal(cmul(z,z));
+  if(degree>4.)r=cmul(r,r);
+  return z+((r-z)/degree+c);
+}
+// N'(z) = (d-1)/d (1 - z^-d), as a mantissa and a binary exponent.
+vec2 nwSlope(vec2 z,float degree,out float e){
+  vec2 q=reciprocal(z);
+  float m=max(abs(q.x),abs(q.y)),k=(degree-1.)/degree;
+  e=0.;
+  if(m<8.)return k*(vec2(1.,0.)-cmul(nwPow(q,degree>4.),q));
+  float e1=floor(log2(m));
+  vec2 s=q*exp2(-e1);
+  vec2 p=cmul(nwPow(s,degree>4.),s);
+  float g=degree*e1;
+  if(g>24.){e=g;return -k*p;}
+  return k*(vec2(1.,0.)-p*exp2(g));
+}
+// One light for every component. d is the distance to the set in device
+// pixels, turn the base-two logarithm of the component potential, wave
+// the length of one ring in device pixels.
+vec3 nwLight(float d,float turn,float wave,vec2 normal,float angle,float reach){
+  float side=max(1.,min(u[0].z,u[0].w));
+  float line=1./(1.+pow(2.*d,2.4));
+  float halo=pow(1./(1.+d/(.012*side)),1.3);
+  float ring=cos(6.2831853*turn)*smoothstep(2.5,9.,wave);
+  float relief=.5+.5*dot(normal,vec2(.52,.854166));
   float hot=.5+.5*cos(angle-.6);
   vec3 cold=vec3(.038,.24,.76),warm=vec3(.93,.47,.14);
   if(u[0].y==0.)warm=vec3(.22,.68,.75);
   if(u[0].y==2.){cold=vec3(.19,.035,.2);warm=vec3(.97,.24,.038);}
   vec3 lamp=mix(cold,warm,hot*hot);
   if(u[0].y==3.)lamp=vec3(.54,.69,.86);
-  float energy=power*power;
-  vec3 flux=lamp*energy*(.22+.5*braid+.35*power+.55*glint);
-  flux+=mix(lamp,vec3(.94,.97,1.),.62)*energy*energy*(1.4+3.*glint);
+  float body=.008+.52*halo*(.62+.38*relief)*(1.+.3*ring);
+  // Resolve the change of one pixel along the critical trajectory
+  // before display transfer. Keep the root colours at the quiet limit.
+  float scale=log2(1.+reach),scatter=scale/(scale+5.);
+  float silver=reach>0.?.08+.43*scatter:.48;
+  float luminous=reach>0.?.22+2.35*scatter*scatter:1.9;
+  vec3 flux=lamp*body+mix(lamp,vec3(.94,.97,1.),silver)*luminous*line;
   vec3 light=1.-exp(-u[3].y*flux);
-  return mix(light*12.92,1.055*pow(light,vec3(1./2.4))-.055,step(vec3(.0031308),light));
+  vec3 code=mix(light*12.92,1.055*pow(light,vec3(1./2.4))-.055,step(vec3(.0031308),light));
+  float q=fract(52.982*fract(dot(fp(gl_FragCoord.xy+pixelOrigin),vec2(.06711056,.00583715))));
+  return code+(q-.5)/255.;
 }
+vec3 basins(vec2 pos,vec2 point,int limit){
+  float degree=u[3].x;
+  bool five=degree>4.;
+  bool nova=u[29].y>0.;
+  int last=int(u[4].w)-1;
+  float base=u[23].x,expnt=base;
+  vec2 delta=nova?vec2(0.):pos*u[3].w;
+  vec2 z=nova?vec2(1.,0.):point;
+  vec2 c=nova?point:vec2(0.);
+  // The pixel step is a mantissa and a binary exponent when a reference
+  // is bound, and the plain step otherwise. w 2^wexp is the derivative
+  // of this address per device pixel.
+  bool bound=u[4].w>.5;
+  float stepM=bound?u[3].w:u[4].z,stepE=bound?base:0.;
+  vec2 w=vec2(nova?0.:stepM,0.);
+  float reach=0.;
+  float wexp=stepE;
+  float kap=five?.4:.33333333;
+  vec3 ser=five?vec3(-.6,.41,-.2964):vec3(-.55555556,.36419753,-.25857339);
+  float lam=five?.22314355:.40546511;
+  float farR=five?32.:256.;
+  float kickR=five?.25:.03125;
+  float skip=0.,start=0.;
+  int sector=-1;
+  float d=0.,turn=0.,wave=0.,angle=2.1707963;
+  vec2 normal=vec2(0.);
+  bool arrived=false;
+  // Brent's checkpoint on the critical orbit of nova.
+  vec2 mark=vec2(1.,0.);
+  int markAt=0,markNext=1,period=0;
+  for(int i=0;i<limit;i++){
+    bool onRef=i<=last,riding=false;
+    vec2 a=vec2(0.);
+    if(onRef){
+      a=orbit(i);
+      z=a+delta*exp2(expnt);
+      riding=i<last && dot(a,a)>1.e-14 && dot(z,z)>1.e-14;
+      if(!riding)last=-1;
+    }
+    // A reference sample at the pole leaves the address in its chart.
+    vec2 zm=z;
+    float ze=0.;
+    if(!nova && onRef && dot(a,a)==0.){zm=delta;ze=expnt;}
+    float mm=max(abs(zm.x),abs(zm.y));
+    if(mm==0.)break;
+    int sec=nwSector(zm,five);
+    if(sec!=sector){sector=sec;start=float(i)+skip;}
+    // An address keeps its identity in z only while its difference is
+    // not far below the reference. Otherwise it stays on the shared step.
+    bool loose=!riding || max(abs(delta.x),abs(delta.y))*exp2(expnt)*1024.>=max(abs(a.x),abs(a.y));
+    if(!nova && loose && mm*exp2(ze)<kickR){
+      // N(z) = z^(1-d)(1+(d-1)z^d)/d and the return from infinity
+      // z((d-1)/d)^jump, in logarithms. No power of z is formed.
+      vec2 un=zm/mm;
+      float ul=length(un);
+      un/=ul;
+      float lm=log(mm*ul);
+      float L=lm+ze*.69314718;
+      vec2 pw=nwPow(un,five);
+      vec2 pd=cmul(pw,un);
+      float zd=exp(degree*L);
+      vec2 f1=vec2(1.,0.)+(degree-1.)*zd*pd;
+      float fl=length(f1);
+      float small=-(degree-1.)*lm-log(degree)+log(fl);
+      float ne=-(degree-1.)*ze;
+      float jump=max(0.,floor((small+ne*.69314718-log(farR))/lam));
+      // ne log 2 - jump log(d/(d-1)), both leading products exact in binary32.
+      float lamHi=five?.22314453125:.4052734375;
+      float lamLo=five?-9.7993579e-7:1.9167061e-4;
+      float big=(ne*.693115234375-jump*lamHi)+(ne*3.1946185e-5-jump*lamLo);
+      float mag=exp(small+big);
+      vec2 dir=cmul(vec2(pw.x,-pw.y),f1)/fl;
+      // N'(z) = -(d-1)/d conj(u^d)(1-z^d)|z|^-d, times ((d-1)/d)^jump.
+      vec2 sl=-(degree-1.)/degree*cmul(vec2(pd.x,-pd.y),vec2(1.,0.)-zd*pd);
+      float nw=-degree*ze;
+      float lw=-degree*lm+((nw*.693115234375-jump*lamHi)+(nw*3.1946185e-5-jump*lamLo));
+      float ew=floor(lw*1.442695);
+      w=cmul(w,sl)*exp(lw-ew*.69314718);
+      wexp+=ew;
+      z=dir*mag;
+      sec=nwSector(dir,five);
+      if(sec!=sector){sector=sec;start=float(i)+skip+1.;}
+      skip+=jump;
+      last=-1;
+      continue;
+    }
+    // Far from the origin the map is a scaling to working precision.
+    if(!nova && !riding && mm>farR){
+      float len=mm*length(z/mm);
+      float jump=floor(log(len/farR)/lam);
+      if(jump>=1.){
+        float f=exp(-jump*lam);
+        z*=f;w*=f;skip+=jump;
+      }
+    }
+    float m2=dot(z,z);
+    if(!nova && m2>.25 && m2<4.){
+      vec2 pw=nwPow(z,five);
+      vec2 F=cmul(pw,z)-vec2(1.,0.);
+      float F2=dot(F,F);
+      if(F2<.00390625){
+        // b = kap F (1 + a1 F + a2 F^2 + a3 F^3), G = -log|b|.
+        vec2 B=vec2(1.,0.)+cmul(F,vec2(ser.x,0.)+cmul(F,vec2(ser.y,0.)+ser.z*F));
+        vec2 Bp=vec2(ser.x,0.)+cmul(F,vec2(2.*ser.y,0.)+3.*ser.z*F);
+        float G=-log(kap)-.5*log(max(F2,1.e-30))-.5*log(dot(B,B));
+        vec2 g=degree*cmul(reciprocal(F)+cmul(Bp,reciprocal(B)),cmul(pw,w));
+        float gl=length(g);
+        float gm=gl*exp2(wexp);
+        float gam=G*exp2(-(float(i)+skip-start));
+        float sc=gam<.001?1.+gam*gam/6.:(exp(gam)-exp(-gam))/(2.*gam);
+        d=min(1.e9,sc*G/max(gm,1.e-30));
+        wave=min(1.e9,.69314718*G/max(gm,1.e-30));
+        turn=log2(G);
+        if(gl>0.)normal=vec2(-g.x,g.y)/gl;
+        angle=6.2831853*float(sector)/degree+u[3].z;
+        arrived=true;
+        break;
+      }
+    }
+    if(nova){
+      // A change in the critical trajectory can precede a change in
+      // the attracting cycle. Measure its angular footprint per pixel.
+      if(m2<1.e-15){reach=1.e9;break;}
+      reach=max(reach,length(w)/(1.+m2)*exp2(min(80.,wexp)));
+      vec2 gap=z-mark;
+      if(i>0 && dot(gap,gap)<1.e-6*max(1.,m2)){period=i-markAt;break;}
+      if(i==markNext){mark=z;markAt=i;markNext*=2;}
+    }
+    if(!nova || reach<1.e9){
+      float e;
+      w=cmul(w,nwSlope(z,degree,e));
+      wexp+=e;
+      if(nova)w.x+=stepM*exp2(stepE-wexp);
+      float mw=max(abs(w.x),abs(w.y));
+      if(mw>1048576. || (mw>0. && mw<9.5367432e-7)){
+        float f=floor(log2(mw));
+        w*=exp2(-f);wexp+=f;
+      }
+    }
+    if(riding){
+      vec2 r=reciprocal(cmul(a,a)),s=reciprocal(cmul(z,z));
+      vec2 u2=cmul(r,s);
+      if(degree>4.)u2=cmul(u2,r+s);
+      vec2 f=(vec2(degree-1.,0.)-cmul(a+z,u2))/degree;
+      delta=cmul(f,delta)+(nova?pos*u[3].w*exp2(base-expnt):vec2(0.));
+      float mag=max(abs(delta.x),abs(delta.y));
+      if(mag>64. && expnt<0.){
+        float inc=min(-expnt,floor(log2(mag)));
+        delta*=exp2(-inc);expnt+=inc;
+      }
+      if(max(abs(delta.x),abs(delta.y))*exp2(expnt)<.01)continue;
+      z=orbit(i+1)+delta*exp2(expnt);
+      last=-1;continue;
+    }
+    z=nwStep(z,degree,c);
+  }
+  if(nova && period>0){
+    // Newton's method on the return map lands on the cycle at any
+    // multiplier, so a slow orbit near the edge of a component costs
+    // four passes over the cycle.
+    vec2 M=vec2(1.,0.);
+    float Me=0.;
+    for(int r=0;r<4;r++){
+      vec2 y=z;
+      M=vec2(1.,0.);Me=0.;
+      for(int j=0;j<period;j++){
+        float e;
+        M=cmul(M,nwSlope(y,degree,e));
+        Me+=e;
+        y=nwStep(y,degree,c);
+      }
+      z-=cmul(y-z,reciprocal(M*exp2(Me)-vec2(1.,0.)));
+    }
+    // The multiplier M, the sum B with zeta_p = M zeta_0 + step B, the mean.
+    vec2 y=z,B=vec2(0.),S=vec2(0.);
+    M=vec2(1.,0.);Me=0.;
+    for(int j=0;j<period;j++){
+      float e;
+      vec2 n1=nwSlope(y,degree,e);
+      B=cmul(n1,B)*exp2(e)+vec2(1.,0.);
+      M=cmul(M,n1);
+      Me+=e;
+      S+=y;
+      y=nwStep(y,degree,c);
+      vec2 closeOrbit=y-z;
+      if(j+1<period && period%(j+1)==0 && dot(closeOrbit,closeOrbit)<1.e-11*max(1.,dot(z,z)))period=j+1;
+    }
+    M*=exp2(Me);
+    float mu2=dot(M,M);
+    vec2 miss=y-z;
+    if(mu2<1. && dot(miss,miss)<1.e-8*max(1.,dot(z,z))){
+      // The cycle moves with c: zeta_0 = step B/(1-M). The multiplier
+      // moves by the product rule, D = sum N''(z_j) zeta_j prod N'.
+      float stepPx=stepM*exp2(stepE);
+      vec2 zeta=stepPx*cmul(B,reciprocal(vec2(1.,0.)-M));
+      vec2 D=vec2(0.),P=vec2(1.,0.);
+      y=z;
+      for(int j=0;j<period;j++){
+        float e;
+        vec2 n1=nwSlope(y,degree,e);
+        n1*=exp2(e);
+        vec2 q=reciprocal(y);
+        vec2 q2=cmul(q,q);
+        vec2 n2=(degree-1.)*cmul(cmul(q2,q2),five?q2:vec2(1.,0.));
+        D=cmul(D,n1)+cmul(P,cmul(n2,zeta));
+        P=cmul(P,n1);
+        zeta=cmul(n1,zeta)+vec2(stepPx,0.);
+        y=nwStep(y,degree,c);
+      }
+      float gam=-.5*log(max(mu2,1.e-30));
+      float dm=length(D);
+      d=min(1.e9,(1.-mu2)/max(2.*dm,1.e-30));
+      wave=min(1.e9,sqrt(mu2)*gam*.69314718/max(dm,1.e-30));
+      turn=log2(max(gam,1.e-30));
+      vec2 up=cmul(vec2(D.x,-D.y),M);
+      float ul=length(up);
+      if(ul>0.)normal=-up/ul;
+      angle=atan(S.y,S.x)+u[3].z+.9*log2(float(period));
+      arrived=true;
+    }
+  }
+  if(!arrived){d=0.;turn=0.;wave=0.;normal=vec2(0.);angle=2.1707963;}
+  if(nova && reach>0.)d=min(arrived?d:1.e9,.45/reach);
+  return nwLight(d,turn,wave,normal,angle,reach);
+}
+
 void main(){
   int family=int(u[0].x),limit=int(u[2].x);
   vec2 pos=fp(gl_FragCoord.xy+pixelOrigin)-.5*u[0].zw;

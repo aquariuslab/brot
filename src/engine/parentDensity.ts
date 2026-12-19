@@ -5,7 +5,7 @@
 const bytes=65536, fields=124*bytes, stride=Math.floor(640*bytes/24)
 type Band={band:number,minIter:number,maxIter:number,proposals:number}
 type Slice={from:number,rows:number,y0:number,y1:number}
-type Answer={workerId:number,accepted:number,orbits:number,ptr:number}
+type Answer={workerId:number,accepted:number,orbits:number,ptr:number,sparse:boolean}
 type Observer={
   progress:(wave:number,accepted:number,proposals:number,actual:number)=>void
   writing?:()=>void
@@ -20,6 +20,7 @@ export class ParentDensity {
   private running=false
   private windows:Slice[]=[]
   private paired=false
+  private sparse=false
   private committed=0
   private overflow=false
   private current=0
@@ -31,6 +32,7 @@ export class ParentDensity {
   private norms:number[]=[]
   private step:number
   private sample:number
+  private resident:number
   private count:number
   private end:number
   private ledger:Uint32Array
@@ -56,7 +58,10 @@ export class ParentDensity {
     this.paired=this.count>stride && w<=4096 && !(w&1) && !u[5] && (1+w/2)*h<=65000*64
     this.step=Math.max(1,Math.floor(this.count/140000))
     this.sample=this.count<=stride?0:Math.ceil(this.count/this.step)
-    const rows=this.sample?Math.floor((stride-this.sample)/w)-4:h
+    // A moving local field borrows 86144 words before each sample.
+    // Saturation keeps the ordinary dense windows and the same halo.
+    this.resident=this.sample && heads && !this.paired && u[5] && (u[6]>=2 || (u[6]<=0 && w<=4096)) && h<=8192 ? 86144 : 0
+    const rows=this.sample?Math.floor((stride-this.sample-this.resident)/w)-4:h
     if(rows<1||w>65536||this.count>0xffffffff||![3,6].includes(workers.length))
       throw Error("Invalid density window")
     this.width=w;this.height=h
@@ -76,6 +81,7 @@ export class ParentDensity {
   }
   stop(){this.stopped=true}
   recolour(u:Float64Array){
+    u[38]=this.heads
     this.u=u
     this.revision++
     this.start()
@@ -89,28 +95,30 @@ export class ParentDensity {
   // Every store finishes before acknowledgement. Cancellation stops
   // issuance. The next owner waits for this barrier even on early return.
   private all(make:(lane:number)=>object|null){
-    const id=++this.sequence,session=this.generation
-    return Promise.all(this.workers.map((worker,lane)=>{
+    return Promise.all(this.workers.map((_,lane)=>{
       const payload=make(lane)
-      if(!payload)return null
-      return new Promise<Answer>((resolve,reject)=>{
-        function clear(){
-          worker.removeEventListener('message',message)
-          worker.removeEventListener('error',failure)
-        }
-        function failure(){clear();reject(Error("Brot lane failed"))}
-        function message(e:MessageEvent){
-          const q=e.data
-          if(q.type!=='folded'||q.session!==session||q.id!==id||q.workerId!==lane)return
-          clear()
-          if(q.error)reject(Error(q.error))
-          else resolve(q)
-        }
-        worker.addEventListener('message',message)
-        worker.addEventListener('error',failure)
-        worker.postMessage({...payload,type:'fold',session,id})
-      })
+      return payload?this.issue(lane,payload):null
     }))
+  }
+  private issue(lane:number,payload:object){
+    const worker=this.workers[lane],id=++this.sequence,session=this.generation
+    return new Promise<Answer>((resolve,reject)=>{
+      function clear(){
+        worker.removeEventListener('message',message)
+        worker.removeEventListener('error',failure)
+      }
+      function failure(){clear();reject(Error("Brot lane failed"))}
+      function message(e:MessageEvent){
+        const q=e.data
+        if(q.type!=='folded'||q.session!==session||q.id!==id||q.workerId!==lane)return
+        clear()
+        if(q.error)reject(Error(q.error))
+        else resolve(q)
+      }
+      worker.addEventListener('message',message)
+      worker.addEventListener('error',failure)
+      worker.postMessage({...payload,type:'fold',session,id})
+    })
   }
   private async run(){
     // A reset is queued behind the entire previous command stream,
@@ -147,7 +155,7 @@ export class ParentDensity {
   private clearFields(){
       for(const plane of this.table){
         plane.fill(0,0,this.w*this.windows[0].rows)
-        if(this.sample)plane.fill(0,stride-this.sample)
+        if(this.sample)plane.fill(0,stride-this.sample-this.resident)
       }
   }
   private async plan(open:number){
@@ -190,14 +198,23 @@ export class ParentDensity {
   }
   private async advance(j:number,novel:boolean,phase=0,restore=false){
     const m=this.workers.length,part=this.windows[this.current]
+    // In an overview, retain the rows around the real-axis support in
+    // the existing dense window. Every outer address still participates.
+    const middle=novel && !!this.resident && !!this.sample && this.u[6]<=0
+    const origin=middle ? Math.max(0,Math.min(this.count/this.w-part.rows,
+      Math.round((this.count/this.w-part.rows)/2-(.5+this.u[4])/(this.u[15]*2**this.u[16])))) : part.from
     const result=await this.all(i=>{
       const slot=m===6?i:i*2+Math.floor(j/24), k=j%24, spec=this.specs[slot]
       const lo=(this.seed^Math.imul(k+1,0x9e3779b1)^Math.imul(slot+1,0x85ebca6b))>>>0
       const hi=(Math.imul(spec.band+7,0xc2b2ae35)^Math.imul(k+13,0x27d4eb2f)^Math.imul(slot+3,0x165667b1))>>>0
-      return {op:'advance',wave:j,slot,lo,hi,phase,...spec,start:part.from*this.w,count:part.rows*this.w,
+      return {op:'advance',wave:j,slot,lo,hi,phase,...spec,start:origin*this.w,count:part.rows*this.w,
         step:(novel||restore)&&this.sample?this.step:0}
     })
     if(this.stopped)return
+    if(novel && this.resident && this.w<=4096)
+      this.sparse=result.every(r=>r?.sparse)
+    // A saturated field must repopulate the true first window.
+    if(middle && !this.sparse && origin!==part.from)this.current=-1
     for(let i=0;i<m;i++){
       const a=result[i]!,index=2*(j*m+i)
       if(phase===2 && a.orbits===0xffffffff)this.overflow=true
@@ -228,14 +245,14 @@ export class ParentDensity {
     const rev=this.revision,uniforms=this.u.slice()
     let writing=false
     uniforms.set(this.norms,29)
-    const w=this.w,m=this.workers.length,rows=Math.floor(65536/w)
+    const w=this.w,rows=Math.floor(65536/w)
     const left=this.x,top=this.y,span=this.width,bottom=top+this.height
     uniforms[35]=left;uniforms[37]=span
     if(!this.strip || this.strip.width!==span || this.strip.height!==Math.min(this.height,rows))
       this.strip=new ImageData(span,Math.min(this.height,rows))
     // The full exposure sample remains resident. Reconstruct only the
     // windows containing visible rows, preserving each window's halo.
-    const views=this.paired?[{from:0,rows:this.count/w,y0:0,y1:this.count/w}]:this.windows
+    const views=this.paired || this.sparse?[{from:0,rows:this.count/w,y0:0,y1:this.count/w}]:this.windows
     const first=Math.floor(top/views[0].y1),last=Math.floor((bottom-1)/views[0].y1)
     const dir=this.current===last?-1:1
     for(let t=0;t<=last-first;t++){
@@ -253,21 +270,26 @@ export class ParentDensity {
       // Do not interrupt reconstruction inside a prefix. Once it is
       // complete a newer window can safely take over the same field.
       if(rev!==this.revision)return
-      for(let base=y0;base<y1;base+=m*rows){
-        const result=await this.all(i=>{
-          const y=base+i*rows
-          return y>=y1?null:{op:'light',from,height,paired:this.paired,y,end:Math.min(y1,y+rows),uniforms:base===y0?uniforms:null}
-        })
-        if(this.stopped || rev!==this.revision)return
-        for(let i=0;i<m;i++){
-          const q=result[i]
-          if(!q)continue
-          const y=base+i*rows, h=Math.min(y1-y,rows)
-          this.strip.data.set(new Uint8Array(this.memory.buffer,q.ptr,span*h*4))
+      // No light reads a neighbouring output. As soon as one lane has
+      // handed its strip to the aperture, it can resolve the next rows.
+      // Join once before the field is reused. A revision cancels further
+      // issuance and every outstanding reply must still retire.
+      let next=y0
+      const strip=this.strip
+      await Promise.all(this.workers.map(async(_,i)=>{
+        let firstStrip=true
+        while(next<y1 && !this.stopped && rev===this.revision){
+          const y=next,end=Math.min(y1,y+rows)
+          next=end
+          const q=await this.issue(i,{op:'light',from,height,paired:this.paired,sparse:this.sparse,y,end,uniforms:firstStrip?uniforms:null})
+          if(this.stopped || rev!==this.revision)return
+          firstStrip=false
+          strip.data.set(new Uint8Array(this.memory.buffer,q.ptr,span*(end-y)*4))
           if(!writing){this.observe.writing?.();writing=true}
-          this.ctx.putImageData(this.strip,0,y-top,0,0,span,h)
+          this.ctx.putImageData(strip,0,y-top,0,0,span,end-y)
         }
-      }
+      }))
+      if(this.stopped || rev!==this.revision)return
     }
     if(this.stopped)return
     this.painted=rev

@@ -197,8 +197,11 @@ self.onmessage = async (ev) => {
         if(!(msg.phase?ex.br_pair_field(msg.slot,msg.phase):ex.br_lane_field(msg.slot,msg.start,msg.count,msg.step)))throw Error("Density window");
         reply.orbits=ex.ss_brot_metro_accumulate(msg.band,msg.proposals,msg.lo,msg.hi)>>>0;
         reply.accepted=ex.ss_brot_metro_last_accepted()>>>0;
+        reply.sparse=!!ex.br_sparse_slot();
       }else if(msg.op==='light'){
-        if(msg.paired)ex.br_pair_tone(msg.y,msg.end);
+        if(msg.sparse){
+          if((ex.br_sparse_tone(msg.y,msg.end)>>>0)===0xffffffff)throw Error("Incomplete optical field");
+        }else if(msg.paired)ex.br_pair_tone(msg.y,msg.end);
         else ex.br_lane_tone(msg.from,msg.height,msg.y,msg.end);
         reply.ptr=ex.ss_brot_rgba_ptr((msg.end-msg.y)*u[2]*4);
         if(!reply.ptr)throw Error("Strip window");
