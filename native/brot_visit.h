@@ -286,7 +286,7 @@ static inline int br_project(BWord *out,const BWord *a,const BWord *e,double log
     double z=br_read(e+B_BASE)-log*0x1.71547652b82fep+0*0x1.26bb1bbb55516p+1;
     double k=__builtin_floor(z);
     double scale=-br_fraction(z-k,correction);
-    if(out[53]==0 && log>208.)k+=__builtin_floor(log*0x1.71547652b82fep+0*0x1.26bb1bbb55516p+1)-640.;
+    if((out[53]==0 && log>208.) || ((out[53]==1||out[53]==2) && log>210.))k+=__builtin_floor(log*0x1.71547652b82fep+0*0x1.26bb1bbb55516p+1)-640.;
     int exp=(int)k;
     return br_axis(out,a,br_read(e+B_X)*scale,exp,mode,0) &&
            br_axis(out+25,a+25,br_read(e+B_Y)*scale,exp,mode,0);
@@ -575,7 +575,7 @@ static int br_steer(BWord *v,BWord *r,BWord capacity,
     if(!(old>=-1. && old<0x1p50) || law<0 || z.d==old)return 0;
     double power=base-z.d*0x1.71547652b82fep+0*0x1.26bb1bbb55516p+1;
     double p0=__builtin_floor(power);
-    double scale=r[53]==0 && z.d>208.?__builtin_floor(z.d*0x1.71547652b82fep+0*0x1.26bb1bbb55516p+1)-640.:0.;
+    double scale=((r[53]==0 && z.d>208.) || ((r[53]==1||r[53]==2) && z.d>210.))?__builtin_floor(z.d*0x1.71547652b82fep+0*0x1.26bb1bbb55516p+1)-640.:0.;
     if(local)exponent=(int)(p0+scale);
     else if(p0+scale!=(double)exponent)return 0;
     BrBits bend={.d=br_fraction(power-p0,0)},exact={.d=mant};

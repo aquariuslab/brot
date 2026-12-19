@@ -3049,6 +3049,10 @@ typedef struct {
 typedef struct {
     BigFix a,b,x,y,goal_x,goal_y;
     double unit;
+    // A local aperture around the specified algebraic image. Its
+    // signed grid offset is carried in the same units as the pixel.
+    double lift,gx,gy;
+    int focus;
     unsigned char negative[METRO_TRAJ_MAX/8];
     int len;
 } MetroChart;
@@ -3087,6 +3091,20 @@ static void metro_center(MetroChart *p,const MetroView *v){
     p->unit=ss_ldexp(1.,level);
     p->goal_x=metro_grid(p->x,level);
     p->goal_y=metro_grid(p->y,level);
+    p->lift=g_uniforms[26];p->focus=-1;
+    if(p->lift>0.){
+        // The actual regular seed is the local inverse of z_k at
+        // W + (grid - key)*2^-lift. Solve at W, then transport its
+        // displacement in the derivative chart. The absolute anchor
+        // only identifies the branch, never the subpixel displacement.
+        BigFix t;
+        big_sub(&t,&p->goal_x,&p->x);p->gx=metro_value(&t);
+        big_sub(&t,&p->goal_y,&p->y);p->gy=metro_value(&t);
+        BigFix x=metro_fixed(g_uniforms[10]/v->iv);
+        BigFix y=metro_fixed(g_uniforms[11]/v->iv*(v->im<0.?-1.:1.));
+        big_add(&p->goal_x,&p->x,&x);p->x=p->goal_x;
+        big_add(&p->goal_y,&p->y,&y);p->y=p->goal_y;
+    }
 }
 static inline unsigned char *reference_cell(int j){
     return j<BROT_REF_MAX_LEN ? (unsigned char*)(g_ref_orbit+2*j):
@@ -3146,6 +3164,10 @@ static int metro_refine(MetroChart *p,const MetroView *v,int at,int min,int max,
             if(save){
                 const unsigned char bit=(unsigned char)(1u<<(j&7));
                 if(y.sign)p->negative[j>>3]|=bit;else p->negative[j>>3]&=~bit;
+                if(p->lift>0. && j==at){
+                    p->focus=at;
+                    e[0]=p->gx;e[1]=y.sign?-p->gy:p->gy;
+                }
                 __builtin_memcpy(reference_cell(j),e,sizeof e);
                 continue;
             }
@@ -3244,10 +3266,13 @@ static int metro_tail(MetroChart *p,const MetroView *v,double dr,double di,
 static int metro_follow(MetroChart *p,const MetroView *v,double dr,double di,
                         int min,int max,float *re,float *im,int *length,int passage){
     double r=0.,i=0.,x=0.,y=0.,error=0.;
+    // Outside the certified one-hit shortcut, keep the original
+    // recurrence in scaled units: h' = 2zh + 2^-lift h² + dc.
+    const double scale=p->lift>1022.?0.:ss_ldexp(1.,-(int)p->lift);
     int hits=0;
     *length=0;
     for(int j=0;j<max;j++){
-        double a=x+r,b=y+i;
+        double a=x+r*scale,b=y+i*scale;
         if(a*a+b*b>4.){
             if(j<min)return 0;
             *length=j;
@@ -3261,8 +3286,8 @@ static int metro_follow(MetroChart *p,const MetroView *v,double dr,double di,
         // Include the rounded reference and each floating product.
         if(passage)error=error*(2.*ss_sqrt(a*a+b*b)+error+1.e-14)+
             1.e-14*(ss_fabs(r)+ss_fabs(i)+ss_fabs(dr)+ss_fabs(di));
-        double nr=(2.*x+r)*r-(2.*y+i)*i+dr;
-        i=(2.*x+r)*i+(2.*y+i)*r+di;r=nr;
+        double nr=(2.*x+r*scale)*r-(2.*y+i*scale)*i+dr;
+        i=(2.*x+r*scale)*i+(2.*y+i*scale)*r+di;r=nr;
         double e[2];
         __builtin_memcpy(e,reference_cell(j),sizeof e);
         const int sign=p->negative[j>>3]&(1u<<(j&7))?-1:1;
@@ -3511,6 +3536,11 @@ static int metro_lift(MetroChart *p,const MetroView *v,int at,int min,int max,
                 double e[2]={metro_delta(&x,&cx,1,n),metro_delta(&y,&cy,neg?-1:1,n)};
                 const unsigned char bit=(unsigned char)(1u<<(j&7));
                 if(neg)p->negative[j>>3]|=bit;else p->negative[j>>3]&=~bit;
+                if(p->lift>0. && j==at){
+                    p->focus=at;
+                    e[0]=p->gx;e[1]=neg?-p->gy:p->gy;
+                    *dr=*di=0.;
+                }
                 __builtin_memcpy(reference_cell(j),e,sizeof e);
                 continue;
             }
@@ -4212,7 +4242,9 @@ BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, 
 #endif
     double center_re = g_uniforms[U_CENTER_RE];
     double center_im = g_uniforms[U_CENTER_IM];
-    double pscale = ss_ldexp(g_uniforms[U_PSCALE_MANT], (int32_t)g_uniforms[U_PSCALE_EXP]);
+    // Combine exponents before conversion. A regular chart has
+    // dc=2^-lift h. A stationary chart has dc=2^(-lift/2) h.
+    double pscale = ss_ldexp(g_uniforms[U_PSCALE_MANT], (int32_t)(g_uniforms[U_PSCALE_EXP]+g_uniforms[26]));
     if (pscale <= 0.0) pscale = 3.2 / (double)H;
     double inv_scale = 1.0 / pscale;
 

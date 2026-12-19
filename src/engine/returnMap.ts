@@ -49,10 +49,10 @@ export function atRoot(x:bigint,y:bigint){
 export function chart(x:bigint,y:bigint,z:number) {
   return z>onset && !!origin(x,y,true);
 }
-export function rechart(v:bigint,root:bigint,source:number,target:number) {
+export function rechart(v:bigint,root:bigint,source:number,target:number,scale=shift) {
   const d=v-root;
   if(!d)return root;
-  const diff=shift(target)-shift(source);
+  const diff=scale(target)-scale(source);
   if(diff>150)throw Error("point outside return chart");
   if(diff>=0)return root+(d<<BigInt(diff));
   if(diff< -153)return root;

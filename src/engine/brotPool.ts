@@ -1,4 +1,4 @@
-import {densityOrbit} from "./caustic";
+import {densityOrigin,densityOnset,densityOrbit} from "./caustic";
 import {returnMap,coordinate,shift,origin,chart,opticalOrigin} from "./returnMap";
 // Build the high-precision reference once per view, then submit the native optical pass.
 // SIMD workers handle CPU fallback and the two Metropolis families.
@@ -733,7 +733,8 @@ export class SoftspaceBrotPool {
     const palIdx = paletteIndexOf(input.palette);
     const usePert = this.shouldUsePerturbation(input.family, input.log10Zoom);
     const baseHalfH = computeBaseHalfHeight(input.family, input.cssWidth, input.cssHeight);
-    const ps = computePixelScaleExp(input.family, input.cssWidth, input.cssHeight, rh, input.log10Zoom);
+    const ps = computePixelScaleExp(input.family, input.cssWidth, input.cssHeight, rh, input.log10Zoom,
+      isMetropolisFamily(input.family)&&input.log10Zoom>densityOnset?this.mainEx?.br_visit_fraction:undefined);
     const base=input.family==="mandelbrot" ? opticalOrigin(input.centerReQ,input.centerImQ,input.log10Zoom) : undefined;
     const nested=!!base;
     const re=base?.re??input.centerReQ, im=base?.im??input.centerImQ;
@@ -854,18 +855,21 @@ export class SoftspaceBrotPool {
     const px = Math.min(W - 1, Math.max(0, Math.floor(cx * W)));
     const py = Math.min(H - 1, Math.max(0, Math.floor(cy * H)));
 
-    const ps = computePixelScaleExp(input.family, input.cssWidth, input.cssHeight, H, input.log10Zoom);
+    const ps = computePixelScaleExp(input.family, input.cssWidth, input.cssHeight, H, input.log10Zoom,
+      isMetropolisFamily(input.family)&&input.log10Zoom>densityOnset?this.mainEx?.br_visit_fraction:undefined);
     const dxPx = px + 0.5 - 0.5 * W;
     const dyPx = input.family === "burning_ship" ? py + 0.5 - 0.5 * H : 0.5 * H - (py + 0.5);
 
-    const nested=input.family==="mandelbrot" && chart(input.centerReQ,input.centerImQ,input.log10Zoom);
+    const density=isMetropolisFamily(input.family);
+    const critical=density && input.log10Zoom>densityOnset ? densityOrigin(input.centerReQ,input.centerImQ):undefined;
+    const nested=!!critical || (input.family==="mandelbrot" && chart(input.centerReQ,input.centerImQ,input.log10Zoom));
     const exp=ps.exp+(nested?shift(input.log10Zoom):0);
-    const dcReQ=doubleExpToQ736(dxPx*ps.mant,exp);
-    const dcImQ=doubleExpToQ736(dyPx*ps.mant,exp);
+    const dcReQ=doubleExpToQ736((density?-dyPx:dxPx)*ps.mant,exp);
+    const dcImQ=doubleExpToQ736((density?dxPx:dyPx)*ps.mant,exp);
     const cReQ = input.centerReQ + dcReQ;
     const cImQ = input.centerImQ + dcImQ;
     const fracDigits = Math.max(45, Math.ceil(Math.max(0, input.log10Zoom)) + 28);
-    const base=nested?origin(input.centerReQ,input.centerImQ):undefined;
+    const base=critical??(nested?origin(input.centerReQ,input.centerImQ):undefined);
     const re = coordinate(true,cReQ,input.log10Zoom,fracDigits,nested,base?.re);
     const im = coordinate(false,cImQ,input.log10Zoom,fracDigits,nested,base?.im);
 

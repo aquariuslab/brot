@@ -1,3 +1,4 @@
+import {shift} from "./returnMap";
 import {FRAC_BITS} from "./landmarks";
 
 // Critical orbit, its first derivative and half its second derivative.
@@ -137,6 +138,16 @@ function local(re:bigint,im:bigint){
   }
   return best;
 }
+// A deep address is W + d·2^-(736+lift), where W is the stationary
+// image, not its rounded word key. Recover W by the same local solve
+// on a fresh entry. Both signed coordinates must agree with that key.
+export const densityOnset=210;
+export const densityShift=(z:number)=>z>densityOnset?shift(z):0;
+export function densityOrigin(re:bigint,im:bigint){
+  const p=local(re,im),span=1n<<150n;
+  if(!p||abs(re-p.re)>=span||abs(abs(im)-p.im)>=span)return;
+  return {re:p.re,im:im<0n?-p.im:p.im};
+}
 export function holdDensity(re:bigint,im:bigint,pitch:number){
   const radius=Math.min(.16,9*pitch);
   const p=radius<1e-9?local(re,im):find(re,im,radius,true)[0];
@@ -150,11 +161,20 @@ export function holdDensity(re:bigint,im:bigint,pitch:number){
 // The two spare Julia slots carry the projected value and the unused
 // escape-reference slots carry the jet, scale and verified escape.
 export function densityOrbit(u:Float64Array,re:bigint,im:bigint){
+  u[26]=0;
   if(u[6]<12)return;
   const p=local(re,im);
   if(!p)return;
-  const pixel=u[15]*2**u[16];
+  const lift=densityShift(u[6]);
+  // Keep the true pixel exponent in slot 16. In this chart a regular
+  // parameter displacement has exponent -lift and a stationary
+  // displacement has exponent -lift/2, so both project into this disk.
+  const pixel=u[15]*2**(u[16]+lift);
   const x=number(p.re-re)/pixel,y=number((im<0n?-p.im:p.im)-im)/pixel;
+  if(lift){
+    u[26]=lift;u[10]=x;u[11]=y;
+    u[17]=0;u[22]=0;
+  }
   if(Math.abs(x)>u[3]*.5-2||Math.abs(y)>u[2]*.5-2)return;
   const half=Math.hypot(u[2],u[3])*.5,mag=Math.hypot(p.ar,p.ai);
   const width=Math.sqrt(half*pixel/mag),r=16*width;

@@ -1,4 +1,4 @@
-import {holdDensity} from "./caustic";
+import {densityOrigin,densityShift,densityOnset,holdDensity} from "./caustic";
 import {acquire} from "./branch";
 import {readCoordinate,returnEntry,opticalOrigin,atRoot,chart,coordinate,origin,onset,rechart,shift} from "./returnMap";
 // Eight-family explorer with Q32.736 gesture anchors and 68-word XOR history.
@@ -236,7 +236,9 @@ function admitVisit(v:Uint32Array, r:Uint32Array):boolean {
   if(!exact(start)||!exact(tip)||!exact(at)||tip<start||at>tip||!exact(tip-start))return false;
   const view=new DataView(r.buffer,r.byteOffset,r.byteLength);
   const zoom=view.getFloat64(200,true);
-  if(!(zoom>=-1 && zoom<2**50 && (zoom<=256 || (r[53]===0 && chart(wordsToQ736(r,0),wordsToQ736(r,BIG_WORDS),zoom))))||r[53]>=FAMILY_ORDER.length||r[54]>=PALETTE_ORDER.length||r[52]>100000)return false;
+  const density=r[53]===1||r[53]===2;
+  if(!(zoom>=-1 && zoom<2**50 && (density ? zoom<=densityOnset||densityOrigin(wordsToQ736(r,0),wordsToQ736(r,BIG_WORDS)) :
+      zoom<=256 || (r[53]===0 && chart(wordsToQ736(r,0),wordsToQ736(r,BIG_WORDS),zoom))))||r[53]>=FAMILY_ORDER.length||r[54]>=PALETTE_ORDER.length||r[52]>100000)return false;
   for(const pos of [56,58,60,64])if(!Number.isFinite(view.getFloat64(4*pos,true)))return false;
   const pins=new Set<number>(),ends=new Map<number,number>(),fixes=new Map<number,number>();
   for(let i=v[7];i;i=v[i]){
@@ -529,7 +531,15 @@ export class BrotComputerApp implements BrotComputerController {
     x: number; y: number; originPx: number; targetX: number; previousLog: number;
     speed: number; elapsed: number; resident?: boolean; follow:boolean; nextFocus:number } | null = null;
   private nested():boolean {
+    if(isMetropolisFamily(this.family))return this.log10Zoom>densityOnset && !!densityOrigin(this.centerReQ,this.centerImQ);
     return this.family==="mandelbrot" && chart(this.centerReQ,this.centerImQ,this.log10Zoom);
+  }
+  private basis(re:bigint,im:bigint,z:number) {
+    if(isMetropolisFamily(this.family))return densityOrigin(re,im);
+    return this.family==="mandelbrot"?origin(re,im,z>onset):undefined;
+  }
+  private lift(){
+    return isMetropolisFamily(this.family)?densityShift:shift;
   }
   private reportedBudget():number {
     if(this.family!=="mandelbrot" || !opticalOrigin(this.centerReQ,this.centerImQ,this.log10Zoom))return this.maxIter;
@@ -546,6 +556,14 @@ export class BrotComputerApp implements BrotComputerController {
       if(base){
         const bits=Math.log2(Math.max(Math.abs(Number(a-base.re)),Math.abs(Number(b-base.im))));
         return Math.max(onset,z,(640+114+shift(z)-bits)/Math.LOG2E/Math.LN10);
+      }
+    }
+    if(isMetropolisFamily(this.family)){
+      const z=anchor?.log??this.log10Zoom,base=densityOrigin(a,b);
+      if(base){
+        const d=Math.max(Math.abs(Number(a-base.re)),Math.abs(Number(b-base.im)));
+        if(!d)return Number.POSITIVE_INFINITY;
+        return Math.max(densityOnset,z,(640+114+densityShift(z)-Math.log2(d))/Math.LOG2E/Math.LN10);
       }
     }
     const p=computePixelScaleExp(this.family,this.cssW,this.cssH,this.backingH,0);
@@ -1035,15 +1053,16 @@ export class BrotComputerApp implements BrotComputerController {
       if(moving && (params.centerRe!==undefined)!==(params.centerIm!==undefined))
         throw RangeError("a change of chart needs both axes");
       const prior=moving&&params.centerRe===undefined?this.log10Zoom:0;
-      const local=this.family==="mandelbrot" && origin(re,im,!!symbolic||prior>onset);
+      const local=this.basis(re,im,symbolic?z:prior);
+      if(symbolic&&isMetropolisFamily(this.family)&&z<=densityOnset)throw RangeError("outside the density chart");
       if(symbolic&&(!local||coordinate(true,re,z,0,true,local.re)!==params.centerRe||
          coordinate(false,im,z,0,true,local.im)!==params.centerIm))throw RangeError("outside the orbit chart");
       const next=symbolic?z:Math.min(z,this.precisionLimit({re,im,log:prior}));
       if(local&&!symbolic){
-        re=rechart(re,local.re,prior,next);
-        im=rechart(im,local.im,prior,next);
+        re=rechart(re,local.re,prior,next,this.lift());
+        im=rechart(im,local.im,prior,next,this.lift());
       }
-      if(local&&next>onset){
+      if(this.family==="mandelbrot"&&local&&next>onset){
         const {mant,exp}=computePixelScaleExp(this.family,this.cssW,this.cssH,this.backingH,next);
         returnEntry(mant,exp,next,this.backingW,this.backingH,re,im);
       }
@@ -1072,9 +1091,9 @@ export class BrotComputerApp implements BrotComputerController {
   // deep absolute coordinates as JavaScript numbers. A moving pinch midpoint
   // is a translation too, even when the distance between fingers is constant.
   private offsetAt(x: number, y: number, log: number, nested=this.nested()): [bigint, bigint] {
-    const { mant, exp } = computePixelScaleExp(this.family, this.cssW, this.cssH, this.backingH, log, this.family==="mandelbrot"?this.visit?.ex.br_visit_fraction:undefined);
-    const u = doubleExpToQ736((x - 0.5) * this.backingW * mant, exp+(nested?shift(log):0));
-    const v = doubleExpToQ736((y - 0.5) * this.backingH * mant, exp+(nested?shift(log):0));
+    const { mant, exp } = computePixelScaleExp(this.family, this.cssW, this.cssH, this.backingH, log, this.family==="mandelbrot" || (isMetropolisFamily(this.family)&&log>densityOnset) ?this.visit?.ex.br_visit_fraction:undefined);
+    const u = doubleExpToQ736((x - 0.5) * this.backingW * mant, exp+(nested?this.lift()(log):0));
+    const v = doubleExpToQ736((y - 0.5) * this.backingH * mant, exp+(nested?this.lift()(log):0));
     if (isMetropolisFamily(this.family)) return [v, u];
     return [u, this.family === "burning_ship" ? v : -v];
   }
@@ -1150,12 +1169,13 @@ export class BrotComputerApp implements BrotComputerController {
     if (this.machineHeld || !this.computer.isCoreReady || !this.canAppend()) return;
     const nextZoom=destination??Math.max(MIN_LOG10_ZOOM,Math.min(this.precisionLimit(anchor),anchor.log+Math.log10(scale)));
     const d=this.dive;
-    const root=this.family==="mandelbrot"&&atRoot(anchor.re,anchor.im);
-    const relative=this.family==="mandelbrot"&&origin(anchor.re,anchor.im,anchor.log>onset);
+    const relative=this.basis(anchor.re,anchor.im,anchor.log);
+    const root=this.family==="mandelbrot"?atRoot(anchor.re,anchor.im):relative?.re===anchor.re&&relative.im===anchor.im;
     if(destination!==undefined && d &&
        !this.inNegBijection && !this.ringRedo && nextZoom!==this.log10Zoom){
       const centered=x===.5 && y===.5;
-      const within=this.family!=="mandelbrot"||root||Math.max(this.log10Zoom,nextZoom)<=onset;
+      const limit=this.family==="mandelbrot"?onset:isMetropolisFamily(this.family)?densityOnset:Infinity;
+      const within=root||Math.max(this.log10Zoom,nextZoom)<=limit;
       if(centered ? (within||!relative)&&this.centerReQ===anchor.re&&this.centerImQ===anchor.im : within){
         const v=this.reserveVisit();
         if(!centered && (!d.resident || d.anchor!==anchor)){
@@ -1167,7 +1187,8 @@ export class BrotComputerApp implements BrotComputerController {
         // Keep the scale selected by each plate. A browser rounding
         // difference is carried by the existing signed scale witness.
         const scale=this.family==="mandelbrot" || centered ? undefined :
-          computePixelScaleExp(this.family,this.cssW,this.cssH,this.backingH,nextZoom);
+          computePixelScaleExp(this.family,this.cssW,this.cssH,this.backingH,nextZoom,nextZoom>densityOnset?v.ex.br_visit_fraction:undefined);
+        if(scale&&relative)scale.exp+=densityShift(nextZoom);
         if(v.ex.br_hold_commit(v.base,v.reg,v.capacity,nextZoom,base,this.backingW,this.backingH,
                               scale?.mant??0,scale?.exp??0)){
           if(!centered){
@@ -1188,8 +1209,8 @@ export class BrotComputerApp implements BrotComputerController {
       }
     }
     const [dx,dy]=this.offsetAt(x,y,nextZoom,!!relative);
-    const re=(relative?rechart(anchor.re,relative.re,anchor.log,nextZoom):anchor.re)-dx;
-    const im=(relative?rechart(anchor.im,relative.im,anchor.log,nextZoom):anchor.im)-dy;
+    const re=(relative?rechart(anchor.re,relative.re,anchor.log,nextZoom,this.lift()):anchor.re)-dx;
+    const im=(relative?rechart(anchor.im,relative.im,anchor.log,nextZoom,this.lift()):anchor.im)-dy;
     if (re === this.centerReQ && im === this.centerImQ && nextZoom === this.log10Zoom) return;
     this.interactionActiveUntilMs = performance.now()+120;
     this.centerReQ = re;
@@ -1211,7 +1232,8 @@ export class BrotComputerApp implements BrotComputerController {
   panBy(dnx: number, dny: number): void {
     if (this.machineHeld || !this.computer.isCoreReady || !this.canAppend()) return;
     if (!Number.isFinite(dnx) || !Number.isFinite(dny)) return;
-    const ps = computePixelScaleExp(this.family, this.cssW, this.cssH, this.backingH, this.log10Zoom);
+    const ps = computePixelScaleExp(this.family, this.cssW, this.cssH, this.backingH, this.log10Zoom,
+      isMetropolisFamily(this.family)&&this.log10Zoom>densityOnset?this.visit?.ex.br_visit_fraction:undefined);
     if(this.nested())ps.exp+=shift(this.log10Zoom);
     if (isMetropolisFamily(this.family)) {
       this.centerReQ -= doubleExpToQ736(dny * this.backingH * ps.mant, ps.exp);
@@ -1420,7 +1442,7 @@ export class BrotComputerApp implements BrotComputerController {
     // Capture the exact values for this observation. The required decimal
     // precision changes with depth even when the anchor stays fixed.
     const {centerReQ,centerImQ,log10Zoom}=this,nested=this.nested();
-    const center=nested?origin(centerReQ,centerImQ):undefined;
+    const center=nested?this.basis(centerReQ,centerImQ,log10Zoom):undefined;
     const digits=Math.max(24,Math.ceil(Math.max(0,log10Zoom))+30);
     const lmList = CURATED_LANDMARKS[this.family];
     const lm = lmList[this.landmarkIndex] ?? lmList[0];
@@ -1539,10 +1561,10 @@ export class BrotComputerApp implements BrotComputerController {
     }
     if(d.previousLog===this.log10Zoom&&target===d.targetX)return input;
     const log=v!.ex.br_hold_display(v!.reg,this.computer.untilNextTick());
-    const a=d.anchor,relative=this.family==="mandelbrot" && origin(a.re,a.im,a.log>onset);
+    const a=d.anchor,relative=this.basis(a.re,a.im,a.log);
     const [dx,dy]=this.offsetAt(target,d.y,log,!!relative);
-    const re=(relative?rechart(a.re,relative.re,a.log,log):a.re)-dx;
-    const im=(relative?rechart(a.im,relative.im,a.log,log):a.im)-dy;
+    const re=(relative?rechart(a.re,relative.re,a.log,log,this.lift()):a.re)-dx;
+    const im=(relative?rechart(a.im,relative.im,a.log,log,this.lift()):a.im)-dy;
     return {...input, centerReQ:re,centerImQ:im,log10Zoom:log};
   }
 

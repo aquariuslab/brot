@@ -1,0 +1,111 @@
+// run the real press, signed visit and six moving prefixes without a browser.
+import assert from 'node:assert/strict'
+import {readFileSync} from 'node:fs'
+import {createHash} from 'node:crypto'
+import {Worker} from 'node:worker_threads'
+import {buildSync} from 'esbuild'
+const mod=new WebAssembly.Module(readFileSync('public/space/softspace_brot.wasm'))
+const bytes=48*1024*1024, width=360,height=780
+const rect={left:0,top:0,width,height,bottom:height}
+const canvas=()=>({getContext:key=>key==='2d'?{}:null,
+  getBoundingClientRect:()=>rect,addEventListener(){},removeEventListener(){},setPointerCapture(){}})
+globalThis.Worker=Worker
+globalThis.innerHeight=height
+globalThis.window=new EventTarget()
+globalThis.document=Object.assign(new EventTarget(),{baseURI:'file:///'})
+globalThis.history={state:null,replaceState(s){this.state=structuredClone(s)}}
+globalThis.performance={now:()=>1000,timeOrigin:1000}
+async function open(){
+  const instance=new WebAssembly.Instance(mod),m=instance.exports
+  m.memory.grow((bytes-m.memory.buffer.byteLength)/65536)
+  window.__aquariusStage={acquire:()=>({mod,instance,bytes:{attached:true}})}
+  // a fresh module forces the destination to recover its branch from the saved words.
+  const bundle=buildSync({entryPoints:['src/engine/BrotComputerApp.ts'],bundle:true,
+    write:false,format:'cjs',define:{'import.meta.env':'{"VITE_PROGRAM_SRI":"test"}'}})
+  const module={exports:{}}
+  Function('module','exports',bundle.outputFiles[0].text)(module,module.exports)
+  const a=new module.exports.BrotComputerApp({brotCanvas:canvas(),computerCanvas:canvas()})
+  await Promise.resolve()
+  assert(a.pool.isWasmReady)
+  return a
+}
+function image(a,x,y){
+  const m=a.visit.ex,p=a.pool,n=width*height
+  p.packUniformsAndRef(width,height,a.buildFrameInput(true))
+  const u=p.uniforms
+  assert(u[6]>702&&u[16]<-2300)
+  assert(Math.abs(width/2+u[11]-x*width)<1e-6&&Math.abs(height/2+u[10]-y*height)<1e-6)
+  assert(m.br_lane_bind(0))
+  const digest=createHash('sha256')
+  let center=0,ring=0
+  for(let k=0;k<6;k++){
+    const band=k>>1
+    u.set([band,[45,420,2200][band],[420,2200,14000][band]],23)
+    u[38]=6
+    new Float64Array(m.memory.buffer,m.ss_brot_uniforms_ptr(),64).set(u)
+    const ptr=m.br_lane_field(k,0,n,0)
+    assert(ptr)
+    const field=new Float32Array(m.memory.buffer,ptr,n)
+    field.fill(0)
+    const lo=a.metroSeedBase^0x9e3779b1^Math.imul(k+1,0x85ebca6b)
+    const hi=Math.imul(band+7,0xc2b2ae35)^Math.imul(13,0x27d4eb2f)^Math.imul(k+3,0x165667b1)
+    assert(m.ss_brot_metro_accumulate(band,[52000,32000,12000][band],lo,hi)>0)
+    digest.update(field)
+    if(band===1)for(let j=0;j<n;j++)if(field[j]){
+      const r=Math.hypot(j%width-x*width,Math.floor(j/width)-y*height)
+      if(r<20)center+=field[j]
+      if(r>=80&&r<120)ring+=field[j]
+    }
+  }
+  assert(ring>0&&center*20>2*ring,'stationary image lost')
+  assert.equal(m.memory.buffer.byteLength,bytes)
+  return digest.digest('hex')
+}
+for(const [family,x] of [['nebulabrot',.58],['buddhabrot',.42]]){
+  history.state=null
+  const a=await open(),c=a.computer
+  a.setPaused(true);c.due();if(!c.ticks)c.advance()
+  a.setFamily(family)
+  const origin=a.simStep,before=a.curState.slice(),finger=clientY=>({button:0,pointerId:1,pointerType:'touch',clientX:x*width,clientY})
+  a.onPointerDown(finger(.46*height));a.tap.t-=500
+  c.due=()=>1;c.advance=()=>true
+  a.advanceDue();a.onPointerMove(finger(.24*height))
+  let held
+  for(let i=0;i<5000&&a.log10Zoom<702.25;i++){
+    a.advanceDue()
+    if(a.log10Zoom>212)assert.equal(a.retainedHistoryBytes,held??=a.retainedHistoryBytes)
+  }
+  const {anchor,targetX:u,y:v}=a.dive
+  a.onPointerUp(finger(.24*height))
+  assert(a.log10Zoom>702)
+  const pose=a.curState.slice(),steps=a.simStep-origin
+  a.stepExact(-steps);assert.deepEqual(a.curState,before)
+  a.stepExact(steps);assert.deepEqual(a.curState,pose)
+  a.saveEntry()
+  const first=image(a,u,v)
+  a.dispose();performance.timeOrigin++
+  const restored=await open()
+  assert.deepEqual(restored.curState,pose)
+  const hit=restored.flightTarget(u+3/width,v,rect).anchor
+  assert.deepEqual([hit.re,hit.im],[anchor.re,anchor.im])
+  assert.equal(image(restored,u,v),first)
+  restored.dispose()
+  console.log(family,steps,held,first)
+}
+
+// a free ray in the other plane must stay in absolute coordinates.
+history.state=null
+const a=await open()
+a.setPaused(true)
+a.setView({centerRe:'0',centerIm:'0',log10Zoom:207.98})
+const finger=clientY=>({button:0,pointerId:1,pointerType:'touch',clientX:.58*width,clientY})
+a.onPointerDown(finger(.46*height));a.tap.t-=500
+a.computer.due=()=>1;a.computer.advance=()=>true
+a.advanceDue();a.onPointerMove(finger(.24*height))
+for(let i=0;i<20;i++){
+  a.advanceDue()
+  const {targetX,y,anchor}=a.dive,p=a.pointAt(targetX,y)
+  assert.deepEqual([p.re,p.im],[anchor.re,anchor.im])
+}
+assert(a.log10Zoom>208)
+a.dispose()
