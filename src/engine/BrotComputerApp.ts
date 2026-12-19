@@ -1,6 +1,6 @@
 import {densityOrigin,densityShift,densityOnset,holdDensity} from "./caustic";
 import {acquire} from "./branch";
-import {widen,descend,readCoordinate,returnEntry,opticalOrigin,atRoot,chart,coordinate,origin,onset,rechart,shift} from "./returnMap";
+import {loadAddress,widen,descend,readCoordinate,returnEntry,opticalOrigin,atRoot,chart,coordinate,origin,onset,rechart,shift} from "./returnMap";
 // Eight-family explorer with Q32.736 gesture anchors and 68-word XOR history.
 // The D12 reference orbit feeds the optical pass and the cutaway reads its state.
 
@@ -238,7 +238,7 @@ function admitVisit(v:Uint32Array, r:Uint32Array):boolean {
   const zoom=view.getFloat64(200,true);
   const density=r[53]===1||r[53]===2;
   if(!(zoom>=-1 && zoom<2**50 && (density ? zoom<=densityOnset||densityOrigin(wordsToQ736(r,0),wordsToQ736(r,BIG_WORDS)) :
-      zoom<=256 || (r[53]===0 && chart(wordsToQ736(r,0),wordsToQ736(r,BIG_WORDS),zoom))))||r[53]>=FAMILY_ORDER.length||r[54]>=PALETTE_ORDER.length||r[52]>100000)return false;
+      zoom<=256 || r[53]===0))||r[53]>=FAMILY_ORDER.length||r[54]>=PALETTE_ORDER.length||r[52]>100000)return false;
   for(const pos of [56,58,60,64])if(!Number.isFinite(view.getFloat64(4*pos,true)))return false;
   const pins=new Set<number>(),ends=new Map<number,number>(),fixes=new Map<number,number>();
   for(let i=v[7];i;i=v[i]){
@@ -294,7 +294,12 @@ function admitVisit(v:Uint32Array, r:Uint32Array):boolean {
     if(!ends.has(i)||v[i]!==head||i<=head||ends.get(i)! <=here||ends.get(i)! >tip)return false;
     head=i;
   }
-  return head===v[3] && (!head||ends.get(head)! <=tip);
+  if(head!==v[3]||(head&&ends.get(head)! >tip))return false;
+  if(r[53]===0){
+    const x=wordsToQ736(r,0),y=wordsToQ736(r,BIG_WORDS);
+    return loadAddress(x,y,()=>v,ends)&&(zoom<=256||chart(x,y,zoom));
+  }
+  return true;
 }
 
 export class BrotComputerApp implements BrotComputerController {
@@ -419,6 +424,10 @@ export class BrotComputerApp implements BrotComputerController {
     ex.br_visit_init(v.base,v.reg);
     this.claimEntry();
     this.resumeEntry();
+  }
+  private readonly signedVisit=()=>{
+    const v=this.visit;
+    if(v)return new Uint32Array(v.ex.memory.buffer,v.base,v.meta[0]);
   }
   private rebindVisit() {
     const v=this.visit!,mem=v.ex.memory.buffer;
@@ -737,7 +746,9 @@ export class BrotComputerApp implements BrotComputerController {
           const a=this.pool.aim(d.targetX,d.y,this.buildFrameInput(true));
           if(a){
             const point=this.pointAt(a.u,a.v);
-            const target=this.family==="mandelbrot" ? (point.log>onset?descend:acquire)(point.re,point.im,point.log) : undefined;
+            const target=this.family==="mandelbrot" ? (point.log>onset
+              ? descend(point.re,point.im,point.log,false,this.signedVisit)
+              : acquire(point.re,point.im,point.log)) : undefined;
             d.anchor=target??point;d.resident=false;
             if(target)d.follow=false;
           }
@@ -749,7 +760,7 @@ export class BrotComputerApp implements BrotComputerController {
           if(a && d.follow && this.family==="mandelbrot" &&
              (d.anchor.log>onset?d.nextFocus>this.precisionLimit(d.anchor):
               Math.floor(d.anchor.log*Math.LOG2E*Math.LN10)>=736-128-15&&this.precisionLimit(d.anchor)===onset)){
-            const next=descend(d.anchor.re,d.anchor.im,d.anchor.log,true);
+            const next=descend(d.anchor.re,d.anchor.im,d.anchor.log,true,this.signedVisit);
             if(next){d.anchor=next;d.follow=false;}
           }
         }
@@ -892,6 +903,8 @@ export class BrotComputerApp implements BrotComputerController {
     this.log10Zoom = readF64(src, 50);
     this.maxIter = src[52] >>> 0;
     this.family = FAMILY_ORDER[src[53] % FAMILY_ORDER.length] ?? "mandelbrot";
+    if(this.family==="mandelbrot"&&!loadAddress(this.centerReQ,this.centerImQ,this.signedVisit))
+      throw RangeError("missing signed parent glide");
     this.palette = PALETTE_ORDER[src[54] % PALETTE_ORDER.length] ?? "obsidian_silver";
     const lmList = CURATED_LANDMARKS[this.family];
     this.landmarkIndex = (src[55] >>> 0) % lmList.length;
@@ -1063,6 +1076,8 @@ export class BrotComputerApp implements BrotComputerController {
       if(moving && (params.centerRe!==undefined)!==(params.centerIm!==undefined))
         throw RangeError("a change of chart needs both axes");
       const prior=moving&&params.centerRe===undefined?this.log10Zoom:0;
+      if(this.family==="mandelbrot"&&!loadAddress(re,im,this.signedVisit))
+        throw RangeError("missing signed parent glide");
       const local=this.basis(re,im,symbolic?z:prior);
       if(symbolic&&isMetropolisFamily(this.family)&&z<=densityOnset)throw RangeError("outside the density chart");
       if(symbolic&&(!local||coordinate(true,re,z,0,true,local.re)!==params.centerRe||
@@ -1070,7 +1085,7 @@ export class BrotComputerApp implements BrotComputerController {
       const next=symbolic?z:Math.min(z,this.precisionLimit({re,im,log:prior}));
       if(local&&!symbolic){
         const point={re,im,log:prior};
-        const back=this.family==="mandelbrot"?widen(point,next):point;
+        const back=this.family==="mandelbrot"?widen(point,next,this.signedVisit):point;
         if(back!==point){re=back.re;im=back.im;}
         else {
           re=rechart(re,local.re,prior,next,this.lift());
@@ -1131,7 +1146,10 @@ export class BrotComputerApp implements BrotComputerController {
       // A locally acquired return has the same eye as the opening
       // spiral. Recover it from the signed axes even after a cold visit.
       // Rounding a second pointer back to a sampled pixel loses the root.
-      const local=origin(this.centerReQ,this.centerImQ,log>onset);
+      // A fresh visit has no disposable stem. Recover it before the
+      // handoff even when the new grip is outside the old eye.
+      const local=origin(this.centerReQ,this.centerImQ,log>onset||
+        Math.floor(log*Math.LOG2E*Math.LN10)>=736-128-15);
       const eye=local && hit(local.re,local.im);
       if(eye)return eye;
       // Earlier in a flight the offset can be larger than the local
@@ -1167,8 +1185,8 @@ export class BrotComputerApp implements BrotComputerController {
     const u=a?.u??x,v=a?.v??y;
     const point=this.pointAt(u,v);
     const branch=a && this.family==="mandelbrot" && (point.log>onset
-      ? descend(point.re,point.im,point.log)
-      : point.log+1.25>onset&&this.precisionLimit(point)===onset&&descend(point.re,point.im,point.log,true));
+      ? descend(point.re,point.im,point.log,false,this.signedVisit)
+      : point.log+1.25>onset&&this.precisionLimit(point)===onset&&descend(point.re,point.im,point.log,true,this.signedVisit));
     return {anchor:branch||point,u,v,follow:!branch&&!isMetropolisFamily(this.family)};
   }
 
@@ -1188,7 +1206,7 @@ export class BrotComputerApp implements BrotComputerController {
     if (this.machineHeld || !this.computer.isCoreReady || !this.canAppend()) return;
     const nextZoom=destination??Math.max(MIN_LOG10_ZOOM,Math.min(this.precisionLimit(anchor),anchor.log+Math.log10(scale)));
     const d=this.dive;
-    if(this.family==="mandelbrot")anchor=widen(anchor,nextZoom);
+    if(this.family==="mandelbrot")anchor=widen(anchor,nextZoom,this.signedVisit);
     const relative=this.basis(anchor.re,anchor.im,anchor.log);
     const root=this.family==="mandelbrot"?atRoot(anchor.re,anchor.im):relative?.re===anchor.re&&relative.im===anchor.im;
     if(destination!==undefined && d &&

@@ -1,8 +1,8 @@
 // The opening point is the isolated root z9=z7, identified by the
 // original q32.736 address. A chart stores the integer displacement in
 // the same 25 words per axis, with a binary exponent from the zoom.
-import {CURATED_LANDMARKS,decimalStringToQ736,q736ToDecimalString} from "./landmarks";
-import {recover} from "./branch";
+import {CURATED_LANDMARKS,decimalStringToQ736,q736ToDecimalString,wordsToQ736} from "./landmarks";
+import {recover,recoverSeed} from "./branch";
 const spec=CURATED_LANDMARKS.mandelbrot[3];
 export const rootR=decimalStringToQ736(spec.centerRe);
 export const rootI=decimalStringToQ736(spec.centerIm);
@@ -247,30 +247,116 @@ function packParent(p:Stem){
   if(!q||q.re!==p.re||q.im!==p.im||q.prefix!==p.prefix)return;
   return ((((a&m)<<n)|(b&m))<<10n)|n;
 }
-function readChild(x:bigint,y:bigint,cold:boolean):Child|undefined{
-  const re=(x&-field)+(field>>1n),im=(y&-field)+(field>>1n);
-  if(child&&child.re===re&&child.im===im)return child;
-  if(held&&held.re===re&&held.im===im)return held;
-  if(!cold)return;
-  let code=((x>>116n)&mask)|(((y>>116n)&mask)<<room);
-  const n=code&1023n;
+// Prefer the established self-contained encoding. When its fixed
+// parent fills the slot, retain the prefix and remove only bits that
+// the nonlinear equation regenerates exactly from the remaining seed.
+// The local returns continue to occupy the same signed coordinates.
+function header(n:bigint){
+  const width=n&1023n;
+  if(width===1n)return 142n;
+  return width?10n+2n*width:44n+2n*((n>>10n)&1023n);
+}
+function narrow(p:Stem,code:bigint){
+  const gain=Math.max(size(p.d),size(p.e))-864;
+  const trim=BigInt(736-gain-24);
+  if(trim<=127n||trim>736n)return;
+  const a=(p.re-rootR)>>trim,b=(p.im-rootI)>>trim;
+  const n=BigInt(Math.max(size(a),size(b))+1),m=(1n<<n)-1n;
+  const q=recoverSeed(rootR+(a<<trim),rootI+(b<<trim),p.prefix,trim);
+  if(!q||q.re!==p.re||q.im!==p.im||q.prefix!==p.prefix)return;
+  const head=(n<<10n)|(trim<<20n)|(BigInt(p.prefix)<<30n)|((((a&m)<<n)|(b&m))<<44n);
+  return head|((code>>header(code))<<header(head));
+}
+function decodeRoot(code:bigint){
+  const width=code&1023n,n=width||((code>>10n)&1023n);
   if(n<2n||n>620n)return;
-  const a=signed(code>>(10n+n),n),b=signed(code>>10n,n);
+  const cut=width?10n:44n;
+  const a=signed(code>>(cut+n),n),b=signed(code>>cut,n);
+  if(!width){
+    const trim=(code>>20n)&1023n,prefix=Number((code>>30n)&16383n);
+    return recoverSeed(rootR+(a<<trim),rootI+(b<<trim),prefix,trim);
+  }
   const first=plain(rootR+(a<<127n),rootI+(b<<127n));
-  if(!first||packParent(first)!==(code&((1n<<(10n+2n*n))-1n)))return;
-  const path=[];
-  for(code>>=10n+2n*n;code;code>>=100n){
-    path.push(code&((1n<<100n)-1n));
+  if(first&&packParent(first)===(code&((1n<<header(code))-1n)))return first;
+}
+// Extended addresses borrow one exact, already immutable parent glide.
+// Its location is local to this signed visit. Each link backs up by
+// at least one record. Never walk an unchecked or forward reference.
+type Visit=()=>Uint32Array|undefined;
+type Index={has(i:number):boolean};
+const packed=(re:bigint,im:bigint)=>((re>>116n)&mask)|(((im>>116n)&mask)<<room);
+const linked=(v:bigint)=>(v&1023n)===1n;
+const tokenMask=(1n<<100n)-1n;
+function glide(v:Uint32Array,i:number){
+  // brot_visit.h, BR_GLIDE, B_GLIDE_SIZE, B_ANCHOR.
+  if(i<12||i+79>v.length||(v[i+5]>>>29)!==3)return;
+  const re=wordsToQ736(v,i+27),im=wordsToQ736(v,i+52);
+  if(marked(re,im))return {re,im};
+}
+function findGlide(parent:Child,v?:Uint32Array){
+  if(!v)return;
+  for(let i=v[1];i>=12&&i<v.length&&v[i]<i;i=v[i]){
+    const p=glide(v,i);
+    if(p?.re===parent.re&&p.im===parent.im)return i;
   }
+}
+// Restore a visit-local address before issuing a frame or testing the
+// chart. Ordinary coordinates need no visit access.
+export function loadAddress(x:bigint,y:bigint,visit:Visit,checked?:Index){
+  return !marked(x,y)||!linked(x>>116n)||!!readChild(x,y,true,visit,checked);
+}
+function readChild(x:bigint,y:bigint,cold:boolean,visit?:Visit,checked?:Index):Child|undefined{
+  const re=(x&-field)+(field>>1n),im=(y&-field)+(field>>1n);
+  if(!checked){
+    if(child&&child.re===re&&child.im===im)return child;
+    if(held&&held.re===re&&held.im===im)return held;
+  }
+  if(!cold)return;
+  let code=packed(x,y),fence=Infinity;
+  const parts=[code];
+  if(linked(code)){
+    const v=visit?.();
+    if(!v)return;
+    while(linked(code)){
+      const slot=Number((code>>10n)&0xffffffffn);
+      if(slot>=fence||(checked&&!checked.has(slot)))return;
+      const p=glide(v,slot);
+      if(!p)return;
+      const parent=packed(p.re,p.im);
+      if(((code>>42n)&tokenMask)!==((parent>>header(parent))&tokenMask))return;
+      parts.push(parent);code=parent;fence=slot;
+    }
+  }
+  const first=decodeRoot(code);
+  if(!first)return;
   let p:Stem|Child=first;
-  while(path.length){
-    const z=path.pop()!,depth=Number(z>>84n);
-    if(depth<736-150||depth>65535)return;
-    const hit=continueTo(p,depth,signed(z>>42n,42n),signed(z,42n));
-    if(!hit)return;
-    p=hit;
+  while(parts.length){
+    const block=parts.pop()!;
+    let slot=linked(block)?Number((block>>10n)&0xffffffffn):0;
+    const path=[];
+    for(let rest=block>>header(block);rest;rest>>=100n)path.push(rest&tokenMask);
+    while(path.length){
+      let z=path.pop()!,depth=Number(z>>84n);
+      if(depth===2&&path.length){
+        depth=Number(z&((1n<<84n)-1n));
+        z=path.pop()!;
+        if(depth<=65535||!Number.isSafeInteger(depth)||z>>84n!==3n)return;
+      }
+      if(depth<736-150)return;
+      let sx=signed(z>>42n,42n),sy=signed(z,42n),extra=0;
+      while(path.length&&(path[path.length-1]>>84n)===1n){
+        if(extra>=84)return;
+        const bits=path.pop()!;
+        sx=(sx<<42n)|BigInt.asUintN(42,bits>>42n);
+        sy=(sy<<42n)|BigInt.asUintN(42,bits);extra+=42;
+      }
+      const hit=continueTo(p,depth,sx,sy,true,extra,undefined,slot);
+      if(!hit)return;
+      p=hit;slot=0;
+    }
+    if(!isChild(p)||p.code!==block)return;
   }
-  if('core' in p&&p.re===re&&p.im===im)return child=p;
+  if(isChild(p)&&p.re===re&&p.im===im)return child=p;
 }
 // Choose a starting return with a 156-bit margin where possible.
 // Near q736 the first complete turn can have a smaller margin.
@@ -299,51 +385,76 @@ function approach(p:Stem,depth:number){
   }
   if(first)return {prefix,first,values};
 }
-function continueTo(parent:Stem|Child,depth:number,sx:bigint,sy:bigint,short=true):Child|undefined{
+function continueTo(parent:Stem|Child,depth:number,sx:bigint,sy:bigint,short=true,precision=0,visit?:Visit,slot=0):Child|undefined{
   const base='core' in parent?parent.core:parent;
   const p='core' in parent?parent.code:packParent(parent);
   if(p===undefined)return;
-  const n=p&1023n,head=10n+2n*n,q=(1n<<42n)-1n;
-  const token=(BigInt(depth)<<84n)|((sx&q)<<42n)|(sy&q);
-  const code=(p&((1n<<head)-1n))|(((p>>head)<<100n|token)<<head);
-  if(code>>(2n*room))return;
+  const head=header(p),q=(1n<<42n)-1n;
+  // Large binary orders borrow one more token without changing the
+  // ordinary address. Bound them by the signed iteration counter.
+  let tokens=p>>head;
+  const wide=depth>65535;
+  if(wide)tokens=(tokens<<100n)|(2n<<84n)|BigInt(depth);
+  for(let i=precision;i>=0;i-=42){
+    const x=sx>>BigInt(i),y=sy>>BigInt(i);
+    tokens=(tokens<<100n)|(BigInt(i===precision?(wide?3:depth):1)<<84n)|((x&q)<<42n)|(y&q);
+  }
+  let code=(p&((1n<<head)-1n))|(tokens<<head);
+  if(code>>(2n*room)){
+    const small=(p&1023n)>1n?narrow(base,code):undefined;
+    if(small&&!(small>>(2n*room)))code=small;
+    else {
+      if(!isChild(parent))return;
+      slot=slot||findGlide(parent,visit?.())||0;
+      if(!slot)return;
+      const span=BigInt(100*(1+Number(wide)+precision/42));
+      const fresh=tokens&((1n<<span)-1n);
+      code=1n|(BigInt(slot)<<10n)|(((p>>head)&tokenMask)<<42n)|(fresh<<142n);
+    }
+  }
   const re=tag|((code&mask)<<116n)|(field>>1n);
   const im=tag|((code>>room)<<116n)|(field>>1n);
   const {lambda,first,rate,bits}=start(parent);
   // Just beyond q736, use the first complete turn of the existing
   // parent if its actual gain still leaves a 106-bit linear disk.
-  const ordinary=Math.floor((depth-156-bits)/rate);
-  const count=short&&!isChild(parent)&&ordinary<1&&depth-bits-rate>=106?1:ordinary;
-  if(!Number.isSafeInteger(count)||count>1e8)return;
+  // A fine seed spans a second local scale. Leave its full extension
+  // below the gain bound even on a nonperiodic approach.
+  const startDepth=depth-precision;
+  const ordinary=Math.floor((startDepth-156-bits)/rate);
+  const count=short&&!isChild(parent)&&ordinary<1&&startDepth-bits-rate>=106?1:ordinary;
+  if(!Number.isSafeInteger(count)||!Number.isSafeInteger(parent.prefix+2*Math.max(1,count)+102000))return;
   let a:C,skip:number,pre:bigint[]|undefined,offset=0;
   if(count>=1){
     a=power(first,lambda,count);skip=parent.prefix+2*count;
   }else{
-    const head=isChild(parent)?parent.head:short?approach(parent,depth):undefined;
+    const head=isChild(parent)?parent.head:short?approach(parent,startDepth):undefined;
     if(!head)return;
     // A new touch may arrive before the preceding approach has
     // reached its cycle. Advance along that reference, retaining
     // its nonperiodic segment up to the second touch's own return.
     a=head.first;skip=head.prefix;pre=head.values;
-    if(a.e>depth-(short?106:142))return;
+    if(a.e>startDepth-(short?106:142))return;
     while(skip<parent.prefix){
       const d=product(a,fix(pre[offset]>>191n,pre[offset+1]>>191n));
-      if(d.e>depth-156)break;
+      if(d.e>startDepth-156)break;
       a=d;skip++;offset+=2;
     }
   }
+  // Keep three extra bits of precision per extra seed bit,
+  // covering the earlier derivative, nonlinear orbit, and residual.
+  const pad=BigInt(precision*3),T=384n+pad,U=1n<<T,E=864n-T;
   const sh=BigInt(a.e-depth)+T-B,pr=a.x<<sh,pi=a.y<<sh;
-  const xr=parent.x>>480n,yi=parent.y>>480n;
-  const ar=sx<<(T-40n),ai=sy<<(T-40n);
+  const xr=parent.x>>E,yi=parent.y>>E;
+  const frac=T-40n-BigInt(precision),ar=sx<<frac,ai=sy<<frac;
   const orbit=(u:bigint,v:bigint,k:number,save?:bigint[])=>{
     let x=(pr*u-pi*v)>>T,y=(pi*u+pr*v)>>T,d=pr,e=pi;
     for(let i=0;i<=k;i++){
       const flip=(skip+i-parent.prefix)&1;
       const R=flip?-U-xr:xr,S=flip?-yi:yi;
-      const r=pre&&skip+i<parent.prefix?pre[offset+2*i]:R;
-      const s=pre&&skip+i<parent.prefix?pre[offset+2*i+1]:S;
+      const r=pre&&skip+i<parent.prefix?pre[offset+2*i]<<pad:R;
+      const s=pre&&skip+i<parent.prefix?pre[offset+2*i+1]<<pad:S;
       const a=r+x,b=s+y;
-      if(save)save.push(a,b);
+      if(save)save.push(a>>pad,b>>pad);
       if(a*a+b*b>4n*U*U)return {stop:i};
       if(i===k)return {x:a-R,y:b-S,d,e,r:R,s:S};
       const m=(a*d-b*e)>>(T-1n);
@@ -356,7 +467,7 @@ function continueTo(parent:Stem|Child,depth:number,sx:bigint,sy:bigint,short=tru
   if(!end)return;
   // After the last available focus the trial can be much closer
   // to escape. Only the shorter transport needs earlier returns.
-  const extra=short&&ordinary<1;
+  const extra=short&&(ordinary<1||precision>0);
   for(let trial=1;trial<=(extra?16:8);trial++){
     const j=trial<3?3-trial:trial;
     const k=end-j;
@@ -379,17 +490,17 @@ function continueTo(parent:Stem|Child,depth:number,sx:bigint,sy:bigint,short=tru
         const chain:bigint[]=[];
         orbit(u,v,k,chain);
         const X=r+x,Y=s+y;
-        chain.push(-U-X,-Y);
+        chain.push((-U-X)>>pad,(-Y)>>pad);
         const len=k+9,orbitWords=new Float64Array(4*len);
         for(let i=0;i<chain.length;i++){
           const x=chain[i],hi=Number(x);
           orbitWords[14+i]=hi*2**-384;
           orbitWords[14+i+2*len]=Number(x-BigInt(hi))*2**-384;
         }
-        const E=480n;
-        return {re,im,prefix:skip+k,x:X<<480n,y:Y<<480n,d:d<<E,e:e<<E,
+        u>>=pad;v>>=pad;
+        return {re,im,prefix:skip+k,x:X<<E,y:Y<<E,d:d<<E,e:e<<E,
           code,core:base,depth,
-          exits:[{re:parent.re,im:parent.im,depth,rx:u,ry:v},...(isChild(parent)?parent.exits:[])],
+          exits:[{re:parent.re,im:parent.im,depth,rx:u,ry:v},...(!slot&&isChild(parent)?parent.exits:[])],
           head:{prefix:skip,first:a,orbit:orbitWords,values:chain},rx:u,ry:v};
       }
       u-=du;v-=dv;
@@ -397,7 +508,7 @@ function continueTo(parent:Stem|Child,depth:number,sx:bigint,sy:bigint,short=tru
     }
   }
 }
-export function descend(re:bigint,im:bigint,log:number,short=false){
+export function descend(re:bigint,im:bigint,log:number,short=false,visit?:Visit){
   if(log<=onset&&!short)return;
   const p=origin(re,im,true);
   if(!p)return;
@@ -411,12 +522,17 @@ export function descend(re:bigint,im:bigint,log:number,short=false){
   const aim=Math.floor(log*Math.LOG2E*Math.LN10);
   const k=Math.max(z-aim,Math.max(size(dx),size(dy))-96);
   const depth=z-k;
-  if(depth<(short?736-150:680)||depth>65535)return;
+  if(depth<(short?736-150:680)||!Number.isSafeInteger(depth))return;
   const s=BigInt(56+k);
-  const r=continueTo(base,depth,dx>>s,dy>>s,short);
-  if(!r)return;
   const window=1n<<(T-15n-BigInt(aim-depth));
-  if(abs(r.rx-(dx<<(T-96n-BigInt(k))))+abs(r.ry-(dy<<(T-96n-BigInt(k))))>=window)return;
+  const fit=(r:Child|undefined)=>r&&abs(r.rx-(dx<<(T-96n-BigInt(k))))+abs(r.ry-(dy<<(T-96n-BigInt(k))))<window;
+  let r=continueTo(base,depth,dx>>s,dy>>s,short,0,visit);
+  if(!fit(r)&&short&&log<=onset&&aim-depth>=12){
+    const f=aim-depth>60?84:42;
+    const v=s-BigInt(f);
+    r=continueTo(base,depth,dx>>v,dy>>v,true,f,visit);
+  }
+  if(!r||!fit(r))return;
   child=r;
   return {re:r.re,im:r.im,log};
 }
@@ -427,21 +543,28 @@ export function isChild(point:{re:bigint,im:bigint}):point is Child {return "cor
 // return before the old transported disk can grow too large. Convert
 // the actual offset, including the camera, and round only at the end.
 type Cursor={re:bigint,im:bigint,log:number};
-export function widen(a:Cursor,z:number):Cursor{
+export function widen(a:Cursor,z:number,visit?:Visit):Cursor{
   if(!marked(a.re,a.im))return a;
-  const point=readChild(a.re,a.im,true);
+  const point=readChild(a.re,a.im,true,visit);
   const bits=z>onset?640+shift(z):0;
   if(!point||bits>point.depth-24)return a;
   held=point;
   const q=736+shift(z),s=T+BigInt(shift(z)-shift(a.log));
   let dx=(a.re-point.re)<<s,dy=(a.im-point.im)<<s;
   let re=point.re,im=point.im;
-  for(const p of point.exits){
-    if(bits>p.depth-24)break;
-    re=p.re;im=p.im;
-    dx+=p.rx<<BigInt(q-p.depth);
-    dy+=p.ry<<BigInt(q-p.depth);
+  let block:Child|undefined=point;
+  outer:while(block){
+    for(const p of block.exits){
+      if(bits>p.depth-24)break outer;
+      re=p.re;im=p.im;
+      dx+=p.rx<<BigInt(q-p.depth);
+      dy+=p.ry<<BigInt(q-p.depth);
+    }
+    if(!marked(re,im))break;
+    block=readChild(re,im,true,visit);
+    if(!block)throw RangeError("missing signed parent glide");
   }
+  if(visit&&!loadAddress(re,im,visit))throw RangeError("missing signed parent glide");
   const round=(x:bigint)=>((abs(x)+(U>>1n))>>T)*(x<0n?-1n:1n);
   return {re:re+round(dx),im:im+round(dy),log:z};
 }

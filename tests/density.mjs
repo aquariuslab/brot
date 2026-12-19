@@ -254,3 +254,54 @@ for(const [lift,steep] of [[276.88,false],[209.5,false],[208.02,true],[209.5,tru
   b.dispose()
   console.log('four distinct returns after lift',lift,steep?'steep':'long',visits.map(x=>x[2]))
 }
+
+// interrupt the pre-chart flight. a new grip can be far from the old
+// eye. reopen after every selection and walk the same anchors both ways.
+for(const z of [201,207.5,208]){
+  history.state=null
+  Object.assign(rect,{width:430,height:931,bottom:931})
+  window.devicePixelRatio=3;globalThis.innerHeight=rect.height
+  let a=await open()
+  const saved=[]
+  const point=(x,y)=>({button:0,pointerId:1,pointerType:'touch',clientX:x,clientY:y})
+  const sample=b=>[.31,.50,.67,.79].map(x=>b.probePixel(x,.47).iter)
+  function hold(x,y,to,rise){
+    const c=a.computer
+    a.setPaused(true);c.due();if(!c.ticks)c.advance()
+    c.due=()=>1;c.advance=()=>true;c.untilNextTick=()=>0
+    a.onPointerDown(point(x,y));a.tap.t-=500;a.advanceDue()
+    a.onPointerMove(point(x,y-rise))
+    for(let i=0;i<2000&&a.log10Zoom<to;i++)a.advanceDue()
+    const {anchor,targetX:u,y:v,follow}=a.dive
+    a.onPointerUp(point(x,y-rise))
+    assert(a.log10Zoom>=to&&!follow,'stalled at '+a.log10Zoom)
+    if(to>208){
+      const p=a.pointAt(u,v)
+      assert.deepEqual([p.re,p.im],[anchor.re,anchor.im])
+    }
+    return [u,v]
+  }
+  hold(279,420,191.22,145)
+  const [u,v]=hold(284,438,z-.12,135)
+  a.zoomAt(u,v,10**(z-a.log10Zoom))
+  assert.equal(a.log10Zoom,z)
+  assert(!a.getSnapshot().centerRe.startsWith('m.'))
+  const grips=z===208?13:2
+  for(let i=0;i<=grips;i++){
+    if(i)hold(...[[284,438],[215,480],[307,535],[252,437]][(z===208?i-1:i)%4],204+i*18,135)
+    const pose=a.curState.slice(),orders=sample(a)
+    saved.push([a.simStep,pose,orders])
+    a.saveEntry();a.dispose();performance.timeOrigin++
+    a=await open()
+    assert.deepEqual(a.curState,pose)
+    assert.deepEqual(sample(a),orders)
+    assert.equal(a.visit.ex.memory.buffer.byteLength,bytes)
+  }
+  for(const [step,pose,orders] of [...saved.slice().reverse(),...saved.slice(1)]){
+    a.stepExact(step-a.simStep)
+    assert.deepEqual(a.curState,pose)
+    assert.deepEqual(sample(a),orders)
+  }
+  a.dispose()
+  console.log('cold handoffs',z,grips)
+}

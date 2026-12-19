@@ -106,3 +106,11 @@ function find(re:bigint,im:bigint,disk:Disk){
  if(found)return refine(found.re,found.im,p,span,disk)
 
 }
+
+// A self-contained address can omit low bits only if this precise
+// prefix reproduces the same signed parameter on reopening.
+export function recoverSeed(re:bigint,im:bigint,prefix:number,trim:bigint){
+ if(trim<128n||trim>736n||prefix<8||prefix>=16384)return
+ const p=refine(re,im,prefix,2n<<trim,local)
+ if(p)return locate(p.re,p.im)
+}
