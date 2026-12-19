@@ -109,3 +109,50 @@ for(let i=0;i<20;i++){
 }
 assert(a.log10Zoom>208)
 a.dispose()
+
+// leave an acquired filament and press again beyond the old 450-bit gate.
+// both positions come from the live aim. the second has a different prefix.
+{
+  history.state=null
+  const a=await open(),c=a.computer
+  a.setPaused(true);c.due();if(!c.ticks)c.advance()
+  c.due=()=>1;c.advance=()=>true
+  const start=a.simStep,before=a.curState.slice()
+  function hold(x,y,until){
+    const finger=t=>({button:0,pointerId:1,pointerType:'touch',clientX:x*width,clientY:t*height})
+    a.onPointerDown(finger(y));a.tap.t-=500;a.advanceDue()
+    a.onPointerMove(finger(y-.22))
+    for(let i=0;i<5000&&a.log10Zoom<until;i++)a.advanceDue()
+    const {anchor,targetX:u,y:v,follow}=a.dive
+    a.onPointerUp(finger(y-.22))
+    assert(a.log10Zoom>until-.2&&!follow)
+    const p=a.pointAt(u,v)
+    assert.deepEqual([p.re,p.im],[anchor.re,anchor.im])
+    return {u,v,anchor}
+  }
+  const first=hold(.65,.45,140),{u,v,anchor}=hold(.66,.47,702.25)
+  assert(anchor.log>140&&anchor.log<164)
+  assert.notEqual(anchor.re,first.anchor.re)
+  const pose=a.curState.slice(),steps=a.simStep-start
+  function sample(b){
+    const values=[]
+    for(let i=-3;i<=3;i++){
+      const p=b.probePixel(u+i/width,v)
+      assert(p.escaped&&p.iter>5000)
+      values.push(p.iter)
+    }
+    assert(new Set(values).size>2)
+    assert.equal(b.visit.ex.memory.buffer.byteLength,bytes)
+    return values
+  }
+  const orders=sample(a)
+  a.stepExact(-steps);assert.deepEqual(a.curState,before)
+  a.stepExact(steps);assert.deepEqual(a.curState,pose)
+  a.saveEntry();a.dispose();performance.timeOrigin++
+  const b=await open(),hit=b.flightTarget(u+3/width,v,rect).anchor
+  assert.deepEqual(b.curState,pose)
+  assert.deepEqual([hit.re,hit.im],[anchor.re,anchor.im])
+  assert.deepEqual(sample(b),orders)
+  b.dispose()
+  console.log('second filament',steps,orders)
+}

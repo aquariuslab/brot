@@ -2,7 +2,14 @@
 // two-cycle obeys z^2 + z + c + 1 = 0. Solve that identity at the point
 // chosen by the existing potential search, retaining its whole prefix.
 // A chart is disposable. Reentry derives it from the existing two axes.
-const Q=864n,one=1n<<Q,guard=128n,span=1n<<150n
+const Q=864n,one=1n<<Q,guard=128n,extent=150n,span=1n<<extent
+// For |z| <= 2 the residual z² + z + c + 1 has derivative
+// (2z+1)d + 1. Either signed axis can move by the full span.
+// In the complex 1-norm, |2z+1| <= 4 sqrt(2)+1 < 7. The
+// linear change is below 2(7|d|+1) spans, hence 16(|d|+1).
+// Use the next binary disk to *find* a candidate. Still require
+// the full nonlinear return and both rounded axes to agree.
+const search=Q-guard-extent-4n,limit=one<<search
 const abs=(x:bigint)=>x<0n?-x:x
 const round=(x:bigint)=>(x+(1n<<(guard-1n)))>>guard
 type Tail={re:bigint,im:bigint,prefix:number,x:bigint,y:bigint,d:bigint,e:bigint}
@@ -13,13 +20,12 @@ function trace(a:bigint,b:bigint,end:number,detect=false){
    const nx=a+((x*x-y*y)>>Q),ny=b+((x*y)>>(Q-1n))
    const nd=one+((x*d-y*e)>>(Q-1n)),ne=(x*e+y*d)>>(Q-1n)
    x=nx;y=ny;d=nd;e=ne
-   if(x*x+y*y>4n*one*one)return {exit:k}
-   // At most 465 significant bits can be consumed by the derivative.
-   // Leave enough accurate limbs for both a return and cold recovery.
-   if(abs(d)+abs(e)>one<<465n)return
+   // An escape or a derivative outside the recoverable disk ends
+   // this trace. The earlier iterates can still own a valid return.
+   if(x*x+y*y>4n*one*one||abs(d)+abs(e)>limit)return {end:k}
    if(detect&&k>=8){
      const u=a+x+one+((x*x-y*y)>>Q),v=b+y+((x*y)>>(Q-1n))
-     if(((abs(u)+abs(v))<<575n)<one+abs(d)+abs(e))return {near:k}
+     if(((abs(u)+abs(v))<<search)<one+abs(d)+abs(e))return {near:k}
    }
  }
  return {x,y,d,e}
@@ -52,11 +58,13 @@ export function acquire(re:bigint,im:bigint,log:number){
  // Keep a further fifteen bits below the current field of view. At
  // these magnifications even a 16K-wide view retains subpixel aim.
  const bits=Math.floor(log*Math.LOG2E*Math.LN10)
- if(bits<120||bits>=450)return
- const end=trace(re<<guard,im<<guard,16384)?.exit
+ if(bits<120)return
+ const window=1n<<BigInt(736-bits-15)
+ if(window<=span)return
+ const end=trace(re<<guard,im<<guard,16384)?.end
  if(!end)return
  for(const n of [2,1,3]){
-   const found=refine(re,im,end-n,1n<<BigInt(736-bits-15))
+   const found=refine(re,im,end-n,window)
    if(found){
      // The same cycle can solve the identity at many later iterates.
      // Derive its first appearance from the rounded axes on both paths.
