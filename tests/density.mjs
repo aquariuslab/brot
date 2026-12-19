@@ -1,5 +1,6 @@
 // run the real press, signed visit and six moving prefixes without a browser.
 import assert from 'node:assert/strict'
+import {getEventListeners} from 'node:events'
 import {readFileSync} from 'node:fs'
 import {createHash} from 'node:crypto'
 import {Worker} from 'node:worker_threads'
@@ -111,8 +112,8 @@ assert(a.log10Zoom>208)
 a.dispose()
 
 // leave an acquired filament and press again beyond the old 450-bit gate.
-// both positions come from the live aim. the second has a different prefix.
-{
+// include all seven second grips that stopped near 210 in the late search.
+for(const [depth,x] of [[140,.66],[169,.66],[170,.56],[170,.66],[170,.74],[171,.56],[171,.66],[171,.74]]){
   history.state=null
   const a=await open(),c=a.computer
   a.setPaused(true);c.due();if(!c.ticks)c.advance()
@@ -122,7 +123,11 @@ a.dispose()
     const finger=t=>({button:0,pointerId:1,pointerType:'touch',clientX:x*width,clientY:t*height})
     a.onPointerDown(finger(y));a.tap.t-=500;a.advanceDue()
     a.onPointerMove(finger(y-.22))
-    for(let i=0;i<5000&&a.log10Zoom<until;i++)a.advanceDue()
+    for(let i=0;i<5000&&a.log10Zoom<until;i++){
+      const prior=a.log10Zoom
+      a.advanceDue()
+      assert(a.log10Zoom>prior,'stalled at '+prior)
+    }
     const {anchor,targetX:u,y:v,follow}=a.dive
     a.onPointerUp(finger(y-.22))
     assert(a.log10Zoom>until-.2&&!follow)
@@ -130,8 +135,8 @@ a.dispose()
     assert.deepEqual([p.re,p.im],[anchor.re,anchor.im])
     return {u,v,anchor}
   }
-  const first=hold(.65,.45,140),{u,v,anchor}=hold(.66,.47,702.25)
-  assert(anchor.log>140&&anchor.log<164)
+  const first=hold(.65,.45,depth),{u,v,anchor}=hold(x,.47,702.25)
+  assert(anchor.log>depth&&anchor.log<depth+5)
   assert.notEqual(anchor.re,first.anchor.re)
   const pose=a.curState.slice(),steps=a.simStep-start
   function sample(b){
@@ -153,6 +158,29 @@ a.dispose()
   assert.deepEqual(b.curState,pose)
   assert.deepEqual([hit.re,hit.im],[anchor.re,anchor.im])
   assert.deepEqual(sample(b),orders)
+  b.setPaused(true)
+  b.computer.due=()=>1;b.computer.advance=()=>true
+  const finger=(dx,dy)=>({button:0,pointerId:1,pointerType:'touch',clientX:u*width+3+dx,clientY:(v+dy)*height})
+  b.onPointerDown(finger(0,0));b.tap.t-=500;b.advanceDue()
+  const from=b.simStep-1
+  for(const dx of [14,-21,29]){
+    b.onPointerMove(finger(dx,-.22))
+    for(let j=0;j<100;j++){
+      b.advanceDue()
+      const d=b.dive,p=b.pointAt(d.targetX,d.y)
+      assert.deepEqual([p.re,p.im],[anchor.re,anchor.im])
+    }
+  }
+  const {targetX:tx,y:ty}=b.dive
+  b.onPointerUp(finger(29,-.22))
+  const p=b.pointAt(tx,ty)
+  assert.deepEqual([p.re,p.im],[anchor.re,anchor.im])
+  assert(b.log10Zoom>740)
+  const end=b.curState.slice(),extra=b.simStep-from
+  b.stepExact(-extra);assert.deepEqual(b.curState,pose)
+  b.stepExact(extra);assert.deepEqual(b.curState,end)
   b.dispose()
-  console.log('second filament',steps,orders)
+  for(const type of ['pointermove','pointerup','pointercancel','pagehide','resize'])
+    assert.equal(getEventListeners(window,type).length,0,type)
+  console.log('second filament',depth,x,steps,extra,orders.join('/'))
 }

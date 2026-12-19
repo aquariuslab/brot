@@ -46,7 +46,7 @@ export class AquariusComputerCore {
   private yaw = 0.24;
   private pitch = 0.48;
   private dist = 24.5;
-  private dragging = false;
+  private pointer?: number;
   private lastPx = 0;
   private lastPy = 0;
 
@@ -70,34 +70,47 @@ export class AquariusComputerCore {
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
-    this.ctx = canvas.getContext("2d", { alpha: true });
-    this.bindPointerOrbit();
   }
 
-  private bindPointerOrbit(): void {
-    this.canvas.addEventListener("pointerdown", (e) => {
-      if (!this.visibleVal) return;
-      this.dragging = true;
+  // The reversible parent runs independently of its optional read port.
+  // Only a visible cutaway owns an input route or a drawing context.
+  private orbit?: AbortController;
+  private setOrbit(on: boolean): void {
+    if (!on) {
+      this.orbit?.abort();
+      this.orbit = undefined;
+      this.pointer = undefined;
+      return;
+    }
+    if (this.orbit) return;
+    this.ctx ??= this.canvas.getContext("2d", { alpha: true });
+    this.orbit = new AbortController();
+    const options = { passive: true, signal: this.orbit.signal };
+    this.canvas.addEventListener("pointerdown", e => {
+      if (this.pointer !== undefined) return;
+      this.pointer = e.pointerId;
       this.lastPx = e.clientX;
       this.lastPy = e.clientY;
       this.canvas.setPointerCapture?.(e.pointerId);
-    });
-    window.addEventListener("pointermove", (e) => {
-      if (!this.dragging) return;
+    }, options);
+    window.addEventListener("pointermove", e => {
+      if (this.pointer !== e.pointerId) return;
       const dx = e.clientX - this.lastPx;
       const dy = e.clientY - this.lastPy;
       this.lastPx = e.clientX;
       this.lastPy = e.clientY;
       this.yaw -= dx * 0.0065;
       this.pitch = Math.max(0.08, Math.min(1.52, this.pitch + dy * 0.0055));
-    }, { passive: true });
-    window.addEventListener("pointerup", () => {
-      this.dragging = false;
-    }, { passive: true });
-    this.canvas.addEventListener("wheel", (e) => {
-      if (!this.visibleVal) return;
+    }, options);
+    const release = (e: PointerEvent) => {
+      if (this.pointer === e.pointerId) this.pointer = undefined;
+    };
+    window.addEventListener("pointerup", release, options);
+    window.addEventListener("pointercancel", release, options);
+    this.canvas.addEventListener("lostpointercapture", release, options);
+    this.canvas.addEventListener("wheel", e => {
       this.dist = Math.max(6.0, Math.min(36.0, this.dist * (1 + e.deltaY * 0.0008)));
-    }, { passive: true });
+    }, options);
   }
 
   get visible(): boolean { return this.visibleVal; }
@@ -376,6 +389,7 @@ export class AquariusComputerCore {
     if(!visible)this.expanded=false;
     this.room?.show(visible && this.expanded);
     this.canvas.hidden = !visible || this.whole;
+    this.setOrbit(!this.canvas.hidden);
     if(!visible || this.whole)this.ready=false;
     if(this.whole)return;
     if (!visible) delete this.canvas.dataset.ready;
@@ -419,6 +433,7 @@ export class AquariusComputerCore {
   }
 
   dispose(): void {
+    this.setOrbit(false);
     this.room?.close();
     this.disposed = true;
     for (const w of this.workers) {
