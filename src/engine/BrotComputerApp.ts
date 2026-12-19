@@ -742,10 +742,13 @@ export class BrotComputerApp implements BrotComputerController {
             if(target)d.follow=false;
           }
           ex.br_hold_focus(reg,a?1:0);
-          // Keep all existing focus opportunities. Only a valid aim
-          // that cannot reach its next focus needs a shorter transport.
-          if(a && d.follow && this.family==="mandelbrot" && d.anchor.log>onset &&
-             d.nextFocus>this.precisionLimit(d.anchor)){
+          // At 736 - 128 - 15 bits the ordinary acquisition has no room
+          // for its smallest recovery disk plus the subpixel guard.
+          // Keep the same local aim on that stem if it would stop at 208.
+          // widen still projects the solved address onto q736 until then.
+          if(a && d.follow && this.family==="mandelbrot" &&
+             (d.anchor.log>onset?d.nextFocus>this.precisionLimit(d.anchor):
+              Math.floor(d.anchor.log*Math.LOG2E*Math.LN10)>=736-128-15&&this.precisionLimit(d.anchor)===onset)){
             const next=descend(d.anchor.re,d.anchor.im,d.anchor.log,true);
             if(next){d.anchor=next;d.follow=false;}
           }
@@ -1163,7 +1166,9 @@ export class BrotComputerApp implements BrotComputerController {
     const a=this.pool.aim(x,y,this.buildFrameInput(true));
     const u=a?.u??x,v=a?.v??y;
     const point=this.pointAt(u,v);
-    const branch=a && this.family==="mandelbrot" && point.log>onset && descend(point.re,point.im,point.log);
+    const branch=a && this.family==="mandelbrot" && (point.log>onset
+      ? descend(point.re,point.im,point.log)
+      : point.log+1.25>onset&&this.precisionLimit(point)===onset&&descend(point.re,point.im,point.log,true));
     return {anchor:branch||point,u,v,follow:!branch&&!isMetropolisFamily(this.family)};
   }
 

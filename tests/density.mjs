@@ -187,7 +187,7 @@ for(const [depth,x] of [[140,.66],[169,.66],[170,.56],[170,.66],[170,.74],[171,.
 
 // Lift while the previous turn still has a non-repeating approach.
 // Probe the same rays after signed travel and a completely cold reopen.
-for(const [lift,steep] of [[276.88,false],[209.5,false],[208.02,true],[209.5,true]]){
+for(const [lift,steep] of [[276.88,false],[209.5,false],[208.02,true],[209.5,true],[191.22,true]]){
   history.state=null
   Object.assign(rect,{width:430,height:931,bottom:931})
   window.devicePixelRatio=3
@@ -204,12 +204,13 @@ for(const [lift,steep] of [[276.88,false],[209.5,false],[208.02,true],[209.5,tru
       return p.iter
     })
   }
-  const approach=steep?[[279,420,170.11,145],[284,438,lift,135]]:[
+  const earlier=lift===191.22
+  const approach=earlier?[[279,420,lift,145],[284,438,352,135]]:steep?[[279,420,170.11,145],[284,438,lift,135]]:[
     [249,428,40,2,250],[245,431,54,4],[245,431,60.08,1,246],
     [279,420,166.61,100],[284,438,170.11,5,285],[284,438,lift,104],
   ]
   for(const [x,y,zoom,rise,end=x] of [...approach,
-    [255,451,steep?352:283.19,180,254],[307,535,501,180,310],[252,437,715,150,246],
+    ...(earlier?[]:[[255,451,steep?352:283.19,180,254]]),[307,535,501,180,310],[252,437,715,150,246],
   ]){
     a.onPointerDown(point(x,y));a.tap.t-=500;a.advanceDue()
     a.onPointerMove(point(end,y-rise))

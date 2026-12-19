@@ -265,7 +265,7 @@ function readChild(x:bigint,y:bigint,cold:boolean):Child|undefined{
   let p:Stem|Child=first;
   while(path.length){
     const z=path.pop()!,depth=Number(z>>84n);
-    if(depth<680||depth>65535)return;
+    if(depth<736-150||depth>65535)return;
     const hit=continueTo(p,depth,signed(z>>42n,42n),signed(z,42n));
     if(!hit)return;
     p=hit;
@@ -398,7 +398,7 @@ function continueTo(parent:Stem|Child,depth:number,sx:bigint,sy:bigint,short=tru
   }
 }
 export function descend(re:bigint,im:bigint,log:number,short=false){
-  if(log<=onset)return;
+  if(log<=onset&&!short)return;
   const p=origin(re,im,true);
   if(!p)return;
   const base='core' in p?p:stem(p);
@@ -406,13 +406,16 @@ export function descend(re:bigint,im:bigint,log:number,short=false){
   const z=640+shift(log),dx=re-p.re,dy=im-p.im;
   // Preserve the raw aim. The stored Newton seed is only accepted
   // when its solved source is within the usual subpixel window.
-  const k=Math.max(0,Math.max(size(dx),size(dy))-96);
+  // A pre-chart aim is still on q736. Its available fractional bits
+  // and the actual field of view have different exponents.
+  const aim=Math.floor(log*Math.LOG2E*Math.LN10);
+  const k=Math.max(z-aim,Math.max(size(dx),size(dy))-96);
   const depth=z-k;
-  if(depth<680||depth>65535)return;
+  if(depth<(short?736-150:680)||depth>65535)return;
   const s=BigInt(56+k);
   const r=continueTo(base,depth,dx>>s,dy>>s,short);
   if(!r)return;
-  const window=1n<<(T-15n-BigInt(k));
+  const window=1n<<(T-15n-BigInt(aim-depth));
   if(abs(r.rx-(dx<<(T-96n-BigInt(k))))+abs(r.ry-(dy<<(T-96n-BigInt(k))))>=window)return;
   child=r;
   return {re:r.re,im:r.im,log};
