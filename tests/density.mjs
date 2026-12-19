@@ -187,7 +187,7 @@ for(const [depth,x] of [[140,.66],[169,.66],[170,.56],[170,.66],[170,.74],[171,.
 
 // Lift while the previous turn still has a non-repeating approach.
 // Probe the same rays after signed travel and a completely cold reopen.
-{
+for(const [lift,steep] of [[276.88,false],[209.5,false],[208.02,true],[209.5,true]]){
   history.state=null
   Object.assign(rect,{width:430,height:931,bottom:931})
   window.devicePixelRatio=3
@@ -204,10 +204,12 @@ for(const [depth,x] of [[140,.66],[169,.66],[170,.56],[170,.66],[170,.74],[171,.
       return p.iter
     })
   }
-  for(const [x,y,zoom,rise,end=x] of [
+  const approach=steep?[[279,420,170.11,145],[284,438,lift,135]]:[
     [249,428,40,2,250],[245,431,54,4],[245,431,60.08,1,246],
-    [279,420,166.61,100],[284,438,170.11,5,285],[284,438,276.88,104],
-    [255,451,283.19,180,254],[307,535,501,180,310],[252,437,715,150,246],
+    [279,420,166.61,100],[284,438,170.11,5,285],[284,438,lift,104],
+  ]
+  for(const [x,y,zoom,rise,end=x] of [...approach,
+    [255,451,steep?352:283.19,180,254],[307,535,501,180,310],[252,437,715,150,246],
   ]){
     a.onPointerDown(point(x,y));a.tap.t-=500;a.advanceDue()
     a.onPointerMove(point(end,y-rise))
@@ -219,7 +221,7 @@ for(const [depth,x] of [[140,.66],[169,.66],[170,.56],[170,.66],[170,.74],[171,.
     const {anchor,targetX:u,y:v}=a.dive
     a.onPointerUp(point(end,y-rise))
     assert(a.log10Zoom>=zoom-.2)
-    if(zoom<276)continue
+    if(zoom<lift)continue
     const hit=a.pointAt(u,v)
     assert.deepEqual([hit.re,hit.im],[anchor.re,anchor.im])
     addresses.push([hit.re,hit.im].join(','))
@@ -249,5 +251,5 @@ for(const [depth,x] of [[140,.66],[169,.66],[170,.56],[170,.66],[170,.74],[171,.
   b.stepExact(-travel);assert.deepEqual(b.curState,visits.at(-1)[1])
   b.stepExact(travel);assert.deepEqual(b.curState,wide)
   b.dispose()
-  console.log('four distinct returns after lift',visits.map(x=>x[2]))
+  console.log('four distinct returns after lift',lift,steep?'steep':'long',visits.map(x=>x[2]))
 }

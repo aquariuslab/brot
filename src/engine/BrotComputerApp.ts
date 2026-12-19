@@ -742,6 +742,13 @@ export class BrotComputerApp implements BrotComputerController {
             if(target)d.follow=false;
           }
           ex.br_hold_focus(reg,a?1:0);
+          // Keep all existing focus opportunities. Only a valid aim
+          // that cannot reach its next focus needs a shorter transport.
+          if(a && d.follow && this.family==="mandelbrot" && d.anchor.log>onset &&
+             d.nextFocus>this.precisionLimit(d.anchor)){
+            const next=descend(d.anchor.re,d.anchor.im,d.anchor.log,true);
+            if(next){d.anchor=next;d.follow=false;}
+          }
         }
         const delta=ex.br_hold_slide(reg,finger.x,finger.y,rect.left,rect.width,
           rect.height,rect.bottom,window.visualViewport?.height??innerHeight,

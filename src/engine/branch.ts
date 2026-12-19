@@ -20,7 +20,7 @@ type Disk=ReturnType<typeof aperture>
 const wide=aperture(150n),local=aperture(128n)
 const abs=(x:bigint)=>x<0n?-x:x
 const round=(x:bigint)=>(x+(1n<<(guard-1n)))>>guard
-type Tail={re:bigint,im:bigint,prefix:number,x:bigint,y:bigint,d:bigint,e:bigint,span:bigint}
+type Tail={re:bigint,im:bigint,prefix:number,x:bigint,y:bigint,d:bigint,e:bigint,span:bigint,parameter:{re:bigint,im:bigint}}
 let tail:Tail|undefined
 function trace(a:bigint,b:bigint,end:number,{search,limit}:Disk,detect=false){
  let x=0n,y=0n,d=0n,e=0n
@@ -57,7 +57,7 @@ function refine(a:bigint,b:bigint,prefix:number,window:bigint,disk:Disk):Tail|un
      if(abs(u)+abs(v)>(one>>232n))return
      const cr=round(re),ci=round(im)
      if(abs(cr-a)+abs(ci-b)>=window)return
-     return {re:cr,im:ci,prefix,x,y,d,e,span:disk.span}
+     return {re:cr,im:ci,prefix,x,y,d,e,span:disk.span,parameter:{re,im}}
    }
    re-=cx;im-=cy
  }

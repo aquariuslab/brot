@@ -214,7 +214,7 @@ const tag=1n<<767n,field=1n<<116n,room=651n,mask=(1n<<room)-1n;
 const size=(x:bigint)=>(x<0n?-x:x).toString(2).length;
 const abs=(x:bigint)=>x<0n?-x:x;
 const signed=(x:bigint,n:bigint)=>BigInt.asIntN(Number(n),x);
-type Stem={re:bigint,im:bigint,prefix:number,x:bigint,y:bigint,d:bigint,e:bigint};
+type Stem={re:bigint,im:bigint,prefix:number,x:bigint,y:bigint,d:bigint,e:bigint,parameter?:{re:bigint,im:bigint}};
 type Child=Stem & {
   core:Stem, code:bigint, depth:number,
   head:{prefix:number,first:C,orbit:Float64Array,values:bigint[]},
@@ -272,11 +272,34 @@ function readChild(x:bigint,y:bigint,cold:boolean):Child|undefined{
   }
   if('core' in p&&p.re===re&&p.im===im)return child=p;
 }
-// A first point on the preceding cycle at which the displacement is
-// below 2^-150. Its affine transport omits terms below 2^-140 relative.
+// Choose a starting return with a 156-bit margin where possible.
+// Near q736 the first complete turn can have a smaller margin.
 // Thereafter keep the full square and derivative in 384 fractional bits.
 const T=384n,U=1n<<T;
-function continueTo(parent:Stem|Child,depth:number,sx:bigint,sy:bigint):Child|undefined{
+// A steep stem can still be on its first approach at the requested
+// magnification. Replay its full refined parameter, keeping only the
+// last approach, in the same units as an existing nested return.
+function approach(p:Stem,depth:number){
+  if(!p.parameter)return;
+  const {re,im}=p.parameter;
+  let x=0n,y=0n,d=0n,e=0n,prefix=0,first:C|undefined;
+  const values:bigint[]=[];
+  const bound=1n<<BigInt(864+depth-158);
+  for(let i=1;i<p.prefix;i++){
+    const a=re+((x*x-y*y)>>864n),b=im+((x*y)>>863n);
+    const f=(1n<<864n)+((x*d-y*e)>>863n);
+    e=(x*e+y*d)>>863n;d=f;x=a;y=b;
+    if(!first&&abs(d)+abs(e)>=bound){
+      const gain=Math.max(size(d),size(e))-865;
+      if(gain>depth-156)return;
+      const s=672n+BigInt(gain);
+      first={x:d>>s,y:e>>s,e:gain};prefix=i;
+    }
+    if(first)values.push(x>>480n,y>>480n);
+  }
+  if(first)return {prefix,first,values};
+}
+function continueTo(parent:Stem|Child,depth:number,sx:bigint,sy:bigint,short=true):Child|undefined{
   const base='core' in parent?parent.core:parent;
   const p='core' in parent?parent.code:packParent(parent);
   if(p===undefined)return;
@@ -287,18 +310,22 @@ function continueTo(parent:Stem|Child,depth:number,sx:bigint,sy:bigint):Child|un
   const re=tag|((code&mask)<<116n)|(field>>1n);
   const im=tag|((code>>room)<<116n)|(field>>1n);
   const {lambda,first,rate,bits}=start(parent);
-  const count=Math.floor((depth-156-bits)/rate);
+  // Just beyond q736, use the first complete turn of the existing
+  // parent if its actual gain still leaves a 106-bit linear disk.
+  const ordinary=Math.floor((depth-156-bits)/rate);
+  const count=short&&!isChild(parent)&&ordinary<1&&depth-bits-rate>=106?1:ordinary;
   if(!Number.isSafeInteger(count)||count>1e8)return;
   let a:C,skip:number,pre:bigint[]|undefined,offset=0;
   if(count>=1){
     a=power(first,lambda,count);skip=parent.prefix+2*count;
   }else{
-    if(!isChild(parent))return;
+    const head=isChild(parent)?parent.head:short?approach(parent,depth):undefined;
+    if(!head)return;
     // A new touch may arrive before the preceding approach has
     // reached its cycle. Advance along that reference, retaining
     // its nonperiodic segment up to the second touch's own return.
-    a=parent.head.first;skip=parent.head.prefix;pre=parent.head.values;
-    if(a.e>depth-142)return;
+    a=head.first;skip=head.prefix;pre=head.values;
+    if(a.e>depth-(short?106:142))return;
     while(skip<parent.prefix){
       const d=product(a,fix(pre[offset]>>191n,pre[offset+1]>>191n));
       if(d.e>depth-156)break;
@@ -327,7 +354,11 @@ function continueTo(parent:Stem|Child,depth:number,sx:bigint,sy:bigint):Child|un
   };
   const end=orbit(ar,ai,1536)?.stop;
   if(!end)return;
-  for(const j of [2,1,3,4,5,6,7,8]){
+  // After the last available focus the trial can be much closer
+  // to escape. Only the shorter transport needs earlier returns.
+  const extra=short&&ordinary<1;
+  for(let trial=1;trial<=(extra?16:8);trial++){
+    const j=trial<3?3-trial:trial;
     const k=end-j;
     if(k<1)break;
     let u=ar,v=ai;
@@ -366,7 +397,7 @@ function continueTo(parent:Stem|Child,depth:number,sx:bigint,sy:bigint):Child|un
     }
   }
 }
-export function descend(re:bigint,im:bigint,log:number){
+export function descend(re:bigint,im:bigint,log:number,short=false){
   if(log<=onset)return;
   const p=origin(re,im,true);
   if(!p)return;
@@ -379,7 +410,7 @@ export function descend(re:bigint,im:bigint,log:number){
   const depth=z-k;
   if(depth<680||depth>65535)return;
   const s=BigInt(56+k);
-  const r=continueTo(base,depth,dx>>s,dy>>s);
+  const r=continueTo(base,depth,dx>>s,dy>>s,short);
   if(!r)return;
   const window=1n<<(T-15n-BigInt(k));
   if(abs(r.rx-(dx<<(T-96n-BigInt(k))))+abs(r.ry-(dy<<(T-96n-BigInt(k))))>=window)return;
