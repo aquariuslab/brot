@@ -4220,6 +4220,10 @@ BROT_EXPORT int32_t ss_brot_r6_selftest(void) {
 BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, uint32_t seed_lo, uint32_t seed_hi) {
     int32_t W = (int32_t)g_uniforms[U_WIDTH];
     int32_t H = (int32_t)g_uniforms[U_HEIGHT];
+    // The two seed words arrive as arguments. Return this lane's
+    // post-burn-in stationary count in the unused low seed slot.
+    uint32_t stationary=0;
+    g_uniforms[27]=0.;
     if (W <= 1 || H <= 1 || proposals == 0) return 0;
 
 #if defined(__wasm__)
@@ -4483,6 +4487,9 @@ BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, 
             /* Unbiased Metropolis contribution F(c) = hits, divided back out by 1/F(c) on deposit */
             double alpha = (prop_hits > 0) ? ss_min(1.0, (double)prop_hits / (double)cur_hits) : 0.0;
             if (st >= 12U) {
+                // A rejected move contributes the current state. Only a
+                // successful global jump leaves this one-hit preimage.
+                if(tangent && !(is_global && prop_hits))stationary++;
                 if (prop_hits > 0 && alpha > 1e-6) {
                     float w_prop = (float)(alpha / (double)prop_hits);
 #ifdef __wasm__
@@ -4533,6 +4540,7 @@ BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, 
     }
     if(lane_addr && br_private->pair_phase && PAIR->wide[br_private->slot].fault)return 0xffffffff;
 #endif
+    g_uniforms[27]=stationary;
     g_metro_last_accepted = total_accepted;
     return total_orbits;
 }
@@ -4606,6 +4614,22 @@ static inline uint32_t incident_union(const uint32_t mask[5][130],int i) {
     return mask[0][i]|mask[1][i]|mask[2][i]|mask[3][i]|mask[4][i];
 }
 #endif
+// The two inverses of W + A h² contribute area d²w/(2 |A| |w-W|).
+// Integrate 1/r across the actual pixel at the singularity. Beyond
+// eight pixels use the second moment of the same unit square.
+static inline double primitive(double a,double b,double m){
+    return a?ss_fabs(a)*ss_log((ss_fabs(b)+m)/ss_fabs(a)):0.;
+}
+static double quadrant(double x,double y){
+    double m=ss_sqrt(x*x+y*y),v=primitive(x,y,m)+primitive(y,x,m);
+    return (x<0.)!=(y<0.)?-v:v;
+}
+static double projected_area(double x,double y){
+    double d=x*x+y*y;
+    if(d>64.)return (1.+1./(24.*d))/ss_sqrt(d);
+    return quadrant(x+.5,y+.5)-quadrant(x-.5,y+.5)
+          -quadrant(x+.5,y-.5)+quadrant(x-.5,y-.5);
+}
 static uint32_t tonemap_planar_region(
     const float *ch0, const float *ch1, const float *ch2, uint32_t mate,
     int32_t W, int32_t src_y0, int32_t src_rows, int32_t y0, int32_t y1, uint32_t *rgba_out
@@ -4619,6 +4643,11 @@ static uint32_t tonemap_planar_region(
     int32_t mono    = (int32_t)g_uniforms[U_METRO_MONO];
     int32_t palette = (int32_t)g_uniforms[U_PALETTE];
     double exposure = ss_max(0.25, g_uniforms[U_EXPOSURE]);
+    const int critical=g_uniforms[22]==1. && g_uniforms[27]<0.;
+    // At less than one visit per address retain the measured
+    // photon floor. The signed value is the actual mean visit count.
+    const double confidence=critical?ss_clamp(-2.*g_uniforms[27]-1.,0.,1.):0.;
+    const double rx=W*.5+g_uniforms[11],ray_y=.5*g_uniforms[3]+g_uniforms[10];
     uint32_t lit = 0;
     // Exposure and all stencil samples still address the complete field.
     const int32_t left=(int32_t)g_uniforms[U_OUTPUT_X];
@@ -4754,25 +4783,53 @@ static uint32_t tonemap_planar_region(
             double d1 = b5_1 * (1.0 - sharp1) + (0.80 * b3_1 + 0.20 * v1) * sharp1;
             double d2 = b5_2 * (1.0 - sharp2) + (0.76 * b3_2 + 0.24 * v2) * sharp2;
 
-            /* Soft obsidian floor: suppresses sparse outer single hits to literal #000000 */
-            double f0 = 0.052, f1 = 0.042, f2 = 0.032;
-            double u0 = ss_max(0.0, d0 - f0 * 0.45);
-            double u1 = ss_max(0.0, d1 - f1 * 0.40);
-            double u2 = ss_max(0.0, d2 - f2 * 0.35);
-            u0 = (u0 * u0) / (u0 + f0);
-            u1 = (u1 * u1) / (u1 + f1);
-            u2 = (u2 * u2) / (u2 + f2);
-
+            if(critical){
+                // Condition the existing five-pixel footprint on its area
+                // measure. A zero neighbourhood stays zero. Keep the
+                // directly observed central sample in each band.
+                const double x=px-rx,y=py-ray_y,d=x*x+y*y;
+                double correction=1.-.5/(d+1.);
+                if(d<64.){
+                    double s=0.;
+                    for(int k=0;k<5;k++)for(int j=0;j<5;j++)
+                        s+=W5[k]*W5[j]*projected_area(x+k-2,y+j-2);
+                    correction=256.*projected_area(x,y)/s;
+                }
+                d0=.90*b5_0*(g_uniforms[17]<420.?correction:1.)+.10*v0;
+                d1=.90*b5_1*(g_uniforms[17]>=420.?correction:1.)+.10*v1;
+                d2=.90*b5_2+.10*v2;
+            }
+            double u0=d0,u1=d1,u2=d2;
+            if(confidence<1.){
+                /* Soft obsidian floor: suppresses sparse outer single hits to literal #000000 */
+                double f0 = 0.052, f1 = 0.042, f2 = 0.032;
+                u0 = ss_max(0.0, d0 - f0 * 0.45);
+                u1 = ss_max(0.0, d1 - f1 * 0.40);
+                u2 = ss_max(0.0, d2 - f2 * 0.35);
+                u0 = (u0 * u0) / (u0 + f0);
+                u1 = (u1 * u1) / (u1 + f1);
+                u2 = (u2 * u2) / (u2 + f2);
+                if(confidence>0.){
+                    u0+=confidence*(d0-u0);
+                    u1+=confidence*(d1-u1);
+                    u2+=confidence*(d2-u2);
+                }
+            }
             if (u0 + u1 + u2 <= 1e-5) {
                 row[px-left] = 0xFF000000U;
                 continue;
             }
 
-            /* Zero-preserving power shoulder T = 1 - exp(-k * (u * exposure)^0.80):
-             * legible core filaments, zero pastel whiteout, < 1% pixels above luma 245! */
-            double e0 = 1.0 - ss_exp(-1.60 * ss_pow(u0 * exposure, 0.78));
-            double e1 = 1.0 - ss_exp(-1.65 * ss_pow(u1 * exposure, 0.78));
-            double e2 = 1.0 - ss_exp(-1.85 * ss_pow(u2 * exposure, 0.75));
+            // A certified common exposure keeps the full spectral sum
+            // until the final per-channel filmic shoulder.
+            double e0 = 1.60 * ss_pow(u0 * exposure, 0.78);
+            double e1 = 1.65 * ss_pow(u1 * exposure, 0.78);
+            double e2 = 1.85 * ss_pow(u2 * exposure, 0.75);
+            if(!critical){
+                e0=1.0-ss_exp(-e0);
+                e1=1.0-ss_exp(-e1);
+                e2=1.0-ss_exp(-e2);
+            }
 
             double r, g, b;
             if (mono) {

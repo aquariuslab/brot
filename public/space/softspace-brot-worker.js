@@ -196,7 +196,8 @@ self.onmessage = async (ev) => {
         u[25]=msg.maxIter;
         if(!(msg.phase?ex.br_pair_field(msg.slot,msg.phase):ex.br_lane_field(msg.slot,msg.start,msg.count,msg.step)))throw Error("Density window");
         reply.orbits=ex.ss_brot_metro_accumulate(msg.band,msg.proposals,msg.lo,msg.hi)>>>0;
-        reply.accepted=ex.ss_brot_metro_last_accepted()>>>0;
+        // at most 52,000 proposals plus 64 × 12 burn-in steps.
+        reply.accepted=(ex.ss_brot_metro_last_accepted()|(u[27]<<16))>>>0;
         reply.sparse=!!ex.br_sparse_slot();
       }else if(msg.op==='light'){
         if(msg.sparse){

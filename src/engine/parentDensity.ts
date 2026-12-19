@@ -27,6 +27,7 @@ export class ParentDensity {
   private wave=0
   private visible=0
   private accepted=0
+  private critical=0
   private requested=0
   private executions=0
   private norms:number[]=[]
@@ -217,14 +218,16 @@ export class ParentDensity {
     if(middle && !this.sparse && origin!==part.from)this.current=-1
     for(let i=0;i<m;i++){
       const a=result[i]!,index=2*(j*m+i)
+      if(novel)this.critical+=a.accepted>>>16
+      const accepted=a.accepted&65535
       if(phase===2 && a.orbits===0xffffffff)this.overflow=true
       else if(novel){
         this.ledger[index]=a.orbits
-        this.ledger[index+1]=a.accepted
-        this.accepted+=a.accepted
+        this.ledger[index+1]=accepted
+        this.accepted+=accepted
         const budget=this.specs[m===6?i:i*2].proposals
         this.requested+=this.heads?this.heads*Math.floor(budget/64):budget
-      }else if(this.ledger[index]!==a.orbits||this.ledger[index+1]!==a.accepted)
+      }else if(this.ledger[index]!==a.orbits||this.ledger[index+1]!==accepted)
         throw Error('Different Metropolis prefix')
       this.executions++
     }
@@ -246,6 +249,21 @@ export class ParentDensity {
     let writing=false
     uniforms.set(this.norms,29)
     const w=this.w,rows=Math.floor(65536/w)
+    if(this.critical){
+      const h=this.count/w,x=w*.5+uniforms[11],y=h*.5+uniforms[10]
+      const part=(a:number,b:number)=>a*Math.asinh(b/a)+b*Math.asinh(a/b)
+      const integral=part(x,y)+part(w-1-x,y)+part(x,h-1-y)+part(w-1-x,h-1-y)
+      // The mean counts every real orbit once. The peak integrates
+      // the two inverse sheets over a unit pixel at the stationary
+      // value. Their geometric mean gives one exposure for all bands.
+      let mass=0
+      for(let j=0;j<this.wave*this.workers.length;j++)mass+=this.ledger[2*j]
+      const mean=mass/((w-1)*(h-1))
+      const peak=this.critical*4*Math.asinh(1)/integral
+      const reference=Math.sqrt(mean*peak)
+      uniforms[27]=-mean
+      for(let k=29;k<=31;k++)uniforms[k]=Math.max(uniforms[k],reference)
+    }
     const left=this.x,top=this.y,span=this.width,bottom=top+this.height
     uniforms[35]=left;uniforms[37]=span
     if(!this.strip || this.strip.width!==span || this.strip.height!==Math.min(this.height,rows))
