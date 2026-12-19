@@ -1,5 +1,5 @@
 import {acquire} from "./branch";
-import {readCoordinate,returnEntry,atRoot,chart,coordinate,origin,onset,rechart,shift} from "./returnMap";
+import {readCoordinate,returnEntry,opticalOrigin,atRoot,chart,coordinate,origin,onset,rechart,shift} from "./returnMap";
 // Eight-family explorer with Q32.736 gesture anchors and 68-word XOR history.
 // The D12 reference orbit feeds the optical pass and the cutaway reads its state.
 
@@ -531,11 +531,11 @@ export class BrotComputerApp implements BrotComputerController {
     return this.family==="mandelbrot" && chart(this.centerReQ,this.centerImQ,this.log10Zoom);
   }
   private reportedBudget():number {
-    if(!this.nested())return this.maxIter;
+    if(this.family!=="mandelbrot" || !opticalOrigin(this.centerReQ,this.centerImQ,this.log10Zoom))return this.maxIter;
     const z=this.log10Zoom;
     const {mant,exp}=computePixelScaleExp(this.family,this.cssW,this.cssH,this.backingH,z);
-    const {skip}=returnEntry(mant,exp,z,this.backingW,this.backingH,this.centerReQ,this.centerImQ);
-    return Math.max(this.maxIter,skip+2048);
+    const {skip,remaining}=returnEntry(mant,exp,z,this.backingW,this.backingH,this.centerReQ,this.centerImQ);
+    return Math.max(this.maxIter,skip+remaining);
   }
   private precisionLimit(anchor?:{re:bigint,im:bigint,log:number}): number {
     const a=anchor?.re??this.centerReQ,b=anchor?.im??this.centerImQ;
@@ -1082,17 +1082,40 @@ export class BrotComputerApp implements BrotComputerController {
   // the exact root again after each release, pan, resize or rewind. Subtract
   // in Q32.736 first. Only the ratios used for hit testing are floating point.
   private flightTarget(x:number, y:number, rect:DOMRect, hint=false) {
-    const [halfW,halfH]=this.offsetAt(1,1,this.log10Zoom);
-    // A named spiral is exact only on its own small eye or label. Every
-    // other touch searches the local orbit under that fingertip.
-    if(this.family==="mandelbrot") for(const index of [3,2,4]){
-      const spec=CURATED_LANDMARKS.mandelbrot[index];
-      const re=decimalStringToQ736(spec.centerRe), im=decimalStringToQ736(spec.centerIm);
-      const u=.5+.5*Number(re-this.centerReQ)/Number(halfW);
-      const v=.5+.5*Number(im-this.centerImQ)/Number(halfH);
-      if(u>=0&&u<=1&&v>=0&&v<=1&&((hint&&index===3)||
-          Math.hypot((x-u)*rect.width,(y-v)*rect.height)<=9)){
-        return {anchor:{re,im,log:this.log10Zoom},u,v,follow:false};
+    if(this.family==="mandelbrot"){
+      const log=this.log10Zoom;
+      const [halfW,halfH]=this.offsetAt(1,1,log);
+      const hit=(re:bigint,im:bigint,label=false)=>{
+        const u=.5+.5*Number(re-this.centerReQ)/Number(halfW);
+        const v=.5+.5*Number(im-this.centerImQ)/Number(halfH);
+        if(u>=0&&u<=1&&v>=0&&v<=1&&(label||
+            Math.hypot((x-u)*rect.width,(y-v)*rect.height)<=9)){
+          return {anchor:{re,im,log},u,v,follow:false};
+        }
+      };
+      // A locally acquired return has the same eye as the opening
+      // spiral. Recover it from the signed axes even after a cold visit.
+      // Rounding a second pointer back to a sampled pixel loses the root.
+      const local=origin(this.centerReQ,this.centerImQ,log>onset);
+      const eye=local && hit(local.re,local.im);
+      if(eye)return eye;
+      // Earlier in a flight the offset can be larger than the local
+      // return chart. The preceding glide still owns its signed anchor.
+      // Only a verified algebraic return may suppress further local aim.
+      const v=this.visit;
+      if(v && !local && log<=onset){
+        const saved=v.ex.br_hold_anchor(v.base);
+        if(saved){
+          const q=new Uint32Array(v.ex.memory.buffer,saved,2*BIG_WORDS);
+          const re=wordsToQ736(q,0),im=wordsToQ736(q,BIG_WORDS);
+          const prior=hit(re,im);
+          if(prior && origin(re,im,true) && atRoot(re,im))return prior;
+        }
+      }
+      if(log<=onset)for(const index of [3,2,4]){
+        const spec=CURATED_LANDMARKS.mandelbrot[index];
+        const held=hit(decimalStringToQ736(spec.centerRe),decimalStringToQ736(spec.centerIm),hint&&index===3);
+        if(held)return held;
       }
     }
     const a=this.pool.aim(x,y,this.buildFrameInput(true));
@@ -1118,10 +1141,10 @@ export class BrotComputerApp implements BrotComputerController {
     const d=this.dive;
     const root=this.family==="mandelbrot"&&atRoot(anchor.re,anchor.im);
     const relative=this.family==="mandelbrot"&&origin(anchor.re,anchor.im,anchor.log>onset);
-    if(destination!==undefined && d && this.family==="mandelbrot" &&
+    if(destination!==undefined && d &&
        !this.inNegBijection && !this.ringRedo && nextZoom!==this.log10Zoom){
       const centered=x===.5 && y===.5;
-      const within=root||Math.max(this.log10Zoom,nextZoom)<=onset;
+      const within=this.family!=="mandelbrot"||root||Math.max(this.log10Zoom,nextZoom)<=onset;
       if(centered ? (within||!relative)&&this.centerReQ===anchor.re&&this.centerImQ===anchor.im : within){
         const v=this.reserveVisit();
         if(!centered && (!d.resident || d.anchor!==anchor)){
@@ -1130,7 +1153,12 @@ export class BrotComputerApp implements BrotComputerController {
           d.resident=d.anchor===anchor;
         }
         const base=centered?0:Math.log2(2*computeBaseHalfHeight(this.family,this.cssW,this.cssH)/Math.max(1,this.backingH));
-        if(v.ex.br_hold_commit(v.base,v.reg,v.capacity,nextZoom,base,this.backingW,this.backingH)){
+        // Keep the scale selected by each plate. A browser rounding
+        // difference is carried by the existing signed scale witness.
+        const scale=this.family==="mandelbrot" || centered ? undefined :
+          computePixelScaleExp(this.family,this.cssW,this.cssH,this.backingH,nextZoom);
+        if(v.ex.br_hold_commit(v.base,v.reg,v.capacity,nextZoom,base,this.backingW,this.backingH,
+                              scale?.mant??0,scale?.exp??0)){
           if(!centered){
             // decode the native signed offsets in the aperture's bigint format.
             const dx=v.ex.br_hold_dx(),dy=v.ex.br_hold_dy();

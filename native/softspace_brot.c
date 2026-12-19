@@ -3165,12 +3165,85 @@ static int metro_refine(MetroChart *p,const MetroView *v,int at,int min,int max,
     }
     return 0;
 }
+/* A deep chain often sees a single iterate. Prove this for a whole
+   parameter disk. L is dz/dc. For s=|dc| and |dz-L*dc| <= s*err the
+   next residual is bounded by s*(2|z|*err+s*(|L|+err)^2), plus roundoff.
+   If any escape, omitted position or final float is ambiguous, evaluate
+   the full trajectory. This certificate lasts only for the current seed. */
+typedef struct {
+    double radius,real,imag,dx,dy,error;
+    int sign;
+} MetroDisk;
+static int metro_disk(MetroDisk *p,const MetroChart *q,const MetroView *v,double width){
+    const double radius=16.*width,guard=0x1p-46;
+    if(!(radius>1.e-245 && radius<1.e-12))return 0;
+    double x=0.,y=0.,dx=0.,dy=0.,err=0.,size=0.;
+    int active=0;
+    for(int j=0;j<q->len;j++){
+        double m=ss_sqrt(x*x+y*y);
+        if(!(m+size*radius+guard<2.))return 0;
+        err=(2.*m+guard)*err+radius*size*size+guard*(size+1.);
+        double next=2.*(x*dx-y*dy)+1.;
+        dy=2.*(x*dy+y*dx);dx=next;
+        size=ss_fabs(dx)+ss_fabs(dy)+err;
+        double margin=size*radius*(1.+guard);
+        if(!(margin<.0005))return 0;
+        double e[2];
+        __builtin_memcpy(e,reference_cell(j),sizeof e);
+        const int sign=q->negative[j>>3]&(1u<<(j&7))?-1:1;
+        x=e[0]+v->re;y=e[1]+sign*ss_fabs(v->im);
+        if(!j || ss_fabs(e[0])>v->hr*1.000001+margin ||
+                 ss_fabs(e[1])>v->hi*1.000001+margin)continue;
+        if(active)return 0;
+        *p=(MetroDisk){radius,e[0],e[1],dx,dy,err+guard*size,v->im<0?-sign:sign};
+        active=1;
+    }
+    return active && ss_sqrt(x*x+y*y)>2.+size*radius+guard;
+}
+static inline int metro_one(const MetroDisk *p,const MetroView *v,double r,double i,float *re,float *im){
+    double s=ss_fabs(r)+ss_fabs(i);
+    if(!(s<=p->radius))return -1;
+    double u=(p->real+p->dx*r-p->dy*i)*v->iv;
+    double w=(p->imag+p->dx*i+p->dy*r)*v->iv*p->sign;
+    double e=p->error*s*v->iv+0x1p-46*(ss_fabs(u)+ss_fabs(w)+1.);
+    if((float)(u-e)!=(float)(u+e) || (float)(w-e)!=(float)(w+e))return -1;
+    re[1]=(float)u;im[1]=(float)w;
+    return metro_hit(v,re[1],im[1]);
+}
+
 /* evaluate the local parameter in its own units. delta(z^2+c)
  * equals (2z+delta z)*delta z+delta c. only final visible coordinates
  * are rounded to the existing binary32 trajectory slots. */
+/* A delayed passage can have a large displacement in the last few
+   escape steps. Try the actual remaining iterates in their own frame.
+   Enclose the tail under e' <= 2 |z| e + e² plus rounding. Any possible
+   return to the lens or ambiguous escape keeps the full fixed replay. */
+static int metro_tail(MetroChart *p,const MetroView *v,double dr,double di,
+                      int min,int max,float *re,float *im,int *length,
+                      int j,double x,double y,int hits,double e){
+    const double a=metro_value(&p->a)+dr,b=metro_value(&p->b)+di;
+    for(;j<max && e<.01;j++){
+        double m=ss_sqrt(x*x+y*y);
+        if(m>2.+e){
+            if(j<min)return 0;
+            *length=j;
+            return hits;
+        }
+        if(m>=2.-e)break;
+        double u=x*x-y*y+a;
+        y=2.*x*y+b;x=u;
+        e=e*(2.*m+e)+1.e-14;
+        double rx=x-v->re,ry=ss_fabs(y)-ss_fabs(v->im);
+        if(ss_fabs(rx)<=v->hr+e && ss_fabs(ry)<=v->hi+e)break;
+        re[j]=(float)(rx*v->iv);
+        im[j]=(float)((v->im<0?-ry:ry)*v->iv);
+    }
+    return metro_refine(p,v,-1,min,max,dr,di,0,re,im,length);
+}
+
 static int metro_follow(MetroChart *p,const MetroView *v,double dr,double di,
-                        int min,int max,float *re,float *im,int *length){
-    double r=0.,i=0.,x=0.,y=0.;
+                        int min,int max,float *re,float *im,int *length,int passage){
+    double r=0.,i=0.,x=0.,y=0.,error=0.;
     int hits=0;
     *length=0;
     for(int j=0;j<max;j++){
@@ -3180,8 +3253,14 @@ static int metro_follow(MetroChart *p,const MetroView *v,double dr,double di,
             *length=j;
             return hits;
         }
-        if(j>=p->len || r*r+i*i>1.e-6)
+        if(j>=p->len || r*r+i*i>1.e-6){
+            if(passage)return metro_tail(p,v,dr,di,min,max,re,im,length,j,a,b,hits,error+1.e-14);
             return metro_refine(p,v,-1,min,max,dr,di,0,re,im,length);
+        }
+        // The perturbation is analytic, with derivative 2 (z+d).
+        // Include the rounded reference and each floating product.
+        if(passage)error=error*(2.*ss_sqrt(a*a+b*b)+error+1.e-14)+
+            1.e-14*(ss_fabs(r)+ss_fabs(i)+ss_fabs(dr)+ss_fabs(di));
         double nr=(2.*x+r)*r-(2.*y+i)*i+dr;
         i=(2.*x+r)*i+(2.*y+i)*r+di;r=nr;
         double e[2];
@@ -3305,6 +3384,174 @@ static int32_t metro_trace_orbit(
     }
     *out_len = esc;
     return hits;
+}
+
+/* At c=1/4+s² the critical orbit slows near the double fixed point.
+   Writing u=z-1/2 gives u'=u+u²+s², with a passage of about pi/s
+   iterates. Choose a passage time, then solve a matching problem
+   between the critical orbit and an inverse branch of the aperture.
+   This proposes c only. It cannot place a hit in the field. */
+static int metro_passage(double *cr,double *ci,int n,unsigned branches,double tr,double ti){
+    const double s=.5*SS_TWO_PI/(n+1.);
+    double a=.25+s*s,b=0.;
+    for(int step=0;step<9;step++){
+        double u=tr,v=ti,ur=0.,ui=0.;
+        for(int j=0;j<16;j++){
+            double x=u-a,y=v-b,m=ss_sqrt(x*x+y*y);
+            if(!(m>1.e-24))return 0;
+            if(x>=0.){
+                u=ss_sqrt(.5*(m+x));v=y/(2.*u);
+            }else{
+                v=ss_sqrt(.5*(m-x));if(y<0. && j)v=-v;
+                u=y/(2.*v);
+            }
+            if((branches>>j)&1){u=-u;v=-v;}
+            double dr=((ur-1.)*u+ui*v)/(2.*m);
+            ui=(ui*u-(ur-1.)*v)/(2.*m);ur=dr;
+        }
+        double x=0.,y=0.,dx=0.,dy=0.;
+        for(int j=0;j<n-16;j++){
+            if(x*x+y*y>4.)return 0;
+            double d=2.*(x*dx-y*dy)+1.;
+            dy=2.*(x*dy+y*dx);dx=d;
+            double r=x*x-y*y+a;
+            y=2.*x*y+b;x=r;
+        }
+        dx-=ur;dy-=ui;
+        double mag=dx*dx+dy*dy,rx=x-u,ry=y-v;
+        if(!(mag>1.e-20 && mag<1.e34))return 0;
+        if(ss_fabs(rx)+ss_fabs(ry)<1.e-8){*cr=a;*ci=b;return 1;}
+        a-=(rx*dx+ry*dy)/mag;
+        b-=(ry*dx-rx*dy)/mag;
+    }
+    return 0;
+}
+/* The camera and anchor still have 736 fractional bits. The orbit
+   gets 48 guard bits at the last level. A length-n convolution needs
+   at most (n+1)*2*2^56 < 2^62 for either component, including carry.
+   Only temporaries live here. Each coefficient is in radix 2^28. */
+enum { METRO_END=28, METRO_BASE=1<<28, METRO_MASK=METRO_BASE-1 };
+typedef struct { int32_t c[METRO_END+1]; } MetroAxis;
+
+static MetroAxis metro_axis(const BigFix *q){
+    MetroAxis a={{0}};
+    int sign=q->sign?-1:1;
+    a.c[0]=sign*(int32_t)q->limb[0];
+    for(int k=1;k<=METRO_END;k++){
+        int off=28*(k-1),j=1+(off>>5);
+        if(j>=BROT_BIG_LIMBS)break;
+        uint64_t bits=(uint64_t)q->limb[j]<<32;
+        if(j+1<BROT_BIG_LIMBS)bits|=q->limb[j+1];
+        a.c[k]=sign*(int32_t)((bits>>(36-(off&31)))&METRO_MASK);
+    }
+    return a;
+}
+/* Subtract in the occupied chart first. Balanced carries avoid losing
+   a very small displacement on either side of a radix boundary. */
+static double metro_delta(const MetroAxis *x,const MetroAxis *t,int sign,int n){
+    int carry=0;
+    double f=0.;
+    for(int j=n;j>0;j--){
+        int d=x->c[j]-sign*t->c[j]+carry;
+        carry=(d+METRO_BASE/2)>>28;
+        f=(f+(d-carry*METRO_BASE))*0x1p-28;
+    }
+    return (x->c[0]-sign*t->c[0]+carry)+f;
+}
+static double metro_approx(const MetroAxis *x){
+    return x->c[0]+0x1p-28*(x->c[1]+0x1p-28*(x->c[2]+0x1p-28*x->c[3]));
+}
+static inline void metro_square(MetroAxis *x,MetroAxis *y,const MetroAxis *a,const MetroAxis *b,int n){
+    int64_t r=0,i=0;
+    int32_t plus[METRO_END+1],minus[METRO_END+1];
+    for(int k=0;k<=n;k++){plus[k]=x->c[k]+y->c[k];minus[k]=x->c[k]-y->c[k];}
+    for(int k=n+1;k>=0;k--){
+        int64_t u=0,v=0;
+        for(int j=k>n;j<=k && j<=n;j++){
+            u+=(int64_t)plus[j]*minus[k-j];
+            v+=(int64_t)x->c[j]*y->c[k-j];
+        }
+        r+=u;i+=2*v;
+        if(k<=n){
+            r+=a->c[k];i+=b->c[k];
+            x->c[k]=(int32_t)(k?r&METRO_MASK:r);
+            y->c[k]=(int32_t)(k?i&METRO_MASK:i);
+        }
+        r>>=28;i>>=28;
+    }
+}
+/* Solve for a parameter on the exact q32.736 lattice. If the Newton
+   correction is smaller than one lattice step, carry it as the first
+   displacement of the ordinary local chain. The final recurrence
+   still tests its own escape and its own bilinear intersection. */
+static int metro_lift(MetroChart *p,const MetroView *v,int at,int min,int max,
+                      double cr,double ci,double *width,double *dr,double *di){
+    BigFix ca=metro_fixed(cr),cb=metro_fixed(ci);
+    const MetroAxis tx=metro_axis(&p->goal_x),ty=metro_axis(&p->goal_y);
+    const MetroAxis cx=metro_axis(&p->x),cy=metro_axis(&p->y);
+    int need=(ss_ilogb_pos(v->iv)+88+27)/28;
+    if(need>METRO_END)need=METRO_END;
+    if(need<5)need=5;
+    int n=5,save=0;
+    for(int step=0;step<24;step++){
+        MetroAxis a=metro_axis(&ca),b=metro_axis(&cb),x={{0}},y={{0}};
+        double dx=0.,dy=0.,zr=0.,zi=0.;
+        for(int j=0;j<max;j++){
+            if(zr*zr+zi*zi>4.){
+                if(!save || j<min || j<=at)return 0;
+                p->a=ca;p->b=cb;p->len=j;
+                return 1;
+            }
+            double nx=2.*(zr*dx-zi*dy)+1.;
+            dy=2.*(zr*dy+zi*dx);dx=nx;
+            metro_square(&x,&y,&a,&b,n);
+            zr=metro_approx(&x);zi=metro_approx(&y);
+            if(save){
+                int neg=y.c[0]<0;
+                double e[2]={metro_delta(&x,&cx,1,n),metro_delta(&y,&cy,neg?-1:1,n)};
+                const unsigned char bit=(unsigned char)(1u<<(j&7));
+                if(neg)p->negative[j>>3]|=bit;else p->negative[j>>3]&=~bit;
+                __builtin_memcpy(reference_cell(j),e,sizeof e);
+                continue;
+            }
+            if(j!=at)continue;
+            double re=metro_delta(&x,&tx,1,n),im=metro_delta(&y,&ty,1,n);
+            double error=ss_max(ss_fabs(re),ss_fabs(im)),norm=dx*dx+dy*dy;
+            if(!(norm>1.e-24 && norm<1.e35))return 0;
+            *dr=-(dx*re+dy*im)/norm;
+            *di=-(dx*im-dy*re)/norm;
+            BigFix r=metro_fixed(*dr),i=metro_fixed(*di),tmp;
+            if(n==need && (error*v->iv<.002 || (!metro_value(&r)&&!metro_value(&i)))){
+                *width=p->unit/ss_sqrt(norm);
+                save=1;
+            }else{
+                big_add(&tmp,&ca,&r);ca=tmp;
+                big_add(&tmp,&cb,&i);cb=tmp;
+                int target=error>0.?(-ss_ilogb_pos(error)+150)/28:need;
+                if(target>n)n=target>need?need:target;
+            }
+            break;
+        }
+    }
+    return 0;
+}
+
+static int metro_admit(MetroChart *chart,const MetroView *view,int min,int max,
+                       uint64_t seed,double *width,double *dr,double *di,float *re,float *im,int *len){
+    if(max>BROT_REF_MAX_LEN+(int)(sizeof(g_bla_nodes)/16))return 0;
+    for(unsigned j=0;j<4;j++){
+        unsigned branches=j<2?5:0;
+        int n=(j&1)?min+16+(seed&31u):min/2+40+(seed&31u);
+        double a,b;
+        if(!metro_passage(&a,&b,n,branches,view->re,ss_fabs(view->im)))continue;
+        int l=0;
+        metro_trace_orbit(a,b,min,max,view,re,im,&l);
+        if(l<n)continue;
+        if(!metro_lift(chart,view,n-1,min,max,a,b,width,dr,di))continue;
+        int h=metro_follow(chart,view,*dr,*di,min,max,re,im,len,1);
+        if(h)return h;
+    }
+    return 0;
 }
 
 #if defined(__wasm__)
@@ -4080,7 +4327,7 @@ BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, 
                         h=0;
                         if(len>chosen && metro_refine(&chart,&view,chosen,min_iter,max_iter,tr,ti,&candidate,0,0,0)){
                             tr=ti=0.;
-                            h=metro_follow(&chart,&view,tr,ti,min_iter,max_iter,cur_re_buf,cur_im_buf,&len);
+                            h=metro_follow(&chart,&view,tr,ti,min_iter,max_iter,cur_re_buf,cur_im_buf,&len,0);
                         }
                     }
                     if(h)width=candidate;
@@ -4094,18 +4341,38 @@ BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, 
                 break;
             }
         }
+        /* The moving aperture observes the first six chains. Fill an
+           otherwise empty prefix, identically during full observation.
+           Resume the unmodified stream before the remaining 58 chains. */
+        const MetroRng resume=rng;
+        const int recover=ch==5 && !total_orbits && !cur_hits && min_iter>=420 &&
+                          ss_max(view.hr,view.hi)<1.e-7;
+        double axis=center_im,scale=inv_scale;
+        if(recover){
+            if(!deep)metro_center(&chart,&view);
+            cur_hits=metro_admit(&chart,&view,min_iter,max_iter,sm,&width,&cur_re,&cur_im,cur_re_buf,cur_im_buf,&cur_len);
+            axis=view.im*view.iv;
+            scale=1.;
+#ifdef __wasm__
+            // A failed lift may also have borrowed the ordinary fold.
+            if(trace && !cur_hits)__builtin_memset(BF->keys,0,sizeof(BF->keys));
+#endif
+        }
         if (cur_hits <= 0) continue;
 
         /* the width is fixed for the entire chain, retaining a symmetric
            random walk in the parameter plane and the original global moves. */
         double base=width>0.?ss_min(r_min,.055*width):r_min;
         double spread=width>0.?ss_log(ss_min(r_max,1.6*width)/base):log_ratio;
+        MetroDisk disk;
+        int compact=deep && metro_disk(&disk,&chart,&view,width);
+        int shown=cur_len;
         /* Short burn-in (12 steps) before accumulating */
         for (uint32_t st = 0; st < steps_per_chain + 12U; ++st) {
             double prop_re, prop_im;
             int is_global = (metro_u01(&rng) < 0.05);
 #ifdef __wasm__
-            if(replay && !taped(ch,st)){
+            if(replay && !recover && !taped(ch,st)){
                 metro_next_u64(&rng);metro_next_u64(&rng);
                 if(!is_global)metro_next_u64(&rng);
                 if(st>=12){postponed++;total_orbits++;}
@@ -4126,20 +4393,27 @@ BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, 
             }
 
             int32_t prop_len = 0;
-            int32_t prop_hits=deep && !is_global ?
-                metro_follow(&chart,&view,prop_re,prop_im,min_iter,max_iter,prop_re_buf,prop_im_buf,&prop_len) :
+            int32_t prop_hits=(compact && !is_global)?
+                metro_one(&disk,&view,prop_re,prop_im,prop_re_buf,prop_im_buf):-1;
+            int single=prop_hits>=0;
+            if(single)prop_len=chart.len;
+            else prop_hits=(deep || recover) && !is_global ?
+                metro_follow(&chart,&view,prop_re,prop_im,min_iter,max_iter,prop_re_buf,prop_im_buf,&prop_len,1) :
                 metro_trace_orbit(prop_re,prop_im,min_iter,max_iter,&view,prop_re_buf,prop_im_buf,&prop_len);
-            if(deep && is_global && prop_hits)
+            if((deep || recover) && is_global && prop_hits)
                 prop_hits=metro_refine(&chart,&view,0,min_iter,max_iter,prop_re,prop_im,
                                         0,prop_re_buf,prop_im_buf,&prop_len);
+            // prop_len is still the physical escape time. A single
+            // visible sample needs only the conventional slot after z1.
+            int span=single?2:prop_len;
 
 #ifdef __wasm__
             if(scan){
                 if(prop_hits){ADDSTAT(10,1);ADDSTAT(11,prop_len);}
-                if(prop_hits && trace)note(ch,st);
-                if(st==12)support(W,H,cur_re_buf,cur_im_buf,cur_len,center_re,inv_scale);
-                if(st>=12 && prop_hits)support(W,H,prop_re_buf,prop_im_buf,prop_len,center_re,inv_scale);
-            }else if(trace){
+                if(prop_hits && trace && !recover)note(ch,st);
+                if(st==12)support(W,H,cur_re_buf,cur_im_buf,shown,center_re,scale);
+                if(st>=12 && prop_hits)support(W,H,prop_re_buf,prop_im_buf,span,center_re,scale);
+            }else if(trace && !recover){
                 if(prop_hits>0){
                     if(!replay)note(ch,st);
                     ADDSTAT(9,1);
@@ -4147,7 +4421,7 @@ BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, 
                     postponed++;total_orbits++;continue;
                 }
                 if(postponed){
-                   repeat_current(dens,W,H,cur_re_buf,cur_im_buf,cur_len,cur_hits,center_re,center_im,inv_scale,postponed);
+                   repeat_current(dens,W,H,cur_re_buf,cur_im_buf,cur_len,cur_hits,center_re,axis,scale,postponed);
                    postponed=0;
                 }
             }
@@ -4160,7 +4434,7 @@ BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, 
 #ifdef __wasm__
                     if(!scan)
 #endif
-                    plot_trajectory_upright(dens, W, H, prop_re_buf, prop_im_buf, prop_len, w_prop, center_re, center_im, inv_scale);
+                    plot_trajectory_upright(dens, W, H, prop_re_buf, prop_im_buf, span, w_prop, center_re, axis, scale);
                     total_orbits++;
                 }
                 if (1.0 - alpha > 1e-6 && cur_len > 0) {
@@ -4168,21 +4442,21 @@ BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, 
 #ifdef __wasm__
                     if(!scan)
 #endif
-                    plot_trajectory_upright(dens, W, H, cur_re_buf, cur_im_buf, cur_len, w_cur, center_re, center_im, inv_scale);
+                    plot_trajectory_upright(dens, W, H, cur_re_buf, cur_im_buf, shown, w_cur, center_re, axis, scale);
                     total_orbits++;
                 }
             }
 
             if (prop_hits > 0 && (alpha >= 1.0 || metro_u01(&rng) < alpha)) {
-                if(deep && is_global){
+                if((deep || recover) && is_global){
                     /* only an accepted global jump replaces the live chart. */
                     metro_refine(&chart,&view,0,min_iter,max_iter,prop_re,prop_im,0,0,0,0);
-                    prop_re=prop_im=0.;
+                    compact=0;prop_re=prop_im=0.;
                 }
                 cur_re = prop_re;
                 cur_im = prop_im;
                 cur_hits = prop_hits;
-                cur_len = prop_len;
+                cur_len = prop_len;shown=span;
                 /* Zero-copy buffer pointer swap! */
                 float *tr_tmp = cur_re_buf; cur_re_buf = prop_re_buf; prop_re_buf = tr_tmp;
                 float *ti_tmp = cur_im_buf; cur_im_buf = prop_im_buf; prop_im_buf = ti_tmp;
@@ -4190,8 +4464,10 @@ BROT_EXPORT uint32_t ss_brot_metro_accumulate(int32_t band, uint32_t proposals, 
             }
         }
 #ifdef __wasm__
-        if(postponed)repeat_current(dens,W,H,cur_re_buf,cur_im_buf,cur_len,cur_hits,center_re,center_im,inv_scale,postponed);
+        if(postponed)repeat_current(dens,W,H,cur_re_buf,cur_im_buf,cur_len,cur_hits,center_re,axis,scale,postponed);
+        if(recover && trace)__builtin_memset(BF->keys,0,sizeof(BF->keys));
 #endif
+        if(recover)rng=resume;
     }
 
 #ifdef __wasm__
@@ -4967,7 +5243,11 @@ BROT_EXPORT OpticalCommand *ss_plate_prepare(void) {
                 if(b&3)extent=j;
             }
         }
-        for (;k<(nested?1024:g_ref_len-1);k++){
+        /* A slowly expanding fixed point can spend more than a thousand
+           steps inside the shared disk. Follow the same error enclosure
+           until the disk opens or the admitted local budget is exhausted. */
+        int stop=nested?(int)u[U_MAX_ITER]-1:g_ref_len-1;
+        for (;k<stop;k++){
             int slot=nested?7+((k-7)&1):k;
             double x=g_ref_orbit[2*slot], y=g_ref_orbit[2*slot+1];
             double zm=ss_sqrt(x*x+y*y);

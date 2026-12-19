@@ -1,4 +1,4 @@
-import {returnMap,coordinate,shift,origin,chart} from "./returnMap";
+import {returnMap,coordinate,shift,origin,chart,opticalOrigin} from "./returnMap";
 // Build the high-precision reference once per view, then submit the native optical pass.
 // SIMD workers handle CPU fallback and the two Metropolis families.
 
@@ -8,6 +8,7 @@ import { compileProgram } from "./worldFiles";
 import { NativePlate, type PlateMachine } from "./nativePlate";
 import {
   BIG_WORDS,
+  FRAC_BITS,
   computeBaseHalfHeight,
   computePixelScaleExp,
   doubleExpToQ736,
@@ -77,6 +78,7 @@ export interface BrotWasmExports extends PlateMachine {
   br_hold_begin(reg:number,u:number,v:number,x:number,y:number,left:number,width:number,follow:number):void;
   br_hold_dx():bigint;
   br_hold_dy():bigint;
+  br_hold_anchor(base:number):number;
   br_hold_read(i:number):number;
   br_hold_focus_due(reg:number):number;
   br_hold_focus(reg:number,found:number):void;
@@ -84,7 +86,7 @@ export interface BrotWasmExports extends PlateMachine {
   br_hold_slide(reg:number,x:number,y:number,left:number,width:number,height:number,bottom:number,viewport:number,anchor:number,limit:number):number;
   br_hold_arrive(rounded:number):number;
   br_hold_display(reg:number,remainingMs:number):number;
-  br_hold_commit(base:number,reg:number,capacity:number,log:number,log2Base:number,width:number,height:number):number;
+  br_hold_commit(base:number,reg:number,capacity:number,log:number,log2Base:number,width:number,height:number,mant:number,exp:number):number;
   br_visit_steer(base:number,reg:number,capacity:number,t:number,speed:number,drive:number,x:number,y:number,log2Base:number,log:number,mant:number,exp:number,anchor:number): number;
   br_visit_flight(base:number,reg:number,capacity:number,t:number,speed:number,drive:number,observed:number,anchor:number): number;
   br_visit_pin(base:number,reg:number,capacity:number): number;
@@ -731,8 +733,8 @@ export class SoftspaceBrotPool {
     const usePert = this.shouldUsePerturbation(input.family, input.log10Zoom);
     const baseHalfH = computeBaseHalfHeight(input.family, input.cssWidth, input.cssHeight);
     const ps = computePixelScaleExp(input.family, input.cssWidth, input.cssHeight, rh, input.log10Zoom);
-    const nested=input.family==="mandelbrot" && chart(input.centerReQ,input.centerImQ,input.log10Zoom);
-    const base=nested?origin(input.centerReQ,input.centerImQ):undefined;
+    const base=input.family==="mandelbrot" ? opticalOrigin(input.centerReQ,input.centerImQ,input.log10Zoom) : undefined;
+    const nested=!!base;
     const re=base?.re??input.centerReQ, im=base?.im??input.centerImQ;
 
     u[U_FAMILY] = famIdx;
@@ -763,6 +765,11 @@ export class SoftspaceBrotPool {
     u[U_DC_BOUND_EXP] = dcExp;
 
     if(isMetropolisFamily(input.family)){
+      // When the real axis is in view, its signed pixel displacement
+      // sets the conjugate position and decides whether pairing is legal.
+      // Keep the leading 53 significant bits even below 2^-53.
+      if(Math.abs(u[U_CENTER_IM])<=.5*rw*ps.mant*2**ps.exp)
+        u[U_CENTER_IM]=Number(input.centerImQ)*2**-FRAC_BITS;
       const words=new Uint32Array(u.buffer,u.byteOffset+39*8,2*BIG_WORDS);
       q736ToWords(input.centerReQ,words,0);
       q736ToWords(input.centerImQ,words,BIG_WORDS);

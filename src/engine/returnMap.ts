@@ -9,10 +9,38 @@ export const rootI=decimalStringToQ736(spec.centerIm);
 export const onset=208;
 export const shift=(z:number)=>z>onset?Math.floor(z*Math.LOG2E*Math.LN10)-640:0;
 const original={re:rootR,im:rootI,prefix:7} as const;
+// The two other named spirals have different critical itineraries.
+// Keep their exact Q32.736 addresses, prefix derivative and first return.
+// The seahorse satisfies z25=z24, the scepter satisfies z7=z5.
+function named(index:number,prefix:number,fixed:boolean){
+  const spec=CURATED_LANDMARKS.mandelbrot[index];
+  const re=decimalStringToQ736(spec.centerRe),im=decimalStringToQ736(spec.centerIm);
+  const a=re<<128n,b=im<<128n;
+  let x=0n,y=0n,d=0n,e=0n;
+  for(let j=0;j<prefix;j++){
+    const u=a+((x*x-y*y)>>864n),v=b+((x*y)>>863n);
+    const f=(1n<<864n)+((x*d-y*e)>>863n);
+    e=(x*e+y*d)>>863n;d=f;x=u;y=v;
+  }
+  return {re,im,prefix,x,y,d,e,fixed};
+}
+const seahorse=named(2,24,true),scepter=named(4,5,false);
+function near(x:bigint,y:bigint,p:{re:bigint,im:bigint},span=1n<<150n){
+  const a=x-p.re,b=y-p.im;
+  return a>-span && a<span && b>-span && b<span;
+}
 export function origin(x:bigint,y:bigint,cold=false) {
-  const a=x-rootR,b=y-rootI;
-  if((a<0n?-a:a)<(1n<<150n)&&(b<0n?-b:b)<(1n<<150n))return original;
+  if(near(x,y,original))return original;
+  if(near(x,y,seahorse))return seahorse;
+  if(near(x,y,scepter))return scepter;
   return recover(x,y,cold);
+}
+// The seahorse gains only 1.0387 per turn. Its ordinary reference
+// fills before the address needs a new exponent. Fold the optical
+// path first, preserving absolute coordinates for the signed visit.
+export function opticalOrigin(x:bigint,y:bigint,z:number) {
+  if(z>onset)return origin(x,y,true);
+  if(z>=96 && near(x,y,seahorse,1n<<BigInt(746-Math.floor(z*Math.LOG2E*Math.LN10))))return seahorse;
 }
 export function atRoot(x:bigint,y:bigint){
   const point=origin(x,y);
@@ -84,7 +112,8 @@ function start(point:Point) {
   }
   const next=add(mul(z,z),c);
   // D7+2m = lambda^m*(D7+H)-H, H=(2*z8+1)/(lambda-1).
-  const lambda=fix(4n*(c.x+one),4n*c.y);
+  // A fixed point uses the same two slots, with derivative (2z)^2.
+  const lambda="fixed" in point && point.fixed ? mul(add(z,z),add(z,z)) : fix(4n*(c.x+one),4n*c.y);
   const h=ratio(add(add(next,next),unit),fix(lambda.x-one,lambda.y));
   const rate=Math.log2(Math.hypot(Number(lambda.x),Number(lambda.y)))-192;
   const first=add(d,h);
@@ -103,7 +132,7 @@ function angular(delta:bigint,freq:bigint) {
   return Number((delta*freq*(10n**57n))%tau)*1e-60;
 }
 export function returnEntry(mant:number,exp:number,z:number,w:number,h:number,re:bigint,im:bigint){
-  const point=origin(re,im,true);
+  const point=opticalOrigin(re,im,z)??origin(re,im,true);
   if(!point)throw RangeError("unresolved return point");
   const {lambda,first,rate,bits}=dynamics(point);
   const unit=2**(-736-shift(z)-exp)/mant;
@@ -111,11 +140,11 @@ export function returnEntry(mant:number,exp:number,z:number,w:number,h:number,re
   const disk=Math.max(1,w+h+Math.abs(dx)+Math.abs(dy));
   const count=Math.max(1,Math.floor((-exp-Math.log2(disk)-108-bits)/rate));
   if(!Number.isSafeInteger(2*count+100000))throw RangeError("return order exceeds the exact integer range");
-  return {dx,dy,count,first,lambda,point,skip:2*count+point.prefix-7};
+  return {dx,dy,count,first,lambda,point,remaining:point===seahorse?4096:2048,skip:2*count+point.prefix-7};
 }
 export function returnMap(u:Float64Array,re:bigint,im:bigint){
   const mant=u[15],exp=u[16],z=u[6];
-  const {dx,dy,count,first,lambda,point,skip}=returnEntry(mant,exp,z,u[2],u[3],re,im);
+  const {dx,dy,count,first,lambda,point,remaining,skip}=returnEntry(mant,exp,z,u[2],u[3],re,im);
   let a=first,b=lambda;
   for(let k=count;k>=1;k=Math.floor(k/2)){
     if(k%2)a=product(a,b);
@@ -137,7 +166,7 @@ export function returnMap(u:Float64Array,re:bigint,im:bigint){
   u[53]=angular(n,1274n);u[54]=angular(n,2511n);u[55]=order;
   u[60]=skip;u[61]=dx;u[62]=dy;u[63]=1;
   // The local budget counts only the continuation after the return.
-  u[8]=Math.min(100000,Math.max(2048,u[8]-skip));
+  u[8]=Math.min(100000,Math.max(remaining,u[8]-skip));
   if("x" in point){
     // Preserve the two cycle points as non-overlapping binary64 pairs.
     const split=(slot:number,x:bigint)=>{
@@ -145,7 +174,11 @@ export function returnMap(u:Float64Array,re:bigint,im:bigint){
       u[slot]=hi*2**-864;u[slot+2]=Number(x-BigInt(hi))*2**-864;
     };
     split(43,point.x);split(44,point.y);
-    split(47,-(1n<<864n)-point.x);split(48,-point.y);
+    if("fixed" in point && point.fixed){
+      split(47,point.x);split(48,point.y);
+    }else{
+      split(47,-(1n<<864n)-point.x);split(48,-point.y);
+    }
     u[63]=2;
   }
   u[4]=Number(point.re)*2**-736;u[5]=Number(point.im)*2**-736;

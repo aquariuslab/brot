@@ -104,7 +104,14 @@ static inline double br_velocity(double t,double v,double drive){
     double target=drive*(t<0.75?t/0.75:1.);
     return v+(target-v)*0.18;
 }
-static inline BWord br_budget(double z,BWord iter){
+// The family is invariant along a steering interval. Its reversible
+// position uses the same iteration rule as an individual camera edit.
+static inline BWord br_budget(double z,BWord iter,BWord family){
+    if(family==1 || family==2)return iter;
+    if(family==7){
+        BWord b=128u+64u*(BWord)__builtin_ceil(z>1.75?(z-1.75)/4.:0.);
+        return b>iter?b:iter;
+    }
     if(z>=1244.)return 100000;
     BWord b=(BWord)__builtin_ceil((512.+(z>0.?z:0.)*80.)/256.)*256u;
     if(b>100000)b=100000;
@@ -279,7 +286,7 @@ static inline int br_project(BWord *out,const BWord *a,const BWord *e,double log
     double z=br_read(e+B_BASE)-log*0x1.71547652b82fep+0*0x1.26bb1bbb55516p+1;
     double k=__builtin_floor(z);
     double scale=-br_fraction(z-k,correction);
-    if(log>208.)k+=__builtin_floor(log*0x1.71547652b82fep+0*0x1.26bb1bbb55516p+1)-640.;
+    if(out[53]==0 && log>208.)k+=__builtin_floor(log*0x1.71547652b82fep+0*0x1.26bb1bbb55516p+1)-640.;
     int exp=(int)k;
     return br_axis(out,a,br_read(e+B_X)*scale,exp,mode,0) &&
            br_axis(out+25,a+25,br_read(e+B_Y)*scale,exp,mode,0);
@@ -329,14 +336,14 @@ static inline void br_position(BWord *vessel,BWord *r,const BWord *e,BrTime at){
                     /* Constant velocity is monotone. Peak iteration demand
                        occurs at one endpoint, including a reverse run. */
                     log=br_drift(log,v/60.,n-i);
-                    iter=br_budget(log,iter);
+                    iter=br_budget(log,iter,r[53]);
                     break;
                 }
                 v=next;
             }
             log+=v/60.;
             if(relative)log=anchor+(log-anchor);
-            iter=br_budget(log,iter);
+            iter=br_budget(log,iter,r[53]);
         }
         if(br_glide(e))br_project(r,e+B_ANCHOR,e,log,BR_WRITE,br_correction(e,n));
         br_write(r+50,log);r[52]=iter;br_move(vessel,r,at);
@@ -524,7 +531,7 @@ static inline int br_same_zoom(const BWord *e,int law,double anchor){
 SS_EXPORT int br_visit_flight(BWord *v,BWord *r,BWord capacity,
                                double t,double speed,double drive,double observed,double anchor){
     if(capacity<br_visit_need(v) || v[B_REDO] || br_at(v,r)!=br_tip(v) ||
-       br_at(v,r)>=BR_LIMIT || r[53]!=0 || !(t>0.) ||
+       br_at(v,r)>=BR_LIMIT || r[53]>7 || !(t>0.) ||
        !(drive>=-9. && drive<=9.) || !(speed>=-9. && speed<=9.) ||
        !(observed>=-1. && observed<0x1p50))return 0;
     BrPhase x={.d=observed};
@@ -542,7 +549,7 @@ SS_EXPORT int br_visit_flight(BWord *v,BWord *r,BWord capacity,
         v[B_USED]+=B_FLIGHT_SIZE;v[B_EDGES]++;
     }
     br_write(e+B_T1,t);br_write(e+B_V1,speed);
-    r[50]=x.w[0];r[51]=x.w[1];r[52]=br_budget(x.d,r[52]);br_move(v,r,br_at(v,r)+1);
+    r[50]=x.w[0];r[51]=x.w[1];r[52]=br_budget(x.d,r[52],r[53]);br_move(v,r,br_at(v,r)+1);
     br_end(e,r,v);
     v[B_TIP]=v[B_HEAD]=off;br_publish(v,r);
     return 1;
@@ -558,7 +565,7 @@ static int br_steer(BWord *v,BWord *r,BWord capacity,
         double t,double speed,double drive,double x,double y,double base,
         double observed,double mant,int exponent,double anchor,int local){
     if(capacity<br_visit_need(v) || v[B_REDO] || br_at(v,r)!=br_tip(v) ||
-       br_at(v,r)>=BR_LIMIT || r[53]!=0 || !(t>0.) ||
+       br_at(v,r)>=BR_LIMIT || r[53]>7 || !(t>0.) ||
        !(drive>=-9. && drive<=9.) || !(speed>=-9. && speed<=9.) ||
        !(base>=-64. && base<=32.) || !(x>=-65536. && x<=65536.) ||
        !(y>=-65536. && y<=65536.) || !(observed>=-1. && observed<0x1p50))return 0;
@@ -568,7 +575,7 @@ static int br_steer(BWord *v,BWord *r,BWord capacity,
     if(!(old>=-1. && old<0x1p50) || law<0 || z.d==old)return 0;
     double power=base-z.d*0x1.71547652b82fep+0*0x1.26bb1bbb55516p+1;
     double p0=__builtin_floor(power);
-    double scale=z.d>208.?__builtin_floor(z.d*0x1.71547652b82fep+0*0x1.26bb1bbb55516p+1)-640.:0.;
+    double scale=r[53]==0 && z.d>208.?__builtin_floor(z.d*0x1.71547652b82fep+0*0x1.26bb1bbb55516p+1)-640.:0.;
     if(local)exponent=(int)(p0+scale);
     else if(p0+scale!=(double)exponent)return 0;
     BrBits bend={.d=br_fraction(power-p0,0)},exact={.d=mant};
@@ -598,7 +605,7 @@ static int br_steer(BWord *v,BWord *r,BWord capacity,
     uint64_t dx,dy;
     if(!br_axis(next,origin,-x*mant,exponent,BR_WRITE,&dx) ||
        !br_axis(next+25,origin+25,-y*mant,exponent,BR_WRITE,&dy))return 0;
-    if(local){hold_dx=dx;hold_dy=dy;}
+    hold_dx=dx;hold_dy=dy;
     if(!extend){
         e[B_PARENT]=v[B_HEAD];e[B_FORWARD]=0;
         e[B_MASK]=r[B_CLOCK];e[B_MASK+2]=BR_GLIDE|law;
@@ -610,7 +617,7 @@ static int br_steer(BWord *v,BWord *r,BWord capacity,
     }
     br_write(e+B_T1,t);br_write(e+B_V1,speed);
     for(unsigned j=0;j<50;j++)r[j]=next[j];
-    br_write(r+50,z.d);r[52]=br_budget(z.d,r[52]);br_move(v,r,br_at(v,r)+1);
+    br_write(r+50,z.d);r[52]=br_budget(z.d,r[52],r[53]);br_move(v,r,br_at(v,r)+1);
     if(correction){
         BWord ordinal=(BWord)(r[B_CLOCK]-e[B_MASK]);
         v[v[B_USED]++]=(ordinal<<1)|(correction>0);
@@ -640,6 +647,14 @@ static BR_PRIVATE double hold_anchor,hold_limit;
 #undef BR_PRIVATE
 static inline double br_clip(double lo,double x,double hi){
     return x<lo?lo:x>hi?hi:x;
+}
+/* A lift between two dates can leave a final position edge after
+   the steering interval. Borrow the anchor from that same interval
+   without walking the visit or adding a record to it. */
+SS_EXPORT const BWord *br_hold_anchor(const BWord *v){
+    BWord edge=v[B_HEAD];
+    if(edge && !br_glide(v+edge))edge=v[edge+B_PARENT];
+    return edge && br_glide(v+edge)?v+edge+B_ANCHOR:0;
 }
 SS_EXPORT double br_hold_read(BWord i){
     switch(i){
@@ -702,12 +717,16 @@ SS_EXPORT double br_hold_display(const BWord *r,double remaining_ms){
     return z+(hold_previous-z)*part;
 }
 SS_EXPORT int br_hold_commit(BWord *v,BWord *r,BWord capacity,double observed,
-                             double base,double width,double height){
+                             double base,double width,double height,double mant,int exp){
     double t=hold_elapsed,speed=hold_speed,drive=hold_drive,anchor=hold_anchor;
     if(hold_target==.5 && hold_y==.5)
         return br_visit_flight(v,r,capacity,t,speed,drive,observed,anchor);
     double x=(hold_target-.5)*width,y=(.5-hold_y)*height;
-    return br_steer(v,r,capacity,t,speed,drive,x,y,base,observed,0.,0,anchor,1);
+    // Rotate the portrait planes, and reflect the ship, in the
+    // same coordinates used by picking and the fractional display.
+    if(r[53]==1 || r[53]==2){double a=x;x=-y;y=a;}
+    else if(r[53]==3)y=-y;
+    return br_steer(v,r,capacity,t,speed,drive,x,y,base,observed,mant,exp,anchor,r[53]==0);
 }
 /* Compose a quiet interval in one integer operation at its exact deadline. */
 SS_EXPORT int br_visit_span(BWord *v,BWord *r,double ticks){

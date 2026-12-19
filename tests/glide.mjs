@@ -24,6 +24,8 @@ words.fill(0)
 words[52]=512
 e.br_visit_init(visit,r)
 write(68,Q/4n);write(93,-Q/8n)
+const anchor=words.slice(68,118)
+A.equal(e.br_hold_anchor(visit),0)
 const rows=[snapshot()]
 let t=0,z=0,speed=0,extent=0,ulps=0
 for(let k=1;k<=1800;k++){
@@ -38,6 +40,7 @@ for(let k=1;k<=1800;k++){
  if(k===1)extent=meta[0]
  A.equal(meta[0],extent,'extra word at '+k)
  A.equal(meta[6],1)
+ A.deepEqual(new Uint32Array(e.memory.buffer,e.br_hold_anchor(visit),50),anchor)
  const tick=BigInt(mant*2**52)<<BigInt(736-52+exp)
  A.equal(read(0),Q/4n-tick/4n)
  A.equal(read(25),-Q/8n+tick/8n)
@@ -53,4 +56,14 @@ for(let j=1;j<rows.length;j++){
  A.deepEqual(snapshot(),rows[j],'forward '+j)
 }
 A.equal(meta[0],extent)
+// A lift at fractional time writes a single camera edge. Its predecessor
+// still owns the exact eye and reading it must not grow the visit.
+words.set(snapshot(),68)
+words[92]^=1; words[68+67]++
+A.ok(e.br_visit_commit(visit,r,capacity)>0)
+const used=meta[0]
+A.deepEqual(new Uint32Array(e.memory.buffer,e.br_hold_anchor(visit),50),anchor)
+A.equal(meta[0],used)
+A.ok(e.br_visit_cross(visit,r,-1))
+A.deepEqual(snapshot(),rows.at(-1))
 console.log({dates:rows.length-1,depth:z,gestureBytes:4*(extent-12),extraWords:0,differentBrowserRounding:ulps})

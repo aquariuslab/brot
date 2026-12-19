@@ -2,8 +2,8 @@ import {readFileSync} from 'node:fs'
 import {strict as A} from 'node:assert'
 import {buildSync} from 'esbuild'
 const compiled=buildSync({stdin:{contents:"export * from './returnMap';export {acquire} from './branch'",resolveDir:'src/engine',loader:'ts'},bundle:true,format:'esm',write:false})
-const {returnMap,shift,rootR,rootI,coordinate,readCoordinate,acquire,origin}=await import('data:text/javascript;base64,'+Buffer.from(compiled.outputFiles[0].contents).toString('base64'))
-import {computePixelScaleExp,computeBaseHalfHeight,q736ToWords,doubleExpToQ736} from '../src/engine/landmarks.ts'
+const {returnMap,opticalOrigin,onset,shift,rootR,rootI,coordinate,readCoordinate,acquire,origin}=await import('data:text/javascript;base64,'+Buffer.from(compiled.outputFiles[0].contents).toString('base64'))
+import {CURATED_LANDMARKS,decimalStringToQ736,computePixelScaleExp,computeBaseHalfHeight,q736ToWords,doubleExpToQ736} from '../src/engine/landmarks.ts'
 const wasm=readFileSync('./public/space/softspace_brot.wasm')
 const m=new WebAssembly.Instance(new WebAssembly.Module(wasm)).exports
 m.ss_v12_init();m.ss_brot_visit_ptr(4096)
@@ -41,7 +41,7 @@ function view(z,pan=0,r=0,W=w,H=h,base={re:rootR,im:rootI}){
 }
 function exact(z,b,base={re:rootR,im:rootI,prefix:7}){
  const {re:rootR,im:rootI,prefix}=base
- const Q=BigInt(-b.exp+164),unit=1n<<Q
+ const Q=BigInt(Math.max(864,-b.exp+164)),unit=1n<<Q
  const prod=(x,y,a,c)=>[(x*a-y*c)>>Q,(x*c+y*a)>>Q]
  let x=rootR<<(Q-736n),y=rootI<<(Q-736n)
  for(let pass=0;pass<8;pass++){
@@ -170,3 +170,35 @@ for(const z of [208.001,210,256,361.5,512,1024,1e5,1e9]){
  }
 }
 console.log('local return agreement',n,'prefix lengths',local.map(p=>p.prefix))
+
+// The two slower spirals use the same signed register and two return
+// slots. Check the transport against direct high-precision iteration
+// across both the optical transition and the address exponent change.
+let count=0
+for(const [index,prefix,period] of [[2,24,1],[4,5,2]]){
+  const spec=CURATED_LANDMARKS.mandelbrot[index]
+  const re=decimalStringToQ736(spec.centerRe),im=decimalStringToQ736(spec.centerIm)
+  const p=origin(re,im,true)
+  A.ok(p && p.prefix===prefix)
+  A.equal(p.fixed,period===1)
+  for(const z of (period===1?[96,120,156,208,208.01,256,699,1024,1e9]:[208.001,256,699,1024,1e9])){
+    const b=view(z,142.25,-335.125,w,h,p)
+    A.equal(m.memory.buffer,original)
+    A.equal(opticalOrigin(re+b.x,im+b.y,z),p)
+    if(z>onset)for(const [real,q] of [[true,re+b.x],[false,im+b.y]]){
+      const tag=coordinate(real,q,z,0,true,real?re:im)
+      A.equal(readCoordinate(real,tag,z),q)
+    }
+    if(z>1024)continue
+    const probe=exact(z,b,p)
+    for(const [x,y]of [[0,0],[603,1311],[108,20],[1041,2412],[194,1831],[620,1195],[816,500],[460,1646]]){
+      const expected=probe(x,y)
+      const label=[index,z,x,y]
+      A.ok(expected>0,'independent order '+label)
+      A.equal(b.probe(x,y).iter,expected,'native order '+label)
+      A.equal(optical(b,x,y),expected,'optical order '+label)
+      count++
+    }
+  }
+}
+console.log('named returns at exact escape order',count)
