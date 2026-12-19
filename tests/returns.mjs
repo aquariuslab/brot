@@ -22,12 +22,22 @@ function view(z,pan=0,r=0,W=w,H=h,base={re:rootR,im:rootI}){
  A.ok(p,'no projection '+z)
  const lens=new Float32Array(mem,p,128),cmd=new Uint32Array(mem,p+512,27)
  A.equal(lens[116],1);A.equal(cmd[26],9);A.ok(lens.every(Number.isFinite))
+ // A local prefix may have either parity. Check the two values as
+ // delivered to the optical continuation, independently of colour time.
+ A.equal(lens[93],2)
+ const start=lens[22]-(skip-u[55])
+ A.ok(Number.isInteger(start)&&start>=7)
+ const plane=new Float32Array(mem,cmd[1],1024)
+ for(let j=0;j<2;j++){
+   const ref=4*(7+((start-7+j)&1))
+   A.deepEqual(lens.slice(96+4*j,100+4*j),plane.slice(ref,ref+4))
+ }
  const probe=(a,b)=>{
   m.ss_brot_probe_pixel(a,b)
   const [iter,esc,smooth,distance]=new Float64Array(mem,m.ss_brot_probe_out_ptr(),8)
   return {iter,esc,smooth,distance}
  }
- return {lens,cmd,skip,mant,exp,x,y,probe,plane:new Float32Array(mem,cmd[1],1024)}
+ return {lens,cmd,skip,mant,exp,x,y,probe,plane}
 }
 function exact(z,b,base={re:rootR,im:rootI,prefix:7}){
  const {re:rootR,im:rootI,prefix}=base
@@ -59,6 +69,23 @@ function exact(z,b,base={re:rootR,im:rootI,prefix:7}){
   return -1
  }
  return esc
+}
+// Replay the actual two-term lens after the shared polynomial. Crossing
+// the old rebase boundary must not resume an unrelated critical prefix.
+function optical(b,px,py){
+ const o=b.lens, x=(px+.5-w/2+o[118]+o[110])*o[20],y=(h/2-.5-py+o[119]+o[111])*o[20]
+ let dx=0,dy=0
+ for(let k=54;k>=24;k-=2){
+   const a=dx+o[k]+o[k+32],c=dy+o[k+1]+o[k+33]
+   dx=a*x-c*y;dy=a*y+c*x
+ }
+ for(let j=0;j<4096;j++){
+   const t=96+4*(j&1),a=o[t]+o[t+2],c=o[t+1]+o[t+3]
+   if((a+dx)**2+(c+dy)**2>4)return j+o[22]+u[55]
+   const nr=(2*a+dx)*dx-(2*c+dy)*dy
+   dy=(2*a+dx)*dy+(2*c+dy)*dx;dx=nr
+ }
+ return -1
 }
 // A direct bigint orbit independently refines z9=z7 and checks the
 // actual escape iteration. Exercise both sides of the old depth stop.
@@ -135,7 +162,9 @@ for(const z of [208.001,210,256,361.5,512,1024,1e5,1e9]){
    if(z>1024)continue
    const ref=exact(z,b,p)
    for(const [x,y]of [[0,0],[603,1311],[108,20],[1041,2412],[194,1831],[620,1195],[816,500],[460,1646]]){
-     A.equal(b.probe(x,y).iter,ref(x,y),'local escape order at '+[z,p.prefix,x,y])
+     const expected=ref(x,y)
+     A.equal(b.probe(x,y).iter,expected,'local escape order at '+[z,p.prefix,x,y])
+     A.equal(optical(b,x,y),expected,'optical escape order at '+[z,p.prefix,x,y])
      n++
    }
  }

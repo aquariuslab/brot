@@ -448,7 +448,11 @@ void main(){
             d2=add2(mul2(z2,z2),vec4(c,u[22].zw));
             j=-1;continue;
           }
-        }else if(zsq<dot(d2.xy,d2.xy)||j>=last){d2=z2;j=0;ref=vec4(0);}
+        }else if(!nested && (zsq<dot(d2.xy,d2.xy)||j>=last)){
+          // An ordinary reference can restart at zero. A folded return
+          // carries only its two cycle values, so keep its phase intact.
+          d2=z2;j=0;ref=vec4(0);
+        }
         d2=add2(mul2(add2(2.*ref,d2),d2),dc2);
         j++;
       }

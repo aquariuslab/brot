@@ -4470,6 +4470,14 @@ BROT_EXPORT OpticalCommand *ss_plate_prepare(void) {
             plate.lens[16]=(float)(s+g_frame_nu0);
             plate.lens[19]=plate.lens[94]=2097152.f;
             plate.lens[22]=(float)(s+k);
+            // The local pair begins at k. The absolute prefix can have
+            // either parity. Deliver the next two values in pixel order,
+            // independently of the iteration used for colour.
+            plate.lens[93]=2;
+            for(int n=0;n<2;n++){
+                int slot=7+((k-7+n)&1);
+                for(int i=0;i<4;i++)plate.lens[96+4*n+i]=optical_orbit[4*slot+i];
+            }
             plate.lens[89]=1;
             for(int i=0;i<4;i++)plate.lens[112+i]=(float)u[51+i];
             plate.lens[116]=1;

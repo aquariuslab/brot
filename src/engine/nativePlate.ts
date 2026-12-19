@@ -11,7 +11,7 @@ export class NativePlate {
   private surface!: HTMLCanvasElement;
   private cpu: CanvasRenderingContext2D | null = null;
   private upload: WebGLTexture | null = null;
-  private fbo: WebGLFramebuffer | null = null;
+  private transfer: WebGLProgram | null = null;
   // Keep the camera on the complete lattice. The visible intersection
   // is in top-left pixels. WebGL alone uses bottom-left coordinates.
   private origin:WebGLUniformLocation|null=null;
@@ -74,7 +74,7 @@ export class NativePlate {
       }
       surface.addEventListener("webglcontextlost", e=>{e.preventDefault();this.lost=true;});
       surface.addEventListener("webglcontextrestored", ()=>{
-        this.textures=[];this.layout=[];this.program=null;this.linking=null;this.upload=null;this.fbo=null;
+        this.textures=[];this.layout=[];this.program=null;this.linking=null;this.upload=null;this.transfer=null;
         this.lost=false;this.copied=-1;this.exposed=true;this.revision++;
       });
     }
@@ -91,15 +91,41 @@ export class NativePlate {
     if(this.cpu)this.cpu.drawImage(source,x,y,vw,vh,x,y,vw,vh);
     else {
       const gl=this.gl!;
-      this.upload ??= gl.createTexture();
-      this.fbo ??= gl.createFramebuffer();
+      if(gl.isContextLost() || gl.drawingBufferWidth!==w || gl.drawingBufferHeight!==h)return false;
+      // Safari can leave a complete, nonempty read framebuffer black
+      // after a reversed blit. Read the addressed texel in the same
+      // aperture as the orbit. Only completed exposures reach this call.
+      if(!this.transfer){
+        const program=linkPlate(gl,`#version 300 es
+precision highp float;
+precision highp int;
+uniform highp sampler2D exposure;
+out vec4 pixel;
+void main(){
+  ivec2 p=ivec2(gl_FragCoord.xy);
+  p.y=textureSize(exposure,0).y-1-p.y;
+  pixel=texelFetch(exposure,p,0);
+}`);
+        if(!gl.getProgramParameter(program,gl.LINK_STATUS)){
+          gl.deleteProgram(program);
+          return false;
+        }
+        this.transfer=program;
+        gl.useProgram(program);
+        gl.uniform1i(gl.getUniformLocation(program,"exposure"),4);
+        gl.disable(gl.DITHER);
+      }else gl.useProgram(this.transfer);
       gl.activeTexture(gl.TEXTURE4);
-      gl.bindTexture(gl.TEXTURE_2D,this.upload);
+      if(!this.upload){
+        this.upload=gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D,this.upload);
+        gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
+      }else gl.bindTexture(gl.TEXTURE_2D,this.upload);
       gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,gl.RGBA,gl.UNSIGNED_BYTE,source);
-      gl.bindFramebuffer(gl.READ_FRAMEBUFFER,this.fbo);
-      gl.framebufferTexture2D(gl.READ_FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,this.upload,0);
-      gl.blitFramebuffer(x,y,x+vw,y+vh,x,h-y,x+vw,h-y-vh,gl.COLOR_BUFFER_BIT,gl.NEAREST);
-      gl.bindFramebuffer(gl.READ_FRAMEBUFFER,null);
+      gl.viewport(x,h-y-vh,vw,vh);
+      gl.drawArrays(gl.TRIANGLES,0,3);
+      gl.useProgram(this.program);
     }
     this.exposed=false;
     this.copied=id;
@@ -248,7 +274,7 @@ export class NativePlate {
     for(const t of this.textures)this.gl?.deleteTexture(t);
     if(this.program)this.gl?.deleteProgram(this.program);
     if(this.linking)this.gl?.deleteProgram(this.linking);
-    this.gl?.deleteFramebuffer(this.fbo);
+    if(this.transfer)this.gl?.deleteProgram(this.transfer);
     this.gl?.deleteTexture(this.upload);
     this.gl?.getExtension("WEBGL_lose_context")?.loseContext();
     this.gl=null;
